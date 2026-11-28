@@ -1568,6 +1568,25 @@ class WorktreeLifecycleTests(unittest.TestCase):
         self.assertEqual(entries[0]["worktree"], str(self.other_lane.resolve()))
         self.assertEqual(entries[0]["integration_overlaps"], [])
 
+    def test_worktree_ledger_uses_sqlite_wal_store_without_file_lock_sidecar(self) -> None:
+        receipt = self.register()
+        db_path = self.ledger.with_suffix(".sqlite3")
+        lock_path = self.ledger.with_suffix(self.ledger.suffix + ".lock")
+        self.assertTrue(db_path.is_file())
+        self.assertFalse(lock_path.exists())
+        if os.name != "nt":
+            self.assertEqual(db_path.stat().st_mode & 0o077, 0)
+
+        from_sqlite = worktree_lifecycle.worktree_fleet_audit.read_ledger_payload(db_path)
+        self.assertEqual(from_sqlite["entries"][0], receipt)
+
+        # Removing the JSON projection still allows lossless recovery from SQLite.
+        self.ledger.unlink()
+        recovered = worktree_lifecycle.read_ledger(self.ledger)
+        self.assertEqual(recovered["entries"][0], receipt)
+        audit_recovered = worktree_lifecycle.worktree_fleet_audit.read_ledger_payload(self.ledger)
+        self.assertEqual(audit_recovered["entries"][0], receipt)
+
 
 if __name__ == "__main__":
     unittest.main()

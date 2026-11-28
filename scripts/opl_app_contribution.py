@@ -28,9 +28,68 @@ else:
 
 SCHEMA_DASHBOARD = "opl_flow_decision_dashboard.v1"
 DASHBOARD_REF = "opl-flow.decision.v1#dashboard"
+UI_RESOURCE_REF = "opl-flow.decision.v1#ui_resource"
+UI_RESOURCE_URI = "ui://opl-flow/decision-dashboard.html"
+UI_RESOURCE_MIME_TYPE = "text/html;profile=mcp-app"
 MAX_MESSAGE_CHARS = 4000
 MAX_TITLE_CHARS = 120
 MAX_APPROVER_CHARS = 120
+
+
+def _package_version() -> str:
+    pkg_root = Path(__file__).resolve().parents[1]
+    for candidate in (pkg_root / "opl-package.json", pkg_root / "decision-dashboard" / "package.json"):
+        try:
+            parsed = json.loads(candidate.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(parsed, dict):
+            identity = parsed.get("identity")
+            ver = identity.get("version") if isinstance(identity, dict) else parsed.get("version")
+            if isinstance(ver, str) and ver.strip():
+                return ver.strip()
+    return "0.1.98"
+
+
+def read_ui_resource(input_data: dict[str, Any] | None = None) -> dict[str, Any]:
+    _ = input_data
+    pkg_root = Path(__file__).resolve().parents[1]
+    html_path = pkg_root / "decision-dashboard" / "index.html"
+    if not html_path.is_file():
+        return {
+            "ok": False,
+            "state": "unavailable",
+            "error": {
+                "code": "ui_resource_missing",
+                "message": "规范 OPL Flow MCP App 资源 decision-dashboard/index.html 缺失，请重新构建或更新包。",
+            },
+        }
+    try:
+        raw_html = html_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return {
+            "ok": False,
+            "state": "error",
+            "error": {"code": "ui_resource_unreadable", "message": str(exc)},
+        }
+    version = _package_version()
+    html = raw_html.replace('"__OPL_FLOW_INSTALLED_VERSION__"', json.dumps(version))
+    return {
+        "ok": True,
+        "state": "ready",
+        "data": {
+            "uri": UI_RESOURCE_URI,
+            "mimeType": UI_RESOURCE_MIME_TYPE,
+            "version": version,
+            "text": html,
+            "_meta": {
+                "ui": {
+                    "prefersBorder": True,
+                    "csp": {"connectDomains": [], "resourceDomains": []},
+                }
+            },
+        },
+    }
 
 
 def _utc_now_iso() -> str:
@@ -670,6 +729,8 @@ def framework_contribution(request: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("请求包含不一致的动作标识。")
         if operation == "read" and ref == DASHBOARD_REF:
             handler = build_dashboard
+        elif operation == "read" and ref == UI_RESOURCE_REF:
+            handler = read_ui_resource
         elif operation == "execute" and isinstance(ref, str):
             handler = {
                 "opl-flow.decision.v1#send": action_send,
@@ -692,7 +753,11 @@ def framework_contribution(request: dict[str, Any]) -> dict[str, Any]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", nargs="?", choices=("dashboard", "send", "approve", "tick", "service"))
+    parser.add_argument(
+        "operation",
+        nargs="?",
+        choices=("dashboard", "ui-resource", "send", "approve", "tick", "service"),
+    )
     args = parser.parse_args(argv)
     try:
         payload = _read_stdin_json()
@@ -710,6 +775,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     handlers = {
         "dashboard": build_dashboard,
+        "ui-resource": read_ui_resource,
         "send": action_send,
         "approve": action_approve,
         "tick": action_tick,

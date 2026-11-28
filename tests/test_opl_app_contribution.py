@@ -736,6 +736,41 @@ class OplAppContributionTests(unittest.TestCase):
             self.assertFalse(by_sid["a-main-1"]["is_subagent"])
             self.assertTrue(by_sid["a-sub-1"]["is_subagent"])
 
+    def test_ui_resource_serves_canonical_mcp_app_html_via_framework_and_cli(self) -> None:
+        direct = adapter.read_ui_resource({})
+        self.assertTrue(direct["ok"])
+        self.assertEqual(direct["state"], "ready")
+        data = direct["data"]
+        self.assertEqual(data["uri"], adapter.UI_RESOURCE_URI)
+        self.assertEqual(data["mimeType"], adapter.UI_RESOURCE_MIME_TYPE)
+        self.assertNotIn('"__OPL_FLOW_INSTALLED_VERSION__"', data["text"])
+        self.assertIn("opl-flow", data["text"].lower())
+
+        via_framework = adapter.framework_contribution(
+            {
+                "schema_version": "opl-package-app-contribution-request.v1",
+                "package_id": "opl-flow",
+                "operation": "read",
+                "ref": adapter.UI_RESOURCE_REF,
+                "input": {},
+            }
+        )
+        self.assertTrue(via_framework["ok"])
+        self.assertEqual(via_framework["ref"], adapter.UI_RESOURCE_REF)
+        self.assertEqual(via_framework["data"]["text"], data["text"])
+
+        cli_run = subprocess.run(
+            ["python3", str(REPO_ROOT / "scripts" / "opl_app_contribution.py"), "ui-resource"],
+            cwd=REPO_ROOT,
+            input="{}",
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        cli_payload = json.loads(cli_run.stdout)
+        self.assertTrue(cli_payload["ok"])
+        self.assertEqual(cli_payload["data"]["uri"], adapter.UI_RESOURCE_URI)
+
 
 if __name__ == "__main__":
     unittest.main()

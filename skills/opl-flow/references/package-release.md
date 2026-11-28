@@ -1,8 +1,8 @@
 # Package Release
 
-Use the bundled `scripts/package_release.py` instead of manually rebuilding
-cross-repository inputs and readbacks. It has no persistent state and performs
-no Git commit, tag, or Profile write.
+Use Framework's canonical `<framework>/scripts/package-release-cli.py` and `opl pack`
+instead of manually rebuilding cross-repository inputs and readbacks. The CLI has no
+persistent state and performs no Git commit, tag, or Profile write.
 
 ## Authorities
 
@@ -33,17 +33,15 @@ and the OCI repository. Changes remain in repository documentation and Git
 history. Domain qualification is separate from Package publication. This rule
 does not apply to App products with independently distributed installers.
 
-## Horizontal Release Platform & Transitional CLI
+## Horizontal Release Platform & Framework Ownership
 
 Cross-product release observation, `opl.release.v1` configuration, and daily
-control-plane dispatch belong to `opl-release`; immutable OCI publication and
-`latest-stable` advancement stay on `one-person-lab`'s protected
-`publish-package.yml` workflow; catalog metadata belongs to `opl-catalog`.
+control-plane dispatch belong to `opl-release`; immutable OCI publication,
+`latest-stable` advancement, `opl pack`, and `scripts/package-release-cli.py`
+belong to `one-person-lab`; catalog metadata belongs to `opl-catalog`.
 
-The bundled `scripts/package_release.py` helper remains available as a
-transitional self-contained CLI for local source preparation and verified
-release workflows while generic OCI publishing moves natively into `opl pack`
-and `opl-release`. OPL Flow itself declares `.opl-release.json` (`opl.release.v1`)
+OPL Flow keeps this guide strictly as an Agent-facing release methodology and
+acceptance checklist. OPL Flow itself declares `.opl-release.json` (`opl.release.v1`)
 and is observed through `opl-catalog`'s OCI index without introducing any
 circular dependency from `opl-release` or `one-person-lab` back onto `opl-flow`.
 
@@ -62,11 +60,10 @@ the exact source commit and content locks through the existing projection and
 payload generators. It does not require or create a tag, publish an OCI artifact,
 or advance `latest-stable`.
 
-Resolve `<opl-flow-skill>` to the loaded Skill directory and supply absolute
-roots:
+Supply absolute repository roots to Framework's canonical release CLI:
 
 ```bash
-python3 <opl-flow-skill>/scripts/package_release.py prepare-source \
+python3 <framework>/scripts/package-release-cli.py prepare-source \
   --package-id <id> --owner-root <owner> --framework-root <framework> \
   --catalog-root <catalog> \
   --output-root <new-external-output-root>
@@ -113,11 +110,10 @@ installation, not a published release.
 
 ## Three Release Actions
 
-Resolve `<opl-flow-skill>` to the loaded Skill directory, then run from the
-Package owner repository with absolute roots:
+Run Framework's release CLI from the Package owner repository with absolute roots:
 
 ```bash
-python3 <opl-flow-skill>/scripts/package_release.py prepare \
+python3 <framework>/scripts/package-release-cli.py prepare \
   --package-id <id> --owner-root <owner> --framework-root <framework> --catalog-root <catalog>
 ```
 
@@ -141,7 +137,7 @@ Package, payload, and Catalog index files, plus the allowlist when content-lock 
 before publication.
 
 ```bash
-python3 <opl-flow-skill>/scripts/package_release.py publish \
+python3 <framework>/scripts/package-release-cli.py publish \
   --package-id <id> --framework-root <framework> --catalog-root <catalog>
 ```
 
@@ -187,7 +183,7 @@ commit, owner repository, and workflow run. Private receipts are not downloaded
 from Actions, and public keyless verification is not used for private Packages.
 
 ```bash
-python3 <opl-flow-skill>/scripts/package_release.py activate \
+python3 <framework>/scripts/package-release-cli.py activate \
   --package-id <id> --framework-root <framework> --catalog-root <catalog> \
   --opl-bin <canonical-framework>/bin/opl
 ```

@@ -24,10 +24,16 @@ def manifest() -> dict[str, Any]:
         raise FleetError("unsupported fleet manifest")
     runner = payload.get("runner")
     schedule = payload.get("schedule")
-    if not isinstance(runner, dict) or not isinstance(
-        runner.get("source_path", "skills/codex-machine-sync"), str
-    ):
-        raise FleetError("fleet runner definition is incomplete")
+    if runner is not None:
+        if not isinstance(runner, dict):
+            raise FleetError("fleet runner definition is incomplete")
+        mode = runner.get("mode")
+        if mode is not None and mode not in {"native", "control_repo"}:
+            raise FleetError("fleet runner mode is invalid")
+        if mode != "native" and not isinstance(
+            runner.get("source_path", "skills/codex-machine-sync"), str
+        ):
+            raise FleetError("fleet runner definition is incomplete")
     repository_owner = payload.get("repository_owner")
     if not isinstance(repository_owner, str) or not re.fullmatch(
         r"[A-Za-z0-9_.-]{1,100}", repository_owner

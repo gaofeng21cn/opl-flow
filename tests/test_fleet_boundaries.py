@@ -11,6 +11,7 @@ from unittest import mock
 from tests.test_opl_fleet import fleet
 from fleet import fleet_common as common
 from fleet import fleet_cli as cli
+from fleet import fleet_reconcile as reconcile_mod
 
 
 class FleetBoundaryTests(unittest.TestCase):
@@ -137,6 +138,22 @@ class FleetBoundaryTests(unittest.TestCase):
             canonical.write_text(json.dumps({"node_id": "canonical-mac"}), encoding="utf-8")
             self.assertEqual(common.active_config_path(), canonical)
             self.assertEqual(common.node_identity(), "canonical-mac")
+
+    def test_fleet_runner_stays_inside_opl_flow_state_and_supports_native_mode(self):
+        self.assertTrue(
+            str(common.DEFAULT_RUNNER_PATH).endswith(".local/state/opl-flow/fleet/runner/scripts/codex_machine_sync.py")
+        )
+        self.assertNotIn(".codex/skills", str(common.DEFAULT_RUNNER_PATH))
+        self.assertEqual(fleet.install_runner({"mode": "native"}, "a" * 40), "a" * 40)
+        self.assertEqual(fleet.install_runner(None, "b" * 40), "b" * 40)
+        self.assertEqual(
+            reconcile_mod.native_baseline_node_payload({"status": "current"}),
+            {"ok": True, "result": {"ok": True, "drift": []}},
+        )
+        self.assertEqual(
+            reconcile_mod.native_baseline_node_payload({"status": "drifted", "failure_ids": ["carrier_missing"]}),
+            {"ok": True, "result": {"ok": False, "drift": ["flow-baseline.carrier_missing"]}},
+        )
 
 
 if __name__ == "__main__":

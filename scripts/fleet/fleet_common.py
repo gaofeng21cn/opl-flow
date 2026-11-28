@@ -47,7 +47,13 @@ STATE_ROOT = DEFAULT_STATE_ROOT
 
 INSTANCE_POINTER_PATH = Path.home() / ".config/opl-flow/instance.json"
 
-RUNNER_PATH = Path.home() / ".codex/skills/codex-machine-sync/scripts/codex_machine_sync.py"
+DEFAULT_RUNNER_PATH = DEFAULT_STATE_ROOT / "runner/scripts/codex_machine_sync.py"
+
+LEGACY_CODEX_SKILL_RUNNER_PATH = (
+    Path.home() / ".codex/skills/codex-machine-sync/scripts/codex_machine_sync.py"
+)
+
+RUNNER_PATH = DEFAULT_RUNNER_PATH
 
 NODE_ID_PATTERN = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 

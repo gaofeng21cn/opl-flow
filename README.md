@@ -147,11 +147,10 @@ scripts/verify.sh
 scripts/verify.sh full
 ```
 
-Package content-lock encoding comes from Framework's generated portable helper,
-`skills/opl-flow/scripts/_opl_package_content_lock.py`. Regenerate it with
-Framework's `scripts/materialize-python-support.mjs --module package_content_lock
---target /path/to/opl-flow/skills/opl-flow/scripts/_opl_package_content_lock.py`;
-`scripts/verify.sh full --framework-root /path/to/one-person-lab` checks byte parity.
+Generic v2 Package preparation, OCI publication, and content-lock encoding belong
+to Framework (`one-person-lab`: `opl pack` and `scripts/package-release-cli.py`)
+and `opl-release`. Pass `--framework-root /path/to/one-person-lab` to check that
+Framework's canonical package release CLI is present alongside OPL Flow's contracts.
 
 These checks validate source contracts; they do not install, publish, or certify
 a user's machine. [The documentation index](docs/README.md) routes architecture,
