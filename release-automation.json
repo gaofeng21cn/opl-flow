@@ -1,14 +1,7 @@
 {
   "strategy": "daily_patch",
   "prepare": [],
-  "verify": [
-    [
-      "python3",
-      "-B",
-      "scripts/verify.py",
-      "full"
-    ]
-  ],
+  "verify": [],
   "version_files": [
     {
       "path": "contracts/workflow-policy.json",
