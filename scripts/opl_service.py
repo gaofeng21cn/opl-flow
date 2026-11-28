@@ -25,7 +25,7 @@ except ImportError:  # Direct script execution.
 
 SERVICE_PREFIX = "dev.one-person-lab.opl-flow-router"
 WRAPPER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-CONTROL_BRIDGES = ("auto", "codex", "antigravity")
+CONTROL_BRIDGES = ("auto", "codex", "antigravity", "dsh")
 
 
 class ServiceError(RuntimeError):
@@ -113,6 +113,7 @@ def default_router_argv(
     bridge: str | None = None,
     codex_bin: str | None = None,
     agy_bin: str | None = None,
+    dsh_control: str | None = None,
     model: str | None = None,
     effort: str | None = None,
     control_hook_argv: list[str] | None = None,
@@ -149,6 +150,8 @@ def default_router_argv(
             argv.extend(["--codex-bin", codex_bin])
         if agy_bin:
             argv.extend(["--agy-bin", agy_bin])
+        if dsh_control:
+            argv.extend(["--dsh-control", dsh_control])
         if model:
             argv.extend(["--model", model])
         if effort:
@@ -161,6 +164,12 @@ def default_router_argv(
             argv.extend(["--model", model])
         if effort:
             argv.extend(["--effort", effort])
+    elif resolved_bridge == "dsh":
+        argv.extend(["--bridge", "dsh"])
+        if dsh_control:
+            argv.extend(["--dsh-control", dsh_control])
+        if model:
+            argv.extend(["--model", model])
     elif resolved_bridge == "codex":
         argv.append("--use-codex-bridge")
         if codex_bin:
@@ -410,6 +419,7 @@ def install_router_service(
     bridge: str | None = None,
     codex_bin: str | None = None,
     agy_bin: str | None = None,
+    dsh_control: str | None = None,
     model: str | None = None,
     effort: str | None = None,
     control_hook_argv: list[str] | None = None,
@@ -436,6 +446,7 @@ def install_router_service(
         bridge=bridge,
         codex_bin=codex_bin,
         agy_bin=agy_bin,
+        dsh_control=dsh_control,
         model=model,
         effort=effort,
         control_hook_argv=control_hook_argv,

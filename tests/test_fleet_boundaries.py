@@ -118,6 +118,26 @@ class FleetBoundaryTests(unittest.TestCase):
         for name in graph:
             visit(name, [])
 
+    def test_canonical_fleet_paths_and_legacy_read_only_fallback(self):
+        self.assertTrue(str(common.DEFAULT_CONFIG_PATH).endswith(".config/opl-flow/fleet/node.json"))
+        self.assertTrue(str(common.DEFAULT_ROUTES_PATH).endswith(".config/opl-flow/fleet/routes.json"))
+        self.assertTrue(str(common.DEFAULT_STATE_ROOT).endswith(".local/state/opl-flow/fleet"))
+        canonical = self.root / "opl-flow" / "fleet" / "node.json"
+        legacy = self.root / "codex-fleet" / "node.json"
+        legacy.parent.mkdir(parents=True, exist_ok=True)
+        legacy.write_text(json.dumps({"node_id": "legacy-mac"}), encoding="utf-8")
+        with (
+            mock.patch.object(common, "DEFAULT_CONFIG_PATH", canonical),
+            mock.patch.object(common, "CONFIG_PATH", canonical),
+            mock.patch.object(common, "LEGACY_CONFIG_PATH", legacy),
+        ):
+            self.assertEqual(common.active_config_path(), legacy)
+            self.assertEqual(common.node_identity(), "legacy-mac")
+            canonical.parent.mkdir(parents=True, exist_ok=True)
+            canonical.write_text(json.dumps({"node_id": "canonical-mac"}), encoding="utf-8")
+            self.assertEqual(common.active_config_path(), canonical)
+            self.assertEqual(common.node_identity(), "canonical-mac")
+
 
 if __name__ == "__main__":
     unittest.main()

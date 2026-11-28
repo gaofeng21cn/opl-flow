@@ -364,6 +364,142 @@ class MultiCarrierRouterTests(unittest.TestCase):
             )
             self.assertEqual(chosen, "antigravity")
 
+    def test_three_way_peer_auto_router_and_dsh_control_turn(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            root = tmp_path / "inst"
+            root.mkdir()
+            ev_dir = tmp_path / "events"
+            cursor = tmp_path / "cursor.json"
+            fake_control = tmp_path / "control.mjs"
+            fake_control.write_text("// fake dsh control\n", encoding="utf-8")
+
+            snap = {
+                "schema": "opl_flow_supervisor_snapshot.v1",
+                "instance": str(root),
+                "issues": [
+                    {
+                        "id": "bd-dsh",
+                        "title": "DSH peer root objective",
+                        "status": "open",
+                        "metadata": {
+                            "classification": "managed_objective",
+                            "execution_mode": "active",
+                            "execution_carrier": "dsh",
+                            "execution_thread": "dsh:hs-peer-1",
+                            "next_action": "Run control turn in OPL DSH",
+                            "opl_execution_requirements": {"schema": "opl_execution_requirements.v1", "adapter": "local-dsh"},
+                        },
+                    },
+                    {
+                        "id": "bd-codex",
+                        "title": "Codex peer root objective",
+                        "status": "open",
+                        "metadata": {
+                            "classification": "managed_objective",
+                            "execution_mode": "active",
+                            "execution_carrier": "codex",
+                            "next_action": "Run in Codex",
+                        },
+                    },
+                    {
+                        "id": "bd-agy",
+                        "title": "AntiGravity peer root objective",
+                        "status": "open",
+                        "metadata": {
+                            "classification": "managed_objective",
+                            "execution_mode": "active",
+                            "execution_carrier": "antigravity",
+                            "next_action": "Run in AntiGravity",
+                        },
+                    },
+                ],
+                "validation_errors": [],
+            }
+
+            for oid, carrier in (("bd-codex", "codex"), ("bd-agy", "antigravity"), ("bd-dsh", "dsh")):
+                opl_events.emit_event(
+                    ev_dir,
+                    event_type="human_intake",
+                    objective_id=oid,
+                    source="test:suite",
+                    idempotency_key=f"peer-3way-{oid}",
+                    payload={"execution_carrier": carrier},
+                )
+
+            resolver = opl_events.build_auto_control_hook_resolver(
+                instance_root=root,
+                dsh_control=str(fake_control),
+                available_bridges=("codex", "antigravity", "dsh"),
+                dry_run=True,
+            )
+            invoked_cmds: list[list[str]] = []
+
+            def fake_subproc(argv, **kwargs):
+                invoked_cmds.append(list(argv))
+                return subprocess.CompletedProcess(argv, 0, '{"status":"noop"}', "")
+
+            with mock.patch("scripts.opl_events.subprocess.run", side_effect=fake_subproc):
+                tick = opl_events.router_tick(
+                    root,
+                    "bd",
+                    state_dir=ev_dir,
+                    cursor_path=cursor,
+                    snapshot=snap,
+                    control_hook_resolver=resolver,
+                )
+
+            self.assertEqual(tick["status"], "dispatched")
+            by_obj = {item["root_objective_id"]: item for item in tick["hook_results"]}
+            self.assertEqual(by_obj["bd-codex"]["bridge"], "codex")
+            self.assertEqual(by_obj["bd-agy"]["bridge"], "antigravity")
+            self.assertEqual(by_obj["bd-dsh"]["bridge"], "dsh")
+            self.assertTrue(any("opl_dsh_bridge.py" in " ".join(cmd) and "control" in cmd for cmd in invoked_cmds))
+
+            # Direct DSH control-turn dry-run and live shim execution -> strict opl_control_turn_receipt.v1
+            plan = {
+                "schema": "opl_control_turn_plan.v1",
+                "root_objective_id": "bd-dsh",
+                "trigger_event_ids": ["ev-dsh-1"],
+                "needs_agent_reasoning": True,
+                "fan_out_batch": [],
+                "recommended_actions": ["Dispatch DSH slice"],
+                "validation_errors": [],
+            }
+            dry_ctrl = opl_dsh_bridge.run_control_turn(
+                plan,
+                instance_root=root,
+                dsh_control=str(fake_control),
+                node_bin="/usr/bin/node",
+                dry_run=True,
+            )
+            self.assertEqual(dry_ctrl["schema"], "opl_dsh_bridge_dry_run.v1")
+            self.assertEqual(dry_ctrl["mode"], "control")
+            self.assertEqual(dry_ctrl["subcommand"], "dispatch")
+
+            shim = tmp_path / "fake_dsh_ctrl_node.py"
+            shim.write_text(
+                (
+                    "#!/usr/bin/env python3\n"
+                    "import json, pathlib, sys\n"
+                    "argv = sys.argv[1:]\n"
+                    "pf = pathlib.Path(argv[argv.index('--prompt-file') + 1])\n"
+                    "assert 'bd-dsh' in pf.read_text(encoding='utf-8')\n"
+                    "print(json.dumps({'accepted': True, 'taskId': 'dsh-ctrl-99', 'sessionId': 'dsh-sess-99'}))\n"
+                ),
+                encoding="utf-8",
+            )
+            shim.chmod(0o755)
+            receipt = opl_dsh_bridge.run_control_turn(
+                plan,
+                instance_root=root,
+                dsh_control=str(fake_control),
+                node_bin=str(shim),
+            )
+            self.assertEqual(receipt["schema"], "opl_control_turn_receipt.v1")
+            self.assertEqual(receipt["status"], "dispatched")
+            self.assertIn("dsh:session:dsh-sess-99", receipt["dispatched_attempts"])
+
     def test_dsh_bridge_catalog_dry_run_and_node_wrapper_execution(self) -> None:
         now_ts = time.time()
         with tempfile.TemporaryDirectory() as tmp:

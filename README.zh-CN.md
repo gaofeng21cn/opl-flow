@@ -6,14 +6,16 @@
 
 <h1 align="center">OPL Flow</h1>
 
-<p align="center"><strong>Codex 基线与持久工作协同层</strong></p>
+<p align="center"><strong>跨载体、跨机器的个人工作控制面与工程方法论包</strong></p>
 
 <p align="center">
   <img src="assets/branding/opl-flow-coordination.png" alt="OPL Flow 由 Router 接收目标与事件，交给 Worker 形成成果；Ledger 保存持续工作的进展，Fleet 按需提供执行支持" width="100%" />
 </p>
 
-OPL Flow 为 Codex 提供精简用户 Profile、模型建议、能力策略和可复用 Skill。
-可选的 Beads 总账与 Fleet 能力在任务、仓库和机器之间保存工作责任。
+OPL Flow 采用**单仓双层**架构交付（详见[架构愿景与跨仓边界](docs/architecture-vision.md)）：
+
+- **Layer 1 · 轻量基线层**：精简个人指令模板（`AGENTS.md` / `TASTE.md`）、三枚路由 Skill（`$opl-flow`、`$software-development`、`$manage-codex-tasks`）、工作流能力策略与可选 AntiGravity 基线——无需后台常驻进程或私有实例库即可开箱使用。
+- **Layer 2 · 完整控制面与多机引擎层**（按需启用，能力零降级）：私有 Beads/Dolt 耐久总账（含 Obsidian + Bases 人读档案与可选 Linear 门户）、面向 **Codex / AntiGravity / OPL DSH** 的零 Token 统一事件路由器、Fleet 跨机接力/租约/Worktree 托管，以及单一跨端 `decision-dashboard` MCP App。
 
 Flow 是可选组件。缺少 Flow 不阻断 Codex、OPL Base、App、其他 Package 或领域工作。
 推荐能力缺失时，体验状态降级并提供修复入口，Flow 仍可使用。
@@ -78,22 +80,22 @@ python3 scripts/opl_workflow.py antigravity apply --json
 Setup 部署能力。显式执行 `$opl-flow start` 才创建或复用总账 Dashboard、Bead、
 Linear 投影和唯一每小时 `OPL Flow Supervisor`。基础使用不要求 Linear 或 Fleet。
 
-当前模型建议和能力选择由 [workflow-policy.json](contracts/workflow-policy.json)
-维护。用户明确选择优先；App 从实时 Codex catalog 解析 Auto 与兼容回退。
-Flow 不注入隐藏提示词。
+个人工作流策略与离线 Full 包必需工具清单由 [workflow-policy.json](contracts/workflow-policy.json)
+维护。用户明确选择优先；OPL App 独立持有 Auto 默认模型解析与实时 Codex catalog 回退，
+不再依赖 Framework 运行期特例投影。Flow 不注入隐藏提示词。
 
 ## 职责归属
 
 | 组件 | 职责 |
 | --- | --- |
-| Codex | 推理、工具、执行和原生任务协调 |
-| OPL Flow | Profile 与能力意图、工作方法、总账适配、Git 生命周期和通用 Fleet 引擎 |
-| OPL Framework 与原生载体 | Package 生命周期、Profile 物化、能力投影与安装回读 |
-| OPL 总账 / Beads | 持久目标、依赖、当前执行负责人、检查点与剩余工作 |
-| Obsidian + Bases | 包含动机、成果、剩余工作和证据的完整人读任务档案 |
-| Linear | 可选的活跃目标投影，字段范围受限 |
-| GitHub 与制品 owner | 当前源码与交付证据 |
-| OPL Fleet | 实时节点与 workspace 准入、容量租约和执行连续性 |
+| Codex / AntiGravity / OPL DSH | 平权执行载体，负责推理、工具执行、原生会话与 Worktree 隔离开发 |
+| OPL Flow | 单仓双层个人控制面：Profile/Skill 基线、零 Token 多载体事件路由、Beads/Dolt 总账适配、Fleet 引擎、Worktree 托管与吸收审计、单一 `decision-dashboard` MCP App |
+| OPL Framework (`one-person-lab`) | 通用 `opl pack` 生命周期、`opld` / `Runway` / 应用级 refs-only `packages/ledger`、Profile 模板回读与 Full 构建期能力锁编译 |
+| OPL App (`one-person-lab-app`) 与 Studio / DSH 宿主 | 桌面产品真值、Auto 默认模型权威、Full 离线组装，以及挂载 Flow MCP App 的薄宿主槽位 |
+| OPL Fleet Agent (`app/opl-fleet-agent`) | 本机只读 token 吞吐监测、脱敏遥测与健康探针（无节点准入、租约或调度权） |
+| OPL Release 与 Catalog (`opl-release`, `opl-catalog`) | 全家族水平发布编排、标准回执观测与软件目录信任根 |
+| Standard Agents (`mas`, `mag`, `rca`, `oma`, `obf`, `med-autocast`) | 各自领域的事实真相、质量裁决、产物权威、owner 回执与人工门禁 |
+| OPL 总账 / Beads + Obsidian + Linear | 私人持久目标真值（Beads/Dolt）、完整人读任务档案（Obsidian + Bases）与可选活跃目标门户（Linear） |
 | 私人 OPL Instance | 私人总账、拓扑、策略、运营记录和个人配置 |
 
 Fleet workspace 与 owner migration 合同已有源码实现；具体节点、迁移或已安装

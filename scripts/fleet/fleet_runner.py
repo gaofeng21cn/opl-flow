@@ -79,11 +79,18 @@ def validate_work_volume_route(value: Any) -> dict[str, Any]:
 
 
 def read_routes() -> dict[str, Any]:
-    if not ROUTES_PATH.is_file():
+    routes_path = ROUTES_PATH
+    if (
+        not routes_path.is_file()
+        and routes_path == fleet_common.DEFAULT_ROUTES_PATH
+        and fleet_common.LEGACY_ROUTES_PATH.is_file()
+    ):
+        routes_path = fleet_common.LEGACY_ROUTES_PATH
+    if not routes_path.is_file():
         return {"schema": "codex_fleet_routes.v1", "routes": {}}
-    if ROUTES_PATH.stat().st_mode & 0o077:
+    if routes_path.stat().st_mode & 0o077:
         raise FleetError("fleet routes file must have mode 0600")
-    payload = read_json(ROUTES_PATH)
+    payload = read_json(routes_path)
     if set(payload) != {"schema", "routes"} or payload.get("schema") != "codex_fleet_routes.v1":
         raise FleetError("fleet routes file is invalid")
     routes = payload.get("routes")
