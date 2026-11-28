@@ -510,6 +510,22 @@ elif sys.argv[1:2] == ["list"]:
             result = workflow_status(Path("/tmp"), None, None)
         self.assertTrue(result["beads"]["available"])
         self.assertEqual(result["ledger"]["state"], "error")
+        self.assertEqual(result["layers"]["architecture"], "single_repo_two_layer.v1")
+        self.assertTrue(result["layers"]["layer1_baseline"]["ready"])
+        self.assertTrue(result["layers"]["layer2_control_plane"]["enabled"])
+
+    def test_status_layer1_baseline_ready_without_instance_or_beads(self) -> None:
+        with (
+            mock.patch("scripts.opl_workflow.cli_probe", return_value={"available": False}),
+            mock.patch("scripts.opl_workflow.github_probe", return_value={"available": False, "authenticated": False}),
+            mock.patch("scripts.opl_workflow.opl_dsh_bridge.probe_dsh_surface", return_value={"available": True}),
+            mock.patch("scripts.opl_workflow.executable", side_effect=WorkflowError("bd missing")),
+        ):
+            result = workflow_status(None, None, None)
+        self.assertTrue(result["layers"]["layer1_baseline"]["ready"])
+        self.assertFalse(result["layers"]["layer1_baseline"]["requires_instance"])
+        self.assertFalse(result["layers"]["layer2_control_plane"]["enabled"])
+        self.assertEqual(result["layers"]["layer2_control_plane"]["peer_bridges_available"], ["dsh"])
 
 
 if __name__ == "__main__":

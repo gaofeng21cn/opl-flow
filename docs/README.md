@@ -9,10 +9,11 @@ documentation explains those authorities.
 | Document | Single responsibility |
 | --- | --- |
 | [README](../README.md) / [中文](../README.zh-CN.md) | Paired product introduction and entry points |
+| [Architecture vision](architecture-vision.md) | Canonical north star, single-repo two-layer model, tri-carrier parity, single MCP App ownership, and 8-repo orthogonal boundaries |
 | [Workflow architecture](reusable-workflow-architecture.md) | Flow, Ledger, private Instance, and external owner boundaries |
-| [Flow workbench plugin plan](opl-flow-workbench-plugin-plan.md) | OPL App / OPL DSH sidebar 「More」 control-tower plugin design, 3-layer mental model, and rollout plan |
+| [Flow workbench plugin plan](opl-flow-workbench-plugin-plan.md) | Cross-host decision surface architecture and convergence toward the single canonical `decision-dashboard` MCP App |
 | [OPL Flow whitepaper (Chinese)](whitepapers/opl-flow-whitepaper.md) | Product philosophy and the Router, Worker, Fleet, and Ledger coordination model |
-| [Capability governance](capability-governance.md) | Profile, capability composition, and executor compatibility through Framework and App |
+| [Capability governance](capability-governance.md) | Profile, build-time Full capability lock, and executor boundaries across Framework and App |
 | [New machine setup](new-machine-codex-setup.md) | Install, initialize, update, and verify a machine |
 | [AntiGravity setup](antigravity-setup.md) | Inspect and configure the AntiGravity baseline and multi-carrier Auto router |
 | [Fleet architecture](opl-fleet-architecture.md) | Distributed execution, continuity contracts, read-only workspace inventory, and consumer boundaries |

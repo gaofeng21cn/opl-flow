@@ -1,0 +1,59 @@
+{
+  "schema_version": "opl.release.v1",
+  "subject_id": "opl-flow",
+  "kind": "package",
+  "repository": "gaofeng21cn/opl-flow",
+  "schedule": "daily_patch",
+  "trigger": "tag",
+  "tag_prefix": "v",
+  "source_check_workflows": [
+    "ci.yml"
+  ],
+  "version_files": [
+    {
+      "path": "contracts/workflow-policy.json",
+      "kind": "json",
+      "field": "package.version"
+    },
+    {
+      "path": ".codex-plugin/plugin.json",
+      "kind": "json"
+    },
+    {
+      "path": "plugin.json",
+      "kind": "json"
+    },
+    {
+      "path": "pyproject.toml",
+      "kind": "toml_project"
+    },
+    {
+      "path": "decision-dashboard/package.json",
+      "kind": "json"
+    },
+    {
+      "path": "decision-dashboard/package-lock.json",
+      "kind": "json"
+    }
+  ],
+  "prepare": [],
+  "verify": [
+    [
+      "scripts/verify.sh",
+      "full"
+    ]
+  ],
+  "lanes": [
+    {
+      "lane": "oci",
+      "workflow": "publish-package.yml",
+      "primary": true,
+      "channel": {
+        "kind": "oci",
+        "registry": "ghcr.io",
+        "repository": "gaofeng21cn/one-person-lab-packages/opl-flow",
+        "tag": "latest-stable"
+      }
+    }
+  ]
+}

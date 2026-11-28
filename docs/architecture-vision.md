@@ -1,0 +1,60 @@
+# OPL Flow Architecture Vision & Cross-Repo Boundaries
+
+Owner: `opl-flow`  
+State: `active`
+
+This document defines the canonical north star, two-layer packaging boundary,
+multi-carrier parity model, single-UI ownership, and cross-repository boundaries
+for OPL Flow. Executable behavior remains governed by `contracts/`, source,
+tests, and fresh readback; planned convergence items are explicitly separated
+from currently implemented behavior.
+
+## 1. One-Sentence Positioning
+
+**OPL Flow is a human-sovereign, cross-carrier, cross-machine personal work
+control plane and engineering methodology package**: delivered as a single
+repository with two layers (a lightweight baseline layer plus an opt-in full
+control-plane engine), centered on a private Beads/Dolt ledger, zero-token
+peer routing across Codex, AntiGravity, and OPL DSH, a single canonical MCP App
+dashboard, Fleet continuity, and Git worktree custody, while remaining strictly
+orthogonal to OPL Framework, OPL App, OPL Release, and Standard Agents.
+
+## 2. Single-Repository Two-Layer Model
+
+| Layer | Purpose | Runtime Prerequisite | Core Contents |
+| :--- | :--- | :--- | :--- |
+| **Layer 1 · Lightweight Baseline** | Portable personal instructions, engineering methods, and capability intent usable by any OPL/Codex/AntiGravity/DSH user | Zero background daemon and zero private instance repository required | `profile/manifest.json` -> `templates/AGENTS.md` / `TASTE.md`; 3 router Skills (`opl-flow`, `software-development`, `manage-codex-tasks`); `contracts/workflow-policy.json`; optional AntiGravity baseline templates |
+| **Layer 2 · Full Control Plane & Fleet Engine** | Durable cross-repo/cross-carrier/cross-machine execution continuity with zero capability degradation | Opt-in via `$opl-flow start` / `opl-flow up` and a private `opl-instance-<owner>` repository | Zero-token event router (`opl_events.py`, `opl_service.py`), local session discovery (`opl_session_discovery.py`), carrier bridges (`opl_{codex,antigravity,dsh}_bridge.py`), Beads/Dolt & Obsidian/Linear sync (`opl_ledger.py`, `opl_supervisor.py`), Fleet orchestration & CAS owner migration (`opl_execution.py`, `opl_task_owner.py`, `scripts/fleet/*`), and Worktree custody/absorption audit (`worktree_*.py`) |
+
+## 3. Core Architectural Principles
+
+1. **Three Peer Carriers (`Codex` / `AntiGravity` / `OPL DSH`)**:
+   - *Implemented*: Read-only zero-token session discovery (`opl_session_discovery.py`) and workspace collision protection span all three carriers; `action_tick` / `action_send(now=True)` and `opl-flow up` support `--bridge auto` control hooks across Codex and AntiGravity, while OPL DSH runs as a worker adapter (`opl_dsh_bridge.py`).
+   - *Target convergence (P1)*: Promote OPL DSH to a peer first-class control bridge alongside Codex and AntiGravity in `--bridge auto` and `CONTROL_BRIDGES`.
+2. **Single Canonical Decision Dashboard (`MCP App`)**:
+   - *Implemented*: `opl-flow` owns `decision-dashboard/` (`ui://opl-flow/decision-dashboard.html`) and `scripts/opl_app_contribution.py` (`opl-flow.decision.v1`).
+   - *Target convergence (P1)*: Consolidate all host decision surfaces onto the single `opl-flow` MCP App with a structured host-navigation intent contract; OPL Studio and OPL DSH retain thin host shell slots (mount + native session jump) and retire duplicate hand-written React panels after acceptance.
+3. **Decoupled from Framework/App Runtime Special Cases**:
+   - Auto model selection belongs exclusively to `one-person-lab-app`. Generic package dependency presence belongs to `one-person-lab` (`opl-package.v2`).
+   - OPL Flow keeps only two explicit cross-repo integration touchpoints with Framework/App:
+     1. `profile/manifest.json` (`templates/AGENTS.md`) read by Framework `codex-personalization` for explicit user instruction restoration;
+     2. `contracts/workflow-policy.json` compiled at build time into the Full offline tool lock (`opl_flow_capability_build_lock.v1`).
+   - Deprecated runtime projections (`model_projection`, `capability_strategy`, `flow_dependencies`) are retired rather than re-introduced into `opld`.
+4. **Horizontal Release Ownership**:
+   - *Target convergence (P1)*: Generic OCI package build/publish/content-lock mechanics currently in `skills/opl-flow/scripts/package_release.py` migrate to `one-person-lab` (`opl pack`) and `opl-release`; `opl-flow` registers in `opl-release/fleet.json` and retains agent-facing release methodology and acceptance references.
+5. **Fleet Continuity Without Legacy Dual Tracks**:
+   - All Fleet capabilities (cross-machine CAS task owner migration, carrier-neutral handoff/result sanitization, node doctor/leases/queue/inventory, and worktree custody/CodeGraph WAL isolation/absorption proof) remain non-degraded.
+   - *Target convergence (P2)*: Unify legacy `~/.config/codex-fleet` / `~/.local/state/codex-fleet` paths into `~/.config/opl-flow` / `~/.local/state/opl-flow`, retire legacy `codex-machine-sync` skill copying, and align node telemetry directly with `app/opl-fleet-agent`'s `opl_fleet_agent_telemetry.v1` / `opl_fleet_agent_provider.v1`.
+
+## 4. Eight-Repo Orthogonal Boundary Matrix
+
+| Repository / Role | Exclusive Ownership | Must Not Own | Legal Interface with `opl-flow` |
+| :--- | :--- | :--- | :--- |
+| **`opl-flow`** | Personal cross-carrier/cross-machine control plane, Beads/Dolt ledger & Obsidian/Linear sync, zero-token router, Fleet scheduling/leases/handoff, worktree custody/absorption audit, personal Profile/Skills, single `decision-dashboard` MCP App | App Auto model authority, generic family release platform, Framework domain pipeline runtime, host hardware telemetry collection, domain agent verdicts | `opl.package.v2`, `profile/manifest.json`, `decision-dashboard` MCP App, `opl_app_contribution.py`, build-time `workflow-policy.json` |
+| **`one-person-lab` (Framework v2)** | Local `opld` JSON-RPC + `opl.db`, `Pack`/`Workspace`/`Connect`/`Runway`/`packages/ledger` (application-scoped refs-only stage ledger) | Private Beads/Dolt ledger, circular deps on `opl-flow`, runtime Flow-specific model/dependency projections | Generic `opl pack` lifecycle, `codex-personalization`, `ContributionDispatcher`, build-time `compile-opl-flow-capability-projections.mjs` |
+| **`one-person-lab-app` (OPL App)** | Desktop product truth, GUI/Settings contracts, Auto default model authority, Full offline bundle assembly | Direct parsing of `workflow-policy.json`, distributing `opl-flow` via Standard updater/Docker/Homebrew | Build-time `flow-capability-build-lock.ts`; engineering release hygiene reuses `worktree_absorption_audit.py` |
+| **`opl-studio`** | Desktop/WebUI/Docker Application Host, DSH/Cordis container, native Codex integration, 4 orthogonal sidebar surfaces | Parallel hand-written Flow dashboard business logic once MCP App host slot reaches parity | Mounts `opl-flow` MCP App + handles native thread/workspace jump; Settings reads `opl_flow_default_user_agents` |
+| **`app/opl-dsh`** | Lightweight official DSH enhancement, Team/Coordinator, official `ctx.worktrees` + narrow `writeScope` | Duplicate Flow React panel or duplicate worktree ledger; incompatible `instance.json` pointer schema | Peer carrier in discovery & auto-routing; thin MCP App host reading standard `instance.json#path` & passing `OPL_INSTANCE` |
+| **`app/opl-fleet-agent`** | Local Codex/AntiGravity token accounting, sanitized telemetry (`opl_fleet_agent_telemetry.v1`), local doctor (`opl_fleet_agent_provider.v1`) | Node admission, scheduling, leases, dispatch, or task completion verdicts | Read-only node telemetry consumed by Fleet Controller and Ambient Ops |
+| **`opl-release` + `opl-catalog`** | Horizontal multi-product release control, standard receipts (`opl.release-receipt.v1`), read-only observation, catalog trust root | Personal workflow rules or private ledger operations | Observes and orchestrates `opl-flow` releases alongside peer OPL products |
+| **Standard Agents (`mas`/`mag`/`rca`/`oma`/`obf`/`med-autocast`)** | Domain facts, quality verdicts, artifact authority, owner receipts, and human gates | Cross-repo personal task ledger or multi-carrier workstation custody | Orthogonal: domain stages run on Framework `Runway`; cross-project human goals may optionally be tracked in Flow |

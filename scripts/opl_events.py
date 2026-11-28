@@ -22,10 +22,11 @@ import uuid
 
 try:
     from . import opl_runtime as runtime, opl_state_store as state_store
-    from . import opl_execution, opl_ledger, opl_session_discovery, opl_supervisor
+    from . import opl_dsh_bridge, opl_execution, opl_ledger, opl_session_discovery, opl_supervisor
 except ImportError:  # Direct script execution.
     import opl_runtime as runtime
     import opl_state_store as state_store
+    import opl_dsh_bridge
     import opl_execution
     import opl_ledger
     import opl_session_discovery
@@ -61,7 +62,8 @@ EVENT_STATUSES = frozenset(
 )
 MAX_RETAINED_TERMINAL_EVENTS = 500
 MAX_RETRIES = 5
-CONTROL_BRIDGES = ("auto", "codex", "antigravity")
+CONTROL_BRIDGES = ("auto", "codex", "antigravity", "dsh")
+PEER_CONTROL_BRIDGES = ("codex", "antigravity", "dsh")
 EXECUTOR_ADAPTER_MAP = {
     "codex": "local-codex",
     "antigravity": "local-antigravity",
@@ -1553,6 +1555,33 @@ def default_antigravity_control_hook(
     ]
 
 
+def default_dsh_control_hook(
+    *,
+    instance_root: Path,
+    flow_root: Path | None = None,
+    dsh_control: str | None = None,
+    combination: str | None = None,
+    model: str | None = None,
+    sandbox: str = "workspace-write",
+    dry_run: bool = False,
+) -> list[str]:
+    """Build the subprocess hook invoking opl_dsh_bridge.py in control mode."""
+    resolved_flow = (flow_root or Path(__file__).resolve().parents[1]).expanduser().resolve()
+    return [
+        sys.executable,
+        str(resolved_flow / "scripts/opl_dsh_bridge.py"),
+        "control",
+        "--instance",
+        str(instance_root.expanduser().resolve()),
+        "--sandbox",
+        sandbox,
+        *(["--dsh-control", dsh_control] if dsh_control else []),
+        *(["--combination", combination] if combination else []),
+        *(["--model", model] if model else []),
+        *(["--dry-run"] if dry_run else []),
+    ]
+
+
 def default_control_hook(
     *,
     bridge: str = "codex",
@@ -1560,6 +1589,8 @@ def default_control_hook(
     flow_root: Path | None = None,
     codex_bin: str | None = None,
     agy_bin: str | None = None,
+    dsh_control: str | None = None,
+    dsh_combination: str | None = None,
     model: str | None = None,
     effort: str | None = None,
     sandbox: str = "workspace-write",
@@ -1587,6 +1618,16 @@ def default_control_hook(
             sandbox=sandbox,
             dry_run=dry_run,
         )
+    if bridge == "dsh":
+        return default_dsh_control_hook(
+            instance_root=instance_root,
+            flow_root=flow_root,
+            dsh_control=dsh_control,
+            combination=dsh_combination,
+            model=model,
+            sandbox=sandbox,
+            dry_run=dry_run,
+        )
     raise EventControlError(f"unsupported control bridge: {bridge!r}")
 
 
@@ -1598,32 +1639,43 @@ def _cli_available(binary_name: str, explicit: str | None) -> bool:
     return shutil.which(candidate) is not None
 
 
-def available_control_bridges(*, codex_bin: str | None = None, agy_bin: str | None = None) -> list[str]:
-    """Return locally available control-turn bridges in preference order."""
+def available_control_bridges(
+    *,
+    codex_bin: str | None = None,
+    agy_bin: str | None = None,
+    dsh_control: str | None = None,
+) -> list[str]:
+    """Return locally available peer control-turn bridges in preference order."""
     found: list[str] = []
     if _cli_available("codex", codex_bin):
         found.append("codex")
     if _cli_available("agy", agy_bin):
         found.append("antigravity")
+    if opl_dsh_bridge.probe_dsh_surface(dsh_control=dsh_control).get("available"):
+        found.append("dsh")
     return found
 
 
 def _carrier_from_issue(issue: dict[str, Any]) -> str | None:
     meta = issue.get("metadata") if isinstance(issue.get("metadata"), dict) else {}
     carrier = str(meta.get("execution_carrier") or "").strip().lower()
-    if carrier in {"codex", "antigravity"}:
+    if carrier in PEER_CONTROL_BRIDGES:
         return carrier
     exec_thread = str(meta.get("execution_thread") or "").strip().lower()
     if exec_thread.startswith("antigravity:"):
         return "antigravity"
     if exec_thread.startswith("codex:"):
         return "codex"
+    if exec_thread.startswith("dsh:"):
+        return "dsh"
     reqs = meta.get("opl_execution_requirements") if isinstance(meta.get("opl_execution_requirements"), dict) else {}
     adapter = str(reqs.get("adapter") or "").strip().lower()
     if adapter == "local-antigravity":
         return "antigravity"
     if adapter in {"local-codex", "remote-codex"}:
         return "codex"
+    if adapter == "local-dsh":
+        return "dsh"
     return None
 
 
@@ -1636,14 +1688,14 @@ def resolve_control_bridge_for_turn(
     available_bridges: Iterable[str] | None = None,
     default_bridge: str = "codex",
 ) -> str:
-    """Dynamically select the control-turn bridge ('codex' or 'antigravity') for one objective scope."""
+    """Dynamically select the peer control-turn bridge ('codex', 'antigravity', or 'dsh') for one objective scope."""
     avail = [
         b
-        for b in (available_bridges if available_bridges is not None else ("codex", "antigravity"))
-        if b in {"codex", "antigravity"}
+        for b in (available_bridges if available_bridges is not None else PEER_CONTROL_BRIDGES)
+        if b in PEER_CONTROL_BRIDGES
     ]
     if not avail:
-        avail = [default_bridge] if default_bridge in {"codex", "antigravity"} else ["codex"]
+        avail = [default_bridge] if default_bridge in PEER_CONTROL_BRIDGES else ["codex"]
 
     preferred: str | None = None
     for ev in events or []:
@@ -1653,7 +1705,7 @@ def resolve_control_bridge_for_turn(
         src = str(ev.get("source") or "").lower()
         payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
         ev_carrier = str(payload.get("execution_carrier") or payload.get("carrier") or "").strip().lower()
-        if ev_carrier in {"codex", "antigravity"}:
+        if ev_carrier in PEER_CONTROL_BRIDGES:
             preferred = ev_carrier
             break
         if obj_id.startswith("antigravity:") or src.startswith("antigravity:"):
@@ -1661,6 +1713,9 @@ def resolve_control_bridge_for_turn(
             break
         if obj_id.startswith(("thread:", "codex:")) or src.startswith("codex:"):
             preferred = "codex"
+            break
+        if obj_id.startswith("dsh:") or src.startswith("dsh:"):
+            preferred = "dsh"
             break
 
     if preferred is None:
@@ -1693,6 +1748,8 @@ def resolve_control_bridge_for_turn(
                 batch_carriers.add("antigravity")
             elif adapter in {"local-codex", "remote-codex"}:
                 batch_carriers.add("codex")
+            elif adapter == "local-dsh":
+                batch_carriers.add("dsh")
         if len(batch_carriers) == 1:
             preferred = next(iter(batch_carriers))
 
@@ -1709,6 +1766,8 @@ def build_auto_control_hook_resolver(
     flow_root: Path | None = None,
     codex_bin: str | None = None,
     agy_bin: str | None = None,
+    dsh_control: str | None = None,
+    dsh_combination: str | None = None,
     model: str | None = None,
     effort: str | None = None,
     sandbox: str = "workspace-write",
@@ -1716,14 +1775,14 @@ def build_auto_control_hook_resolver(
     available_bridges: Iterable[str] | None = None,
     default_bridge: str = "codex",
 ) -> Callable[[dict[str, Any], str | None, list[dict[str, Any]], dict[str, Any]], tuple[str, list[str]]]:
-    """Create a per-turn resolver routing Codex & AntiGravity objectives within one Router process."""
+    """Create a per-turn resolver routing Codex, AntiGravity, and OPL DSH objectives within one Router process."""
     avail = (
-        [b for b in available_bridges if b in {"codex", "antigravity"}]
+        [b for b in available_bridges if b in PEER_CONTROL_BRIDGES]
         if available_bridges is not None
-        else available_control_bridges(codex_bin=codex_bin, agy_bin=agy_bin)
+        else available_control_bridges(codex_bin=codex_bin, agy_bin=agy_bin, dsh_control=dsh_control)
     )
     if not avail:
-        avail = ["codex", "antigravity"]
+        avail = list(PEER_CONTROL_BRIDGES)
 
     hooks: dict[str, list[str]] = {}
     if "codex" in avail:
@@ -1742,6 +1801,16 @@ def build_auto_control_hook_resolver(
             agy_bin=agy_bin,
             model=model,
             effort=effort,
+            sandbox=sandbox,
+            dry_run=dry_run,
+        )
+    if "dsh" in avail:
+        hooks["dsh"] = default_dsh_control_hook(
+            instance_root=instance_root,
+            flow_root=flow_root,
+            dsh_control=dsh_control,
+            combination=dsh_combination,
+            model=model,
             sandbox=sandbox,
             dry_run=dry_run,
         )

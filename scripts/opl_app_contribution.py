@@ -63,7 +63,7 @@ def _resolve_instance(input_data: dict[str, Any]) -> tuple[Path | None, str | No
 
 def _sanitize_service(svc: dict[str, Any]) -> dict[str, Any]:
     raw_bridge = svc.get("bridge")
-    bridge = raw_bridge if raw_bridge in ("auto", "codex", "antigravity", "custom") else None
+    bridge = raw_bridge if raw_bridge in ("auto", "codex", "antigravity", "dsh", "custom") else None
     return {
         "schema": svc.get("schema", "opl_router_service_status.v1"),
         "platform": str(svc.get("platform") or ""),
@@ -72,6 +72,36 @@ def _sanitize_service(svc: dict[str, Any]) -> dict[str, Any]:
         "running": bool(svc.get("running")),
         "bridge": bridge,
     }
+
+
+def _resolve_tick_control_dispatch(
+    input_data: dict[str, Any],
+    root: Path,
+    *,
+    dry_run: bool,
+) -> tuple[list[str] | None, Any | None, str]:
+    if input_data.get("run_control_hook") is False:
+        return None, None, "none"
+    raw_bridge = _clean_text(input_data.get("bridge"), max_len=32).lower()
+    if raw_bridge in ("none", "off", "deterministic"):
+        return None, None, "none"
+    bridge = raw_bridge or "auto"
+    if bridge == "auto":
+        resolver = opl_events.build_auto_control_hook_resolver(
+            instance_root=root,
+            flow_root=opl_workflow.flow_root(),
+            dry_run=dry_run,
+        )
+        return None, resolver, "auto"
+    if bridge in opl_events.CONTROL_BRIDGES:
+        hook_argv = opl_events.default_control_hook(
+            bridge=bridge,
+            instance_root=root,
+            flow_root=opl_workflow.flow_root(),
+            dry_run=dry_run,
+        )
+        return hook_argv, None, bridge
+    raise opl_events.EventControlError(f"unsupported control bridge: {bridge!r}")
 
 
 def _sanitize_entry(
@@ -398,17 +428,26 @@ def action_send(input_data: dict[str, Any]) -> dict[str, Any]:
 
         tick_summary = None
         if run_now:
+            hook_argv, hook_resolver, resolved_bridge = _resolve_tick_control_dispatch(
+                input_data,
+                root,
+                dry_run=False,
+            )
             tick = opl_events.router_tick(
                 root,
                 bd,
                 state_dir=ev_dir,
                 snapshot_fn=lambda: opl_workflow.supervisor_snapshot(root, bd, "git"),
-                control_hook_argv=None,
+                control_hook_argv=hook_argv,
+                control_hook_resolver=hook_resolver,
+                auto_discover_sessions=bool(input_data.get("discover_sessions", False)),
                 runner=opl_workflow.run,
             )
             tick_summary = {
                 "status": str(tick.get("status") or ""),
+                "bridge": resolved_bridge,
                 "wake_agent": bool(tick.get("wake_agent")),
+                "hook_invoked": bool(tick.get("hook_invoked", False)),
                 "emitted_events": int(tick.get("emitted_events", 0)),
                 "turn_count": len(tick.get("turns") or []),
             }
@@ -487,15 +526,23 @@ def action_tick(input_data: dict[str, Any]) -> dict[str, Any]:
     if root is None:
         return {"ok": False, "state": "unavailable", "error": {"code": "instance_unavailable", "message": err}}
     dry_run = bool(input_data.get("dry_run", False))
+    discover_sessions = bool(input_data.get("discover_sessions", False))
     try:
         bd = opl_workflow.executable("bd", None)
         ev_dir = opl_events.default_event_state_dir(root)
+        hook_argv, hook_resolver, resolved_bridge = _resolve_tick_control_dispatch(
+            input_data,
+            root,
+            dry_run=dry_run,
+        )
         tick = opl_events.router_tick(
             root,
             bd,
             state_dir=ev_dir,
             snapshot_fn=lambda: opl_workflow.supervisor_snapshot(root, bd, "git"),
-            control_hook_argv=None,
+            control_hook_argv=hook_argv,
+            control_hook_resolver=hook_resolver,
+            auto_discover_sessions=discover_sessions,
             dry_run=dry_run,
             runner=opl_workflow.run,
         )
@@ -506,17 +553,26 @@ def action_tick(input_data: dict[str, Any]) -> dict[str, Any]:
     ) as exc:
         return {"ok": False, "state": "error", "error": {"code": "tick_failed", "message": str(exc)}}
 
+    hook_invoked = bool(tick.get("hook_invoked", False))
+    msg = (
+        f"已完成一轮事件路由与控制轮派发（bridge={resolved_bridge}）。"
+        if hook_invoked
+        else "已完成一轮确定性状态对齐与事件评估。"
+    )
     return {
         "ok": True,
         "state": "ready",
         "result": {
             "action": "router_tick",
             "dry_run": dry_run,
+            "bridge": resolved_bridge,
             "status": str(tick.get("status") or ""),
             "wake_agent": bool(tick.get("wake_agent")),
+            "hook_invoked": hook_invoked,
             "emitted_events": int(tick.get("emitted_events", 0)),
             "turn_count": len(tick.get("turns") or []),
-            "message": "已完成一轮确定性状态对齐与事件评估。",
+            "hook_results": list(tick.get("hook_results") or []),
+            "message": msg,
         },
         "readback": {"data_ref": DASHBOARD_REF, "input": {}},
     }
@@ -548,7 +604,7 @@ def action_service(input_data: dict[str, Any]) -> dict[str, Any]:
             except (TypeError, ValueError):
                 interval = 15.0
             raw_bridge = _clean_text(input_data.get("bridge"), max_len=32).lower()
-            if raw_bridge in ("auto", "codex", "antigravity"):
+            if raw_bridge in ("auto", "codex", "antigravity", "dsh"):
                 bridge = raw_bridge
                 use_codex = bridge == "codex"
             elif "use_codex_bridge" in input_data:

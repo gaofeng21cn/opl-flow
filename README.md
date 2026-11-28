@@ -6,15 +6,24 @@
 
 <h1 align="center">OPL Flow</h1>
 
-<p align="center"><strong>The Codex baseline and durable work-coordination layer</strong></p>
+<p align="center"><strong>Cross-carrier, cross-machine personal work control plane and engineering methodology package</strong></p>
 
 <p align="center">
   <img src="assets/branding/opl-flow-coordination.png" alt="OPL Flow routes goals and events through Router and Worker to outcomes, with Ledger preserving ongoing work and Fleet providing execution support when needed" width="100%" />
 </p>
 
-OPL Flow provides a concise user Profile, model recommendation, capability
-policy, and reusable Skills for Codex. Optional Beads-backed Ledger and Fleet
-capabilities preserve work ownership across tasks, repositories, and machines.
+OPL Flow is delivered as a **single-repo, two-layer package** (see
+[architecture vision](docs/architecture-vision.md)):
+
+- **Layer 1 · Lightweight Baseline**: concise user Profile (`AGENTS.md` / `TASTE.md`),
+  three router Skills (`$opl-flow`, `$software-development`, `$manage-codex-tasks`),
+  workflow capability policy, and optional AntiGravity baseline templates—usable with
+  zero daemon or private ledger setup.
+- **Layer 2 · Full Control Plane & Fleet Engine** (opt-in, non-degraded): private
+  Beads/Dolt Ledger with Obsidian + Bases archive and optional Linear projection,
+  zero-token unified event router across **Codex, AntiGravity, and OPL DSH**, Fleet
+  cross-machine continuity/leases/worktree custody, and the canonical `decision-dashboard`
+  MCP App.
 
 Flow is optional. Its absence does not block Codex, OPL Base, the App, another
 Package, or domain work. A missing recommended capability degrades the
@@ -94,23 +103,24 @@ Setup deploys capabilities. Explicit `$opl-flow start` additionally creates or
 reuses the Ledger Dashboard, Bead, Linear projection, and one hourly
 `OPL Flow Supervisor`. Core usage needs neither Linear nor Fleet.
 
-Flow's current model recommendation and capability selection are owned by
+Flow's personal workflow norms and Full offline bundle tool policy are declared in
 [workflow-policy.json](contracts/workflow-policy.json). Explicit user choices
-win; App owns Auto resolution and compatible fallback from the live Codex
-catalog. Flow does not inject a hidden prompt.
+win; OPL App owns Auto model resolution and compatible fallback from the live
+Codex catalog without runtime policy projection coupling. Flow does not inject
+a hidden prompt.
 
 ## Ownership
 
 | Component | Responsibility |
 | --- | --- |
-| Codex | Reasoning, tools, execution, and native task coordination |
-| OPL Flow | Profile and capability intent, workflow methods, Ledger adapter, Git lifecycle, and reusable Fleet engine |
-| OPL Framework and native carrier | Package lifecycle, Profile materialization, capability projections, and installed readback |
-| OPL Ledger / Beads | Durable objectives, dependencies, current execution owner, checkpoints, and remaining work |
-| Obsidian + Bases | Complete human task archive with motivation, outcomes, remaining work, and evidence |
-| Linear | Optional active-goal projection with narrowly scoped fields |
-| GitHub and artifact owners | Canonical source and delivery evidence |
-| OPL Fleet | Fresh node/workspace admission, capacity leases, and execution continuity |
+| Codex / AntiGravity / OPL DSH | Peer execution carriers for reasoning, tools, native sessions, and worktree execution |
+| OPL Flow | Two-layer personal control plane: Profile/Skills baseline, zero-token multi-carrier Router, Beads/Dolt Ledger adapter, Fleet engine, Worktree custody/absorption audit, and canonical `decision-dashboard` MCP App |
+| OPL Framework (`one-person-lab`) | Generic `opl pack` lifecycle, `opld` / `Runway` / application-scoped refs-only `packages/ledger`, Profile template readback, and build-time Full capability lock compiler |
+| OPL App (`one-person-lab-app`) & Studio / DSH Hosts | Desktop product truth, Auto default model authority, Full bundle assembly, and thin host shell integration for the Flow MCP App |
+| OPL Fleet Agent (`app/opl-fleet-agent`) | Read-only local token accounting, sanitized telemetry, and host doctor (no scheduling or lease authority) |
+| OPL Release & Catalog (`opl-release`, `opl-catalog`) | Horizontal multi-product release automation, standard receipts, and package catalog trust root |
+| Standard Agents (`mas`, `mag`, `rca`, `oma`, `obf`, `med-autocast`) | Domain facts, quality verdicts, artifact authority, owner receipts, and human gates |
+| OPL Ledger / Beads + Obsidian + Linear | Durable personal objectives (Beads/Dolt), complete human archive (Obsidian + Bases), and optional active-goal portal (Linear) |
 | Private OPL Instance | Private Ledger, topology, policy, operations, and personal overlays |
 
 Fleet workspace and owner-migration contracts are implemented in source.

@@ -3716,7 +3716,7 @@ class CodexFleetTests(unittest.TestCase):
             with (
                 mock.patch.object(fleet.Path, "home", return_value=home),
                 patch_fleet(
-                    "STATE_ROOT", home / ".local/state/codex-fleet"
+                    "STATE_ROOT", home / ".local/state/opl-flow/fleet"
                 ),
                 mock.patch.object(fleet.os, "getuid", return_value=501),
                 patch_fleet("run") as command,

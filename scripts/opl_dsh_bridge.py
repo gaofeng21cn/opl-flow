@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""OPL DSH bridge reusing OPL DSH public control CLI for bounded worker slices.
+"""OPL DSH bridge reusing OPL DSH public control CLI for stateless control turns and bounded worker slices.
 
 Zero Fleet imports. Never writes raw credentials or invents a second DSH agent loop.
 """
@@ -86,6 +86,163 @@ def probe_dsh_surface(
         "enabled_combinations": len(enabled_combos),
         "combinations": enabled_combos,
     }
+
+
+def _extract_embedded_control_receipt(receipt: dict[str, Any]) -> dict[str, Any] | None:
+    if receipt.get("schema") == bridge_common.CONTROL_RECEIPT_SCHEMA_NAME:
+        return bridge_common.validate_control_receipt(receipt)
+    output_text = receipt.get("outputText")
+    if isinstance(output_text, str) and output_text.strip():
+        raw = output_text.strip()
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return None
+        if isinstance(parsed, dict) and parsed.get("schema") == bridge_common.CONTROL_RECEIPT_SCHEMA_NAME:
+            return bridge_common.validate_control_receipt(parsed)
+    return None
+
+
+def run_control_turn(
+    plan: dict[str, Any],
+    *,
+    instance_root: Path | None = None,
+    cwd: Path | None = None,
+    dsh_control: str | None = None,
+    combination: str | None = None,
+    model: str | None = None,
+    sandbox: str | None = None,
+    node_bin: str | None = None,
+    timeout_seconds: int = 600,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Execute or dispatch a stateless OPL Flow control turn via OPL DSH public `control.mjs`."""
+    if not isinstance(plan, dict) or plan.get("schema") != "opl_control_turn_plan.v1":
+        raise BridgeError("control mode expects opl_control_turn_plan.v1 input")
+
+    try:
+        opl_execution.sanitize_check(plan, label="control_turn_plan")
+    except opl_execution.ExecutionError as exc:
+        raise BridgeError(str(exc)) from exc
+
+    if bridge_common.is_noop_control_plan(plan):
+        return bridge_common.noop_control_receipt(plan)
+
+    resolved_cwd = (cwd or instance_root or flow_root()).expanduser().resolve()
+    resolved_sandbox = bridge_common.resolve_sandbox_mode(None, explicit_sandbox=sandbox)
+    prompt = bridge_common.control_prompt(plan, instance_root=instance_root)
+    schema_path = bridge_common.control_receipt_schema_path()
+    if not schema_path.is_file():
+        raise BridgeError(f"control receipt schema is missing: {schema_path}")
+
+    node_exec = node_bin if dry_run and node_bin else ("node" if dry_run else resolve_node_bin(node_bin))
+    if dry_run:
+        try:
+            ctrl_path = resolve_dsh_control_script(dsh_control)
+        except BridgeError:
+            ctrl_path = Path(dsh_control) if dsh_control else Path("opl-dsh-official/control.mjs")
+    else:
+        ctrl_path = resolve_dsh_control_script(dsh_control)
+
+    subcommand = "delegate" if (combination or model) else "dispatch"
+    root_obj = str(plan.get("root_objective_id") or "opl-flow-control")
+    trigger_ids = [str(item) for item in (plan.get("trigger_event_ids") or []) if str(item).strip()]
+    operation_id = f"ctrl-{trigger_ids[0]}" if trigger_ids else f"ctrl-{root_obj}"
+
+    with tempfile.TemporaryDirectory(prefix="opl-dsh-ctrl-") as tmp:
+        prompt_file = (Path(tmp) / "control-prompt.txt").resolve()
+        prompt_file.write_text(prompt, encoding="utf-8")
+        argv = [
+            node_exec,
+            str(ctrl_path),
+            subcommand,
+            "--task",
+            root_obj,
+            "--operation",
+            operation_id,
+            "--cwd",
+            str(resolved_cwd),
+            "--prompt-file",
+            str(prompt_file),
+            *(["--combination", combination] if combination and subcommand == "delegate" else []),
+            *(["--model", model] if model and subcommand == "delegate" else []),
+        ]
+        if dry_run:
+            return {
+                "schema": "opl_dsh_bridge_dry_run.v1",
+                "mode": "control",
+                "subcommand": subcommand,
+                "argv": argv,
+                "cwd": str(resolved_cwd),
+                "sandbox": resolved_sandbox,
+                "combination": combination,
+                "prompt": prompt,
+            }
+
+        try:
+            proc = runtime.run_with_retry(
+                lambda: subprocess.run(
+                    argv,
+                    cwd=resolved_cwd,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_seconds,
+                    check=False,
+                ),
+                attempts=2,
+                min_wait=0.05,
+                max_wait=0.25,
+                retry_on=(BlockingIOError, InterruptedError),
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise BridgeError(f"OPL DSH control turn timed out after {timeout_seconds}s") from exc
+        except OSError as exc:
+            raise BridgeError(f"OPL DSH control turn failed to start: {exc}") from exc
+
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+            raise BridgeError(f"OPL DSH control turn failed: {detail}")
+
+        raw_out = (proc.stdout or "").strip()
+        if not raw_out:
+            raise BridgeError("OPL DSH control turn produced empty output")
+        try:
+            receipt = json.loads(raw_out)
+        except json.JSONDecodeError as exc:
+            raise BridgeError("OPL DSH control turn output is not valid JSON") from exc
+        if not isinstance(receipt, dict):
+            raise BridgeError("OPL DSH control turn output must be a JSON object")
+
+        if subcommand == "dispatch" and receipt.get("accepted") is False:
+            raise BridgeError("OPL DSH control turn dispatch was not accepted")
+
+        embedded = _extract_embedded_control_receipt(receipt)
+        if embedded is not None:
+            return embedded
+
+        task_ref = str(
+            receipt.get("taskId")
+            or receipt.get("requestId")
+            or receipt.get("sessionId")
+            or receipt.get("id")
+            or operation_id
+        )
+        session_id = receipt.get("sessionId") or receipt.get("id")
+        dispatched_refs = [f"dsh:task:{task_ref}"]
+        if isinstance(session_id, str) and session_id.strip():
+            dispatched_refs.append(f"dsh:session:{session_id.strip()}")
+
+        candidate = {
+            "schema": bridge_common.CONTROL_RECEIPT_SCHEMA_NAME,
+            "root_objective_id": plan.get("root_objective_id"),
+            "status": "dispatched",
+            "actions_taken": [f"dsh:{subcommand}:{task_ref}"],
+            "dispatched_attempts": dispatched_refs,
+            "needs_human_action": False,
+            "summary": f"Dispatched OPL Flow control turn via OPL DSH ({subcommand}:{task_ref}).",
+            "next_step": "Await OPL DSH control turn completion or task_feedback event.",
+        }
+        return bridge_common.validate_control_receipt(candidate)
 
 
 def run_worker_slice(
@@ -234,6 +391,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     cat.add_argument("--dsh-control")
     cat.add_argument("--dsh-home", type=Path)
 
+    ctrl = subparsers.add_parser("control", help="run stateless control turn via OPL DSH")
+    ctrl.add_argument("--plan-json")
+    ctrl.add_argument("--instance", type=Path)
+    ctrl.add_argument("--dsh-control")
+    ctrl.add_argument("--combination")
+    ctrl.add_argument("--model")
+    ctrl.add_argument("--sandbox", choices=bridge_common.SANDBOX_MODES)
+    ctrl.add_argument("--node-bin")
+    ctrl.add_argument("--cwd", type=Path)
+    ctrl.add_argument("--timeout-seconds", type=int, default=600)
+    ctrl.add_argument("--dry-run", action="store_true")
+
     wrk = subparsers.add_parser("worker", help="dispatch bounded worker slice via OPL DSH")
     wrk.add_argument("--handoff-json")
     wrk.add_argument("--dsh-control")
@@ -252,6 +421,20 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.mode == "catalog":
             result = probe_dsh_surface(dsh_control=args.dsh_control, dsh_home=args.dsh_home)
+        elif args.mode == "control":
+            plan = bridge_common.load_json_arg(args.plan_json, allow_stdin=True)
+            result = run_control_turn(
+                plan,
+                instance_root=args.instance,
+                cwd=args.cwd,
+                dsh_control=args.dsh_control,
+                combination=args.combination,
+                model=args.model,
+                sandbox=args.sandbox,
+                node_bin=args.node_bin,
+                timeout_seconds=args.timeout_seconds,
+                dry_run=args.dry_run,
+            )
         else:
             handoff = bridge_common.load_json_arg(args.handoff_json, env_var="OPL_HANDOFF_PATH")
             manifest = None

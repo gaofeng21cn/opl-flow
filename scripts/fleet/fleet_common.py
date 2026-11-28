@@ -27,11 +27,23 @@ FLEET_ENTRY_SCRIPT = SCRIPTS_DIR / "opl_fleet.py"
 
 CONTROL_ROOT = FLOW_ROOT
 
-CONFIG_PATH = Path.home() / ".config/codex-fleet/node.json"
+DEFAULT_CONFIG_PATH = Path.home() / ".config/opl-flow/fleet/node.json"
 
-ROUTES_PATH = Path.home() / ".config/codex-fleet/routes.json"
+DEFAULT_ROUTES_PATH = Path.home() / ".config/opl-flow/fleet/routes.json"
 
-STATE_ROOT = Path.home() / ".local/state/codex-fleet"
+DEFAULT_STATE_ROOT = Path.home() / ".local/state/opl-flow/fleet"
+
+LEGACY_CONFIG_PATH = Path.home() / ".config/codex-fleet/node.json"
+
+LEGACY_ROUTES_PATH = Path.home() / ".config/codex-fleet/routes.json"
+
+LEGACY_STATE_ROOT = Path.home() / ".local/state/codex-fleet"
+
+CONFIG_PATH = DEFAULT_CONFIG_PATH
+
+ROUTES_PATH = DEFAULT_ROUTES_PATH
+
+STATE_ROOT = DEFAULT_STATE_ROOT
 
 INSTANCE_POINTER_PATH = Path.home() / ".config/opl-flow/instance.json"
 
@@ -252,6 +264,24 @@ def instance_pointer() -> Path | None:
     return Path(pointer["path"]).expanduser().resolve()
 
 
+def active_config_path() -> Path:
+    """Resolve canonical Fleet node config with read-only fallback to legacy codex-fleet path."""
+    if CONFIG_PATH.is_file():
+        return CONFIG_PATH
+    if CONFIG_PATH == DEFAULT_CONFIG_PATH and LEGACY_CONFIG_PATH.is_file():
+        return LEGACY_CONFIG_PATH
+    return CONFIG_PATH
+
+
+def active_routes_path() -> Path:
+    """Resolve canonical Fleet routes config with read-only fallback to legacy codex-fleet path."""
+    if ROUTES_PATH.is_file():
+        return ROUTES_PATH
+    if ROUTES_PATH == DEFAULT_ROUTES_PATH and LEGACY_ROUTES_PATH.is_file():
+        return LEGACY_ROUTES_PATH
+    return ROUTES_PATH
+
+
 def assert_instance_binding(instance: Path, bound: Path | None) -> None:
     """The existing node config, routes and state directory form one namespace."""
     if bound is not None and instance != bound:
@@ -259,8 +289,9 @@ def assert_instance_binding(instance: Path, bound: Path | None) -> None:
             "Fleet node state is bound to another OPL Instance; "
             "use a separate OS user or explicitly migrate the existing node binding"
         )
-    if CONFIG_PATH.is_file():
-        enrolled = read_json(CONFIG_PATH).get("repository")
+    config_file = active_config_path()
+    if config_file.is_file():
+        enrolled = read_json(config_file).get("repository")
         requested = read_json(instance / "fleet/fleet.json").get("repository")
         if enrolled and enrolled != requested:
             raise FleetError("Fleet node enrollment belongs to another Instance repository")
@@ -394,8 +425,9 @@ def normalize_node_id(value: str) -> str:
 def node_identity(explicit: str | None = None) -> str:
     if explicit:
         return normalize_node_id(explicit)
-    if CONFIG_PATH.is_file():
-        configured = str(read_json(CONFIG_PATH).get("node_id", ""))
+    config_file = active_config_path()
+    if config_file.is_file():
+        configured = str(read_json(config_file).get("node_id", ""))
         if configured:
             return normalize_node_id(configured)
     return normalize_node_id(socket.gethostname().split(".")[0])

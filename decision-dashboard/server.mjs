@@ -50,6 +50,7 @@ const TAB_VALUES = [
 const openInputSchema = z
   .object({
     instance_path: z.string().min(1).optional(),
+    host_carrier: z.enum(['codex', 'antigravity', 'dsh']).optional(),
     tab: z.enum(TAB_VALUES).optional(),
     bead_id: z.string().min(1).optional(),
   })
@@ -66,6 +67,8 @@ const sendInputSchema = z
     session_ref: z.string().min(1).max(160).optional(),
     priority: z.number().int().min(0).max(4).optional(),
     now: z.boolean().optional(),
+    bridge: z.enum(['auto', 'codex', 'antigravity', 'dsh', 'none']).optional(),
+    discover_sessions: z.boolean().optional(),
     request_id: z.string().regex(/^[A-Za-z0-9_-]{1,100}$/).optional(),
   })
   .strict();
@@ -82,6 +85,8 @@ const approveInputSchema = z
 const tickInputSchema = z
   .object({
     instance_path: z.string().min(1).optional(),
+    bridge: z.enum(['auto', 'codex', 'antigravity', 'dsh', 'none']).optional(),
+    discover_sessions: z.boolean().optional(),
     dry_run: z.boolean().optional(),
   })
   .strict();
@@ -91,7 +96,7 @@ const serviceInputSchema = z
     instance_path: z.string().min(1).optional(),
     action: z.enum(['up', 'down']),
     confirmed: z.literal(true),
-    bridge: z.enum(['auto', 'codex', 'antigravity']).optional(),
+    bridge: z.enum(['auto', 'codex', 'antigravity', 'dsh']).optional(),
     interval_seconds: z.number().min(5).max(3600).optional(),
     dry_run: z.boolean().optional(),
   })
@@ -266,7 +271,7 @@ export function createMcpServer({
         const focus = openInputSchema.parse(rawInput ?? {});
         const data = await invoke('dashboard', {
           include_local_navigation: true,
-          host_carrier: 'antigravity',
+          host_carrier: focus.host_carrier || 'antigravity',
           ...(focus.instance_path ? { instance_path: focus.instance_path } : {}),
         });
         const summary = summarizeDashboard(data);

@@ -788,6 +788,42 @@ def workflow_status(
             "error": str(exc),
             "owner": "opl-flow",
         }
+    root_dir = flow_root()
+    profile_manifest = root_dir / "profile" / "manifest.json"
+    workflow_policy = root_dir / "contracts" / "workflow-policy.json"
+    router_skills = [
+        name
+        for name in ("opl-flow", "software-development", "manage-codex-tasks")
+        if (root_dir / "skills" / name / "SKILL.md").is_file()
+    ]
+    peer_bridges = [
+        name
+        for name, probe in (
+            ("codex", payload["codex"]),
+            ("antigravity", payload["antigravity"]),
+            ("dsh", payload["dsh"]),
+        )
+        if probe.get("available")
+    ]
+    payload["layers"] = {
+        "architecture": "single_repo_two_layer.v1",
+        "layer1_baseline": {
+            "ready": profile_manifest.is_file() and workflow_policy.is_file() and len(router_skills) == 3,
+            "requires_instance": False,
+            "requires_daemon": False,
+            "profile_manifest_present": profile_manifest.is_file(),
+            "workflow_policy_present": workflow_policy.is_file(),
+            "router_skills": router_skills,
+        },
+        "layer2_control_plane": {
+            "enabled": instance is not None,
+            "instance_bound": instance is not None,
+            "beads_available": bool(payload["beads"].get("available")),
+            "fleet_available": bool(payload["fleet"].get("available")),
+            "peer_bridges_available": peer_bridges,
+            "mcp_app_present": (root_dir / "decision-dashboard" / "server.bundle.mjs").is_file(),
+        },
+    }
     return payload
 
 
@@ -978,6 +1014,7 @@ def parser() -> argparse.ArgumentParser:
     router_tick_p.add_argument("--discover-sessions", action=argparse.BooleanOptionalAction, default=False)
     router_tick_p.add_argument("--codex-bin")
     router_tick_p.add_argument("--agy-bin")
+    router_tick_p.add_argument("--dsh-control")
     router_tick_p.add_argument("--model")
     router_tick_p.add_argument("--effort", choices=opl_antigravity_bridge.AGY_EFFORTS)
     router_tick_p.add_argument("--sandbox", default="workspace-write")
@@ -996,6 +1033,7 @@ def parser() -> argparse.ArgumentParser:
     router_watch_p.add_argument("--discover-sessions", action=argparse.BooleanOptionalAction, default=True)
     router_watch_p.add_argument("--codex-bin")
     router_watch_p.add_argument("--agy-bin")
+    router_watch_p.add_argument("--dsh-control")
     router_watch_p.add_argument("--model")
     router_watch_p.add_argument("--effort", choices=opl_antigravity_bridge.AGY_EFFORTS)
     router_watch_p.add_argument("--sandbox", default="workspace-write")
@@ -1006,6 +1044,7 @@ def parser() -> argparse.ArgumentParser:
     router_inst_p.add_argument("--use-codex-bridge", action=argparse.BooleanOptionalAction, default=True)
     router_inst_p.add_argument("--codex-bin")
     router_inst_p.add_argument("--agy-bin")
+    router_inst_p.add_argument("--dsh-control")
     router_inst_p.add_argument("--model")
     router_inst_p.add_argument("--effort", choices=opl_antigravity_bridge.AGY_EFFORTS)
     router_inst_p.add_argument("--control-hook-json")
@@ -1059,6 +1098,7 @@ def parser() -> argparse.ArgumentParser:
     up_p.add_argument("--bridge", choices=opl_events.CONTROL_BRIDGES)
     up_p.add_argument("--codex-bin")
     up_p.add_argument("--agy-bin")
+    up_p.add_argument("--dsh-control")
     up_p.add_argument("--model")
     up_p.add_argument("--effort", choices=opl_antigravity_bridge.AGY_EFFORTS)
     up_p.add_argument("--foreground", action="store_true")
@@ -1106,6 +1146,7 @@ def parser() -> argparse.ArgumentParser:
     send_p.add_argument("--use-codex-bridge", action="store_true")
     send_p.add_argument("--codex-bin")
     send_p.add_argument("--agy-bin")
+    send_p.add_argument("--dsh-control")
     send_p.add_argument("--model")
     send_p.add_argument("--effort", choices=opl_antigravity_bridge.AGY_EFFORTS)
     send_p.add_argument("--json", action="store_true")
@@ -1171,6 +1212,7 @@ def _resolve_control_dispatch_from_args(
             flow_root=flow_root(),
             codex_bin=getattr(args, "codex_bin", None),
             agy_bin=getattr(args, "agy_bin", None),
+            dsh_control=getattr(args, "dsh_control", None),
             model=getattr(args, "model", None),
             effort=getattr(args, "effort", None),
             sandbox=getattr(args, "sandbox", "workspace-write"),
@@ -1183,6 +1225,7 @@ def _resolve_control_dispatch_from_args(
         flow_root=flow_root(),
         codex_bin=getattr(args, "codex_bin", None),
         agy_bin=getattr(args, "agy_bin", None),
+        dsh_control=getattr(args, "dsh_control", None),
         model=getattr(args, "model", None),
         effort=getattr(args, "effort", None),
         sandbox=getattr(args, "sandbox", "workspace-write"),
@@ -1278,6 +1321,7 @@ def main(argv: list[str] | None = None) -> int:
                         flow_root=flow_root(),
                         codex_bin=args.codex_bin,
                         agy_bin=args.agy_bin,
+                        dsh_control=args.dsh_control,
                         model=args.model,
                         effort=args.effort,
                         dry_run=args.dry_run,
@@ -1290,6 +1334,7 @@ def main(argv: list[str] | None = None) -> int:
                         flow_root=flow_root(),
                         codex_bin=args.codex_bin,
                         agy_bin=args.agy_bin,
+                        dsh_control=args.dsh_control,
                         model=args.model,
                         effort=args.effort,
                         dry_run=args.dry_run,
@@ -1314,6 +1359,7 @@ def main(argv: list[str] | None = None) -> int:
                     bridge=selected_bridge,
                     codex_bin=args.codex_bin,
                     agy_bin=args.agy_bin,
+                    dsh_control=args.dsh_control,
                     model=args.model,
                     effort=args.effort,
                     dry_run=args.dry_run,
@@ -1328,9 +1374,10 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 mode_hint = "（dry-run 预览）" if args.dry_run else "已启动后台事件驱动引擎"
                 bridge_hint = {
-                    "auto": "Auto（自动路由 Codex + AntiGravity，联动 OPL DSH）",
+                    "auto": "Auto（三载体自动路由：Codex + AntiGravity + OPL DSH）",
                     "antigravity": "AntiGravity",
                     "codex": "Codex",
+                    "dsh": "OPL DSH",
                 }.get(selected_bridge, selected_bridge)
                 print(
                     f"OPL Flow {mode_hint}\n"
@@ -1359,6 +1406,7 @@ def main(argv: list[str] | None = None) -> int:
                     bridge=args.bridge,
                     codex_bin=args.codex_bin,
                     agy_bin=args.agy_bin,
+                    dsh_control=args.dsh_control,
                     model=args.model,
                     effort=args.effort,
                     control_hook_argv=hook_argv,

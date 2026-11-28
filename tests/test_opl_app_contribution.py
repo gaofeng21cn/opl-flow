@@ -366,6 +366,85 @@ class OplAppContributionTests(unittest.TestCase):
             self.assertEqual(mocked_inst.call_args.kwargs["bridge"], "antigravity")
             self.assertFalse(mocked_inst.call_args.kwargs["use_codex_bridge"])
 
+    def test_action_tick_and_send_now_attach_auto_control_hook_resolver(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            instance = Path(tmp) / "opl-instance-demo"
+            instance.mkdir()
+            fake_resolver = object()
+            fake_tick = {
+                "schema": "opl_router_tick.v1",
+                "status": "dispatched",
+                "wake_agent": True,
+                "hook_invoked": True,
+                "emitted_events": 1,
+                "turns": [{"root_objective_id": "opl-1"}],
+                "hook_results": [{"root_objective_id": "opl-1", "status": "acked", "bridge": "codex"}],
+            }
+
+            # Default action_tick wires build_auto_control_hook_resolver (bridge="auto")
+            with (
+                mock.patch.object(opl_workflow, "executable", return_value="bd"),
+                mock.patch.object(opl_events, "build_auto_control_hook_resolver", return_value=fake_resolver) as mocked_resolver,
+                mock.patch.object(opl_events, "router_tick", return_value=fake_tick) as mocked_tick,
+            ):
+                resp = adapter.action_tick({"instance_path": str(instance)})
+            self.assertTrue(resp["ok"])
+            self.assertEqual(resp["result"]["bridge"], "auto")
+            self.assertTrue(resp["result"]["hook_invoked"])
+            self.assertEqual(resp["result"]["hook_results"][0]["bridge"], "codex")
+            mocked_resolver.assert_called_once()
+            self.assertIsNone(mocked_tick.call_args.kwargs["control_hook_argv"])
+            self.assertIs(mocked_tick.call_args.kwargs["control_hook_resolver"], fake_resolver)
+
+            # Deterministic opt-out (bridge="none" or run_control_hook=False) disables hooks
+            with (
+                mock.patch.object(opl_workflow, "executable", return_value="bd"),
+                mock.patch.object(opl_events, "router_tick", return_value={**fake_tick, "hook_invoked": False, "status": "events_pending"}) as mocked_det,
+            ):
+                det_resp = adapter.action_tick({"instance_path": str(instance), "bridge": "none"})
+            self.assertTrue(det_resp["ok"])
+            self.assertEqual(det_resp["result"]["bridge"], "none")
+            self.assertFalse(det_resp["result"]["hook_invoked"])
+            self.assertIsNone(mocked_det.call_args.kwargs["control_hook_argv"])
+            self.assertIsNone(mocked_det.call_args.kwargs["control_hook_resolver"])
+
+            # Explicit bridge forwards default_control_hook argv
+            with (
+                mock.patch.object(opl_workflow, "executable", return_value="bd"),
+                mock.patch.object(opl_events, "default_control_hook", return_value=["python3", "codex_hook.py"]) as mocked_hook,
+                mock.patch.object(opl_events, "router_tick", return_value=fake_tick) as mocked_codex_tick,
+            ):
+                codex_resp = adapter.action_tick({"instance_path": str(instance), "bridge": "codex"})
+            self.assertTrue(codex_resp["ok"])
+            self.assertEqual(codex_resp["result"]["bridge"], "codex")
+            mocked_hook.assert_called_once()
+            self.assertEqual(mocked_codex_tick.call_args.kwargs["control_hook_argv"], ["python3", "codex_hook.py"])
+            self.assertIsNone(mocked_codex_tick.call_args.kwargs["control_hook_resolver"])
+
+            # Invalid bridge fails cleanly
+            with mock.patch.object(opl_workflow, "executable", return_value="bd"):
+                bad_resp = adapter.action_tick({"instance_path": str(instance), "bridge": "invalid-bridge"})
+            self.assertFalse(bad_resp["ok"])
+            self.assertEqual(bad_resp["error"]["code"], "tick_failed")
+
+            # action_send(now=True) also wires auto control hook resolver
+            with (
+                mock.patch.object(opl_workflow, "executable", return_value="bd"),
+                mock.patch.object(opl_events, "build_auto_control_hook_resolver", return_value=fake_resolver),
+                mock.patch.object(opl_events, "router_tick", return_value=fake_tick) as mocked_send_tick,
+            ):
+                sent = adapter.action_send({
+                    "instance_path": str(instance),
+                    "objective_id": "opl-1",
+                    "message": "立即触发自动路由",
+                    "now": True,
+                    "request_id": "req-now-1",
+                })
+            self.assertTrue(sent["ok"])
+            self.assertEqual(sent["result"]["router_tick"]["bridge"], "auto")
+            self.assertTrue(sent["result"]["router_tick"]["hook_invoked"])
+            self.assertIs(mocked_send_tick.call_args.kwargs["control_hook_resolver"], fake_resolver)
+
     def test_instance_pointer_resolution_enforces_0600_and_schema(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -423,7 +502,10 @@ class OplAppContributionTests(unittest.TestCase):
     def test_mcp_server_requests_local_navigation_titles_for_antigravity(self) -> None:
         server_src = (REPO_ROOT / "decision-dashboard/server.mjs").read_text(encoding="utf-8")
         self.assertIn("include_local_navigation: true", server_src)
-        self.assertIn("host_carrier: 'antigravity'", server_src)
+        self.assertIn("host_carrier: focus.host_carrier || 'antigravity'", server_src)
+        app_src = (REPO_ROOT / "decision-dashboard/app.js").read_text(encoding="utf-8")
+        self.assertIn("opl_flow_host_navigation_intent.v1", app_src)
+        self.assertIn('value="dsh"', app_src)
 
     def test_bundled_mcp_server_stdio_jsonrpc_handshake_and_tools(self) -> None:
         node = shutil.which("node")

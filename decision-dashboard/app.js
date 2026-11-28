@@ -83,6 +83,68 @@ function instanceArg() {
   return state.focus.instance_path ? { instance_path: state.focus.instance_path } : {};
 }
 
+function dashboardArg() {
+  return {
+    ...instanceArg(),
+    ...(state.focus.host_carrier ? { host_carrier: state.focus.host_carrier } : {}),
+  };
+}
+
+function hostNavigationButton(entry, { isSession = false } = {}) {
+  const mode = entry.jump_mode;
+  const payload = {
+    schema: 'opl_flow_host_navigation_intent.v1',
+    jump_mode: mode || 'external_focus_only',
+    execution_carrier: isSession ? entry.carrier || null : entry.execution_carrier || null,
+    bead_id: isSession ? entry.bound_bead_id || null : entry.bead_id || null,
+    session_ref: isSession ? entry.session_ref || null : entry.bound_session_ref || null,
+    session_id: entry.session_id || null,
+    thread_id: entry.thread_id || null,
+    workspace_path: entry.workspace_path || null,
+  };
+  const encoded = escapeHtml(JSON.stringify(payload));
+  if (mode === 'native_switch' && (entry.thread_id || entry.session_id)) {
+    return `<button class="dsh-button" type="button" data-host-navigate="${encoded}" ${state.busy ? 'disabled' : ''}>切换原生会话</button>`;
+  }
+  if (mode === 'launch_new' && entry.workspace_path) {
+    return `<button class="dsh-button" type="button" data-host-navigate="${encoded}" ${state.busy ? 'disabled' : ''}>在工作区新建会话</button>`;
+  }
+  return '';
+}
+
+function emitHostNavigationIntent(intent) {
+  try {
+    window.parent?.postMessage(
+      {
+        type: 'opl_flow.host_navigate',
+        ...intent,
+      },
+      '*',
+    );
+  } catch {
+    // standalone browser preview without parent frame
+  }
+  if (app.getHostCapabilities?.()?.updateModelContext) {
+    const targetDesc =
+      intent.jump_mode === 'native_switch'
+        ? `切换至原生会话 ${intent.thread_id || intent.session_id || ''}`
+        : `在工作区 ${intent.workspace_path || ''} 新建会话`;
+    app
+      .updateModelContext({
+        content: [{ type: 'text', text: `请求宿主执行跳转：${targetDesc}` }],
+        structuredContent: { host_navigation_intent: intent },
+      })
+      .catch(() => {});
+  }
+  setBanner(
+    intent.jump_mode === 'native_switch'
+      ? `已向宿主发送原生会话切换请求（${intent.thread_id || intent.session_id || intent.bead_id || ''}）。`
+      : `已向宿主发送新建会话请求（${intent.workspace_path || intent.bead_id || ''}）。`,
+    false,
+  );
+  render();
+}
+
 function applyHostContext(context) {
   if (context?.theme) applyDocumentTheme(context.theme);
   document.body.toggleAttribute(
@@ -273,7 +335,7 @@ async function refresh(bannerOnSuccess = '') {
   try {
     const isBeadTab = state.activeTab === 'attention' || state.activeTab === 'objectives';
     const payload = await callServer('open_opl_flow_dashboard', {
-      ...instanceArg(),
+      ...dashboardArg(),
       ...(state.activeTab ? { tab: state.activeTab } : {}),
       ...(state.selectedId && isBeadTab ? { bead_id: state.selectedId } : {}),
     });
@@ -349,6 +411,7 @@ function renderObjectiveRow(entry, isArchiveCandidate) {
           ? `<span class="pill">持有方：${escapeHtml(carrier)}</span>`
           : ''
       }
+      ${hostNavigationButton(entry, { isSession: false })}
       ${
         isArchiveCandidate
           ? `<button class="dsh-button primary" type="button" data-open-approve="${escapeHtml(entry.bead_id)}" ${state.busy ? 'disabled' : ''}>批准归档…</button>`
@@ -394,6 +457,7 @@ function renderSessionRow(sess) {
     </div>
     <div class="row-actions">
       <span class="pill">${escapeHtml(carrierName)}</span>
+      ${hostNavigationButton(sess, { isSession: true })}
       <button class="dsh-button" type="button" data-bind-session="${escapeHtml(sess.session_ref)}" ${state.busy ? 'disabled' : ''}>投递任务到此会话</button>
     </div>
   </div>`;
@@ -433,9 +497,10 @@ function renderDialog() {
             ? `<div class="field">
                 <label for="service-bridge-select">默认控制桥接器</label>
                 <select id="service-bridge-select" name="bridge" class="dsh-input">
-                  <option value="auto" ${state.serviceBridge === 'auto' ? 'selected' : ''}>Auto（多载体自动路由：Codex + AntiGravity + DSH）</option>
+                  <option value="auto" ${state.serviceBridge === 'auto' ? 'selected' : ''}>Auto（三载体自动路由：Codex + AntiGravity + OPL DSH）</option>
                   <option value="codex" ${state.serviceBridge === 'codex' ? 'selected' : ''}>Codex CLI (codex exec)</option>
                   <option value="antigravity" ${state.serviceBridge === 'antigravity' ? 'selected' : ''}>AntiGravity CLI (agy --print)</option>
+                  <option value="dsh" ${state.serviceBridge === 'dsh' ? 'selected' : ''}>OPL DSH (control.mjs)</option>
                 </select>
               </div>`
             : ''
@@ -865,6 +930,17 @@ function bindEvents(data, inbox, allSessions, activeTab) {
       state.newExecutor = ref.startsWith('antigravity:') ? 'antigravity' : ref.startsWith('codex:') ? 'codex' : ref.startsWith('dsh:') ? 'dsh' : '';
       render();
       root.querySelector('#new-message')?.focus();
+    }),
+  );
+  root.querySelectorAll('[data-host-navigate]').forEach((btn) =>
+    btn.addEventListener('click', () => {
+      try {
+        const intent = JSON.parse(btn.dataset.hostNavigate || '{}');
+        emitHostNavigationIntent(intent);
+      } catch {
+        setBanner('无法解析宿主会话跳转参数。', true);
+        render();
+      }
     }),
   );
 

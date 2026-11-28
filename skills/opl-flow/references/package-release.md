@@ -28,21 +28,24 @@ pages or assets for these six Agents. Keep annotated source tags for immutable
 source binding, and publish through the shared Package workflow. Do not create
 a parallel ZIP or wheel publisher in an Agent repository.
 
-READMEs provide the standard `opl packages install <package-id> --json` entry
+READMEs provide the standard `opl pack install <package-id> --json` entry
 and the OCI repository. Changes remain in repository documentation and Git
 history. Domain qualification is separate from Package publication. This rule
 does not apply to App products with independently distributed installers.
 
-## Daily automation
+## Horizontal Release Platform & Transitional CLI
 
-Framework's `daily-package-channel.yml` prepares changed owner Packages through the
-owner's `release-automation.json`, exact source checks, version PRs and annotated
-tags. It then calls this Skill's existing `prepare` action to generate projections.
-The shared publisher verifies the daily run and exact plan artifact before selecting
-its automated environment. The manual `publish` action retains its existing protected
-path. Private owner wrappers may accept an optional `automation_source_run_id`; its
-binding is validated independently by Framework before publication. The signing key
-stays in the private owner's release environment.
+Cross-product release observation, `opl.release.v1` configuration, and daily
+control-plane dispatch belong to `opl-release`; immutable OCI publication and
+`latest-stable` advancement stay on `one-person-lab`'s protected
+`publish-package.yml` workflow; catalog metadata belongs to `opl-catalog`.
+
+The bundled `scripts/package_release.py` helper remains available as a
+transitional self-contained CLI for local source preparation and verified
+release workflows while generic OCI publishing moves natively into `opl pack`
+and `opl-release`. OPL Flow itself declares `.opl-release.json` (`opl.release.v1`)
+and is observed through `opl-catalog`'s OCI index without introducing any
+circular dependency from `opl-release` or `one-person-lab` back onto `opl-flow`.
 
 Package ID, version, owner source commit and content lock identify one publication
 across daily runs. A waiting or successful publication is reconciled before another
