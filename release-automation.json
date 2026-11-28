@@ -4,10 +4,9 @@
   "verify": [
     [
       "python3",
-      "-m",
-      "unittest",
-      "tests.test_package_release",
-      "tests.test_package_release_activate_v2"
+      "-B",
+      "scripts/verify.py",
+      "full"
     ]
   ],
   "version_files": [
