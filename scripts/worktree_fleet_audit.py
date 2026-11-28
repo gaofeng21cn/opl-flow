@@ -14,8 +14,10 @@ from pathlib import Path
 from typing import Any
 
 try:
+    from scripts import opl_state_store as state_store
     from scripts.worktree_absorption_audit import AuditError, audit as absorption_audit
 except ModuleNotFoundError:
+    import opl_state_store as state_store
     from worktree_absorption_audit import AuditError, audit as absorption_audit
 
 
@@ -210,11 +212,24 @@ def normalize_ledger(payload: Any) -> dict[str, Any]:
 
 
 def read_ledger_payload(path: Path) -> dict[str, Any]:
-    try:
-        payload = json.loads(path.expanduser().read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise FleetAuditError(f"cannot read ownership ledger {path}: {exc}") from exc
-    return normalize_ledger(payload)
+    resolved = path.expanduser().resolve()
+    if resolved.suffix == ".sqlite3":
+        payload, _ = state_store.read_worktree_ledger_sqlite(resolved, error_cls=FleetAuditError)
+        if payload is None:
+            raise FleetAuditError(f"cannot read ownership ledger {path}: sqlite store is missing or empty")
+        return normalize_ledger(payload)
+    if resolved.is_file():
+        try:
+            payload = json.loads(resolved.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise FleetAuditError(f"cannot read ownership ledger {path}: {exc}") from exc
+        return normalize_ledger(payload)
+    db_path, _ = state_store.worktree_ledger_paths(resolved)
+    if db_path.is_file():
+        payload, _ = state_store.read_worktree_ledger_sqlite(db_path, error_cls=FleetAuditError)
+        if payload is not None:
+            return normalize_ledger(payload)
+    raise FleetAuditError(f"cannot read ownership ledger {path}: file not found")
 
 
 def load_ledger(path: Path | None) -> dict[str, dict[str, Any]]:

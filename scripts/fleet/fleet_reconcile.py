@@ -363,12 +363,30 @@ def validated_control_checkout(repository: str, revision: str) -> Path:
         raise FleetError("Instance checkout revision changed during reconciliation")
     return root
 
-def install_runner(spec: dict[str, Any], revision: str) -> str:
+def active_runner_path() -> Path:
+    if RUNNER_PATH == fleet_common.DEFAULT_RUNNER_PATH:
+        return STATE_ROOT / "runner/scripts/codex_machine_sync.py"
+    return RUNNER_PATH
+
+
+def is_native_runner_mode(spec: dict[str, Any] | None) -> bool:
+    if not isinstance(spec, dict) or not spec:
+        return True
+    if spec.get("mode") == "native":
+        return True
+    return not spec.get("repository") and not spec.get("source_path")
+
+
+def install_runner(spec: dict[str, Any] | None, revision: str) -> str:
+    if is_native_runner_mode(spec):
+        return revision
+    assert isinstance(spec, dict)
     repository = str(spec["repository"])
     control_root = validated_control_checkout(repository, revision)
     state_path = STATE_ROOT / "runner.json"
     previous = read_json(state_path) if state_path.is_file() else {}
-    if not RUNNER_PATH.is_file() or previous.get("commit") != revision:
+    runner_path = active_runner_path()
+    if not runner_path.is_file() or previous.get("commit") != revision:
         relative_source = Path(str(spec.get("source_path", "skills/codex-machine-sync")))
         if (
             relative_source.is_absolute()
@@ -383,8 +401,8 @@ def install_runner(spec: dict[str, Any], revision: str) -> str:
             raise FleetError("fleet runner source escapes the Instance checkout") from exc
         if not source.is_dir() or not (source / "scripts/codex_machine_sync.py").is_file():
             raise FleetError("fleet runner source is incomplete")
-        runner_root = RUNNER_PATH.parent.parent
-        if runner_root.is_symlink() or RUNNER_PATH.is_symlink():
+        runner_root = runner_path.parent.parent
+        if runner_root.is_symlink() or runner_path.is_symlink():
             raise FleetError("fleet runner destination must be a real directory")
         runner_root.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(
@@ -397,7 +415,9 @@ def install_runner(spec: dict[str, Any], revision: str) -> str:
         atomic_json(state_path, {"repository": repository, "commit": revision})
     return revision
 
-def fetch_skill_reference(spec: dict[str, Any], revision: str) -> dict[str, Any]:
+def fetch_skill_reference(spec: dict[str, Any] | None, revision: str) -> dict[str, Any]:
+    if not isinstance(spec, dict) or not spec.get("skill_reference"):
+        return {"schema": SKILL_REFERENCE_SCHEMA, "discovery_roots": [], "packages": {}}
     relative = str(spec["skill_reference"])
     repository = str(spec["repository"])
     root = validated_control_checkout(repository, revision).resolve()
@@ -676,13 +696,14 @@ def install_missing_owner_skills(
     return sorted(owner_actions)
 
 def runner_command(*args: str) -> list[str]:
-    project = RUNNER_PATH.parent.parent
+    runner_path = active_runner_path()
+    project = runner_path.parent.parent
     if (project / "pyproject.toml").is_file():
         uv = shutil.which("uv")
         if not uv:
             raise FleetError("uv is required to run the installed machine-sync project")
-        return [uv, "run", "--project", str(project), "--no-dev", "python", str(RUNNER_PATH), *args]
-    return [sys.executable, str(RUNNER_PATH), *args]
+        return [uv, "run", "--project", str(project), "--no-dev", "python", str(runner_path), *args]
+    return [sys.executable, str(runner_path), *args]
 
 
 def runner_call(action: str) -> dict[str, Any]:
@@ -696,6 +717,21 @@ def runner_call(action: str) -> dict[str, Any]:
             return payload
     detail = result.stderr.strip()
     raise FleetError(f"runner returned no JSON for {action}" + (f": {detail}" if detail else ""))
+
+
+def native_baseline_node_payload(baseline_reconcile: dict[str, Any]) -> dict[str, Any]:
+    status = str(baseline_reconcile.get("status") or "unavailable")
+    if status in {"current", "repaired", "unavailable"}:
+        return {"ok": True, "result": {"ok": True, "drift": []}}
+    failure_ids = [
+        f"flow-baseline.{item}"
+        for item in baseline_reconcile.get("failure_ids", [])
+        if isinstance(item, str) and item.strip()
+    ]
+    if not failure_ids:
+        reason = str(baseline_reconcile.get("reason") or status).replace("_", "-")
+        failure_ids = [f"flow-baseline.{reason}"]
+    return {"ok": True, "result": {"ok": False, "drift": failure_ids}}
 
 def build_receipt(
     node_id: str,
@@ -1287,16 +1323,20 @@ def reconcile(*, report: bool, install_required: bool) -> dict[str, Any]:
     workflow = reconcile_workflow()
     atomic_json(STATE_ROOT / "workflow.json", workflow)
     reconcile_pets(spec)
-    runner_revision = install_runner(spec["runner"], control_revision)
-    reference = fetch_skill_reference(spec["runner"], runner_revision)
+    runner_spec = spec.get("runner")
+    runner_revision = install_runner(runner_spec, control_revision)
+    reference = fetch_skill_reference(runner_spec, runner_revision)
     baseline_reconcile = reconcile_flow_experience_baseline()
     atomic_json(STATE_ROOT / "flow-experience-baseline.json", baseline_reconcile)
     owner_actions: list[str] = []
-    if install_required:
+    if install_required and reference.get("packages"):
         owner_actions = install_missing_owner_skills(reference)
-    apply = runner_call("node-sync")
-    verify = runner_call("node-status")
-    payload = verify if verify.get("ok") else apply
+    if is_native_runner_mode(runner_spec):
+        payload = native_baseline_node_payload(baseline_reconcile)
+    else:
+        apply = runner_call("node-sync")
+        verify = runner_call("node-status")
+        payload = verify if verify.get("ok") else apply
     node_id = node_identity()
     receipt = build_receipt(
         node_id,

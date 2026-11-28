@@ -17,9 +17,10 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Iterator
 
 try:
-    from scripts import opl_runtime as runtime, worktree_absorption_audit, worktree_fleet_audit
+    from scripts import opl_runtime as runtime, opl_state_store as state_store, worktree_absorption_audit, worktree_fleet_audit
 except ModuleNotFoundError:
     import opl_runtime as runtime
+    import opl_state_store as state_store
     import worktree_absorption_audit
     import worktree_fleet_audit
 
@@ -50,24 +51,38 @@ def empty_ledger() -> dict[str, Any]:
 
 
 def read_ledger(path: Path) -> dict[str, Any]:
-    path = path.expanduser().resolve()
-    if not path.exists():
-        return empty_ledger()
-    try:
-        return worktree_fleet_audit.read_ledger_payload(path)
-    except worktree_fleet_audit.FleetAuditError as exc:
-        raise LifecycleError(f"cannot read ownership ledger {path}: {exc}") from exc
+    db_path, json_path = state_store.worktree_ledger_paths(path)
+    sqlite_payload, projected_sha = state_store.read_worktree_ledger_sqlite(
+        db_path, error_cls=LifecycleError
+    )
+    json_sha = state_store.sha256_file_if_exists(json_path)
+    # Honor external direct edits or legacy JSON fixtures without mutating them on read.
+    if json_sha is not None and (sqlite_payload is None or projected_sha != json_sha):
+        try:
+            return worktree_fleet_audit.read_ledger_payload(json_path)
+        except worktree_fleet_audit.FleetAuditError as exc:
+            raise LifecycleError(f"cannot read ownership ledger {json_path}: {exc}") from exc
+    if sqlite_payload is not None:
+        try:
+            return worktree_fleet_audit.normalize_ledger(sqlite_payload)
+        except worktree_fleet_audit.FleetAuditError as exc:
+            raise LifecycleError(f"cannot read ownership ledger {db_path}: {exc}") from exc
+    return empty_ledger()
 
 
 def write_ledger(path: Path, payload: dict[str, Any]) -> None:
     # Normalize once at the writer. Never persist legacy task-like identity fields.
     payload = worktree_fleet_audit.normalize_ledger(payload)
-    path = path.expanduser().resolve()
-    path.parent.mkdir(parents=True, exist_ok=True)
+    db_path, json_path = state_store.worktree_ledger_paths(path)
+    json_path.parent.mkdir(parents=True, exist_ok=True)
     prune_orphaned_integration_overlaps(payload)
     payload["recorded_at"] = now()
     payload["entries"] = sorted(payload["entries"], key=lambda item: item["worktree"])
-    runtime.atomic_write_json(path, payload, mode=0o600, sort_keys=True, ensure_ascii=True, fsync=True)
+    runtime.atomic_write_json(json_path, payload, mode=0o600, sort_keys=True, ensure_ascii=True, fsync=True)
+    projected_sha = state_store.sha256_file_if_exists(json_path)
+    state_store.write_worktree_ledger_sqlite(
+        db_path, payload, projected_json_sha256=projected_sha
+    )
 
 
 def prune_orphaned_integration_overlaps(payload: dict[str, Any]) -> None:
@@ -92,8 +107,7 @@ def prune_orphaned_integration_overlaps(payload: dict[str, Any]) -> None:
 
 @contextmanager
 def ledger_lock(path: Path) -> Iterator[None]:
-    lock_path = path.expanduser().resolve().with_suffix(path.suffix + ".lock")
-    with runtime.file_lock(lock_path, mode=0o600):
+    with state_store.worktree_ledger_transaction(path):
         yield
 
 

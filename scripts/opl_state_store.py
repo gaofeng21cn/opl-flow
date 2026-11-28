@@ -8,9 +8,11 @@ tenacity lock-contention retries, and lossless legacy JSON migration.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import sqlite3
+import threading
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
@@ -21,6 +23,7 @@ except ImportError:  # Direct script execution.
 
 
 BUSY_TIMEOUT_MS = 5_000
+_THREAD_LOCAL = threading.local()
 
 
 def _check_mode_0600(path: Path, *, error_cls: type[Exception], label: str) -> None:
@@ -551,3 +554,219 @@ def write_attempt_sqlite_store(
     _persist_attempts(db_path, merged)
     if legacy_path.is_file():
         _archive_legacy_json(legacy_path)
+
+
+# ---------------------------------------------------------------------------
+# Worktree Custody Ledger Store (*.sqlite3 + JSON projection compatibility)
+# ---------------------------------------------------------------------------
+
+WORKTREE_LEDGER_SCHEMA = "opl_flow_worktree_ownership_ledger.v2"
+
+
+def _init_worktree_ledger_schema(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS worktree_ledger_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS worktree_entries (
+            worktree TEXT PRIMARY KEY,
+            status TEXT NOT NULL,
+            objective_ref TEXT NOT NULL,
+            custody_thread_id TEXT NOT NULL,
+            record_json TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_worktree_entries_status ON worktree_entries(status);
+        """
+    )
+
+
+def worktree_ledger_paths(ledger_path: Path) -> tuple[Path, Path]:
+    """Return (sqlite_db_path, json_projection_path) for any ledger path argument."""
+    resolved = ledger_path.expanduser().resolve()
+    if resolved.suffix == ".sqlite3":
+        return resolved, resolved.with_suffix(".json")
+    return resolved.with_suffix(".sqlite3"), resolved
+
+
+def _active_worktree_txns() -> dict[Path, sqlite3.Connection]:
+    txns = getattr(_THREAD_LOCAL, "worktree_txns", None)
+    if txns is None:
+        txns = {}
+        _THREAD_LOCAL.worktree_txns = txns
+    return txns
+
+
+@contextlib.contextmanager
+def worktree_ledger_transaction(ledger_path: Path) -> Iterator[None]:
+    """Serialize worktree custody mutations via SQLite WAL BEGIN IMMEDIATE."""
+    db_path, _ = worktree_ledger_paths(ledger_path)
+    txns = _active_worktree_txns()
+    if db_path in txns:
+        yield
+        return
+
+    conn = _open_sqlite(db_path, private_dir=False)
+    try:
+        _init_worktree_ledger_schema(conn)
+
+        def _begin() -> None:
+            conn.execute("BEGIN IMMEDIATE")
+
+        runtime.run_with_retry(_begin)
+        txns[db_path] = conn
+        try:
+            yield
+            conn.execute("COMMIT")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            txns.pop(db_path, None)
+        _enforce_sqlite_perms(db_path)
+    finally:
+        conn.close()
+
+
+def _read_worktree_rows(conn: sqlite3.Connection) -> tuple[dict[str, str], list[dict[str, Any]]]:
+    meta = {
+        str(row["key"]): str(row["value"])
+        for row in conn.execute("SELECT key, value FROM worktree_ledger_meta")
+    }
+    entries = [
+        json.loads(row["record_json"])
+        for row in conn.execute("SELECT record_json FROM worktree_entries ORDER BY worktree ASC")
+    ]
+    return meta, entries
+
+
+def read_worktree_ledger_sqlite(
+    ledger_path: Path,
+    *,
+    error_cls: type[Exception],
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Read normalized worktree custody ledger from SQLite without mutating disk.
+
+    Returns (payload_or_None, projected_json_sha256_or_None).
+    """
+    db_path, _ = worktree_ledger_paths(ledger_path)
+    txns = _active_worktree_txns()
+    active_conn = txns.get(db_path)
+
+    def _assemble(meta: dict[str, str], entries: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, str | None]:
+        if not meta:
+            return None, None
+        payload = {
+            "schema": meta.get("schema", WORKTREE_LEDGER_SCHEMA),
+            "authority": meta.get("authority", "worktree_custody"),
+            "machine": meta.get("machine", ""),
+            "recorded_at": meta.get("recorded_at", ""),
+            "entries": entries,
+        }
+        return payload, meta.get("projected_json_sha256")
+
+    if active_conn is not None:
+        try:
+            meta, entries = _read_worktree_rows(active_conn)
+            return _assemble(meta, entries)
+        except (sqlite3.DatabaseError, json.JSONDecodeError) as exc:
+            raise error_cls(f"worktree custody store is unreadable: {db_path}") from exc
+
+    if not db_path.is_file():
+        return None, None
+
+    def _do_read() -> tuple[dict[str, Any] | None, str | None]:
+        try:
+            conn = sqlite3.connect(
+                f"file:{db_path}?mode=ro",
+                uri=True,
+                timeout=BUSY_TIMEOUT_MS / 1000.0,
+                isolation_level=None,
+            )
+            conn.row_factory = sqlite3.Row
+            try:
+                conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+                tables = {
+                    str(row[0])
+                    for row in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    )
+                }
+                if "worktree_ledger_meta" not in tables or "worktree_entries" not in tables:
+                    return None, None
+                meta, entries = _read_worktree_rows(conn)
+                return _assemble(meta, entries)
+            finally:
+                conn.close()
+        except (sqlite3.DatabaseError, json.JSONDecodeError) as exc:
+            if isinstance(exc, sqlite3.OperationalError) and "locked" in str(exc).lower():
+                raise
+            raise error_cls(f"worktree custody store is unreadable: {db_path}") from exc
+
+    return runtime.run_with_retry(_do_read)
+
+
+def write_worktree_ledger_sqlite(
+    ledger_path: Path,
+    payload: dict[str, Any],
+    *,
+    projected_json_sha256: str | None = None,
+) -> Path:
+    """Persist normalized worktree custody ledger into ACID SQLite WAL."""
+    db_path, _ = worktree_ledger_paths(ledger_path)
+    txns = _active_worktree_txns()
+    active_conn = txns.get(db_path)
+
+    def _write_on(conn: sqlite3.Connection) -> None:
+        meta_rows = [
+            ("schema", str(payload.get("schema") or WORKTREE_LEDGER_SCHEMA)),
+            ("authority", str(payload.get("authority") or "worktree_custody")),
+            ("machine", str(payload.get("machine") or "")),
+            ("recorded_at", str(payload.get("recorded_at") or "")),
+        ]
+        if projected_json_sha256:
+            meta_rows.append(("projected_json_sha256", projected_json_sha256))
+        conn.executemany(
+            "INSERT OR REPLACE INTO worktree_ledger_meta(key, value) VALUES (?, ?)",
+            meta_rows,
+        )
+        conn.execute("DELETE FROM worktree_entries")
+        for entry in payload.get("entries", []):
+            conn.execute(
+                """
+                INSERT INTO worktree_entries(
+                    worktree, status, objective_ref, custody_thread_id, record_json
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    str(entry["worktree"]),
+                    str(entry["status"]),
+                    str(entry["objective_ref"]),
+                    str(entry["custody_thread_id"]),
+                    json.dumps(entry, ensure_ascii=True, sort_keys=True),
+                ),
+            )
+
+    if active_conn is not None:
+        _write_on(active_conn)
+        return db_path
+
+    def _do_write() -> None:
+        with sqlite_transaction(
+            db_path, write=True, private_dir=False, init_schema=_init_worktree_ledger_schema
+        ) as conn:
+            _write_on(conn)
+
+    runtime.run_with_retry(_do_write)
+    return db_path
+
+
+def sha256_file_if_exists(path: Path) -> str | None:
+    if not path.is_file():
+        return None
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None

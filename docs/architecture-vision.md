@@ -29,11 +29,10 @@ orthogonal to OPL Framework, OPL App, OPL Release, and Standard Agents.
 ## 3. Core Architectural Principles
 
 1. **Three Peer Carriers (`Codex` / `AntiGravity` / `OPL DSH`)**:
-   - *Implemented*: Read-only zero-token session discovery (`opl_session_discovery.py`) and workspace collision protection span all three carriers; `action_tick` / `action_send(now=True)` and `opl-flow up` support `--bridge auto` control hooks across Codex and AntiGravity, while OPL DSH runs as a worker adapter (`opl_dsh_bridge.py`).
-   - *Target convergence (P1)*: Promote OPL DSH to a peer first-class control bridge alongside Codex and AntiGravity in `--bridge auto` and `CONTROL_BRIDGES`.
+   - Read-only zero-token session discovery (`opl_session_discovery.py`), workspace collision protection, and `--bridge auto` control hooks (`CONTROL_BRIDGES`, `PEER_CONTROL_BRIDGES`, `opl_{codex,antigravity,dsh}_bridge.py`) treat Codex, AntiGravity, and OPL DSH as peer first-class carriers.
 2. **Single Canonical Decision Dashboard (`MCP App`)**:
-   - *Implemented*: `opl-flow` owns `decision-dashboard/` (`ui://opl-flow/decision-dashboard.html`) and `scripts/opl_app_contribution.py` (`opl-flow.decision.v1`).
-   - *Target convergence (P1)*: Consolidate all host decision surfaces onto the single `opl-flow` MCP App with a structured host-navigation intent contract; OPL Studio and OPL DSH retain thin host shell slots (mount + native session jump) and retire duplicate hand-written React panels after acceptance.
+   - `opl-flow` owns the single canonical `decision-dashboard/` MCP App (`ui://opl-flow/decision-dashboard.html`) and `scripts/opl_app_contribution.py` (`opl-flow.decision.v1#dashboard`, `#ui_resource`, and confirmed action refs).
+   - OPL Studio and OPL DSH mount this canonical MCP App inside thin host shell slots and translate `opl_flow_host_navigation_intent.v1` intents into native conversation/workspace jumps, replacing duplicate hand-written React panels.
 3. **Decoupled from Framework/App Runtime Special Cases**:
    - Auto model selection belongs exclusively to `one-person-lab-app`. Generic package dependency presence belongs to `one-person-lab` (`opl-package.v2`).
    - OPL Flow keeps only two explicit cross-repo integration touchpoints with Framework/App:
@@ -41,10 +40,11 @@ orthogonal to OPL Framework, OPL App, OPL Release, and Standard Agents.
      2. `contracts/workflow-policy.json` compiled at build time into the Full offline tool lock (`opl_flow_capability_build_lock.v1`).
    - Deprecated runtime projections (`model_projection`, `capability_strategy`, `flow_dependencies`) are retired rather than re-introduced into `opld`.
 4. **Horizontal Release Ownership**:
-   - *Target convergence (P1)*: Generic OCI package build/publish/content-lock mechanics currently in `skills/opl-flow/scripts/package_release.py` migrate to `one-person-lab` (`opl pack`) and `opl-release`; `opl-flow` registers in `opl-release/fleet.json` and retains agent-facing release methodology and acceptance references.
+   - Generic OCI package build/publish/content-lock mechanics live in `one-person-lab` (`opl pack`, `scripts/package-release-cli.py`, and `publish-package.yml`); cross-product release observation and daily orchestration belong to `opl-release`.
+   - `opl-flow` declares `.opl-release.json` (`opl.release.v1`), is observed via `opl-catalog` without circular dependencies, and keeps `skills/opl-flow/references/package-release.md` strictly as an Agent-facing release methodology and acceptance guide.
 5. **Fleet Continuity Without Legacy Dual Tracks**:
    - All Fleet capabilities (cross-machine CAS task owner migration, carrier-neutral handoff/result sanitization, node doctor/leases/queue/inventory, and worktree custody/CodeGraph WAL isolation/absorption proof) remain non-degraded.
-   - *Target convergence (P2)*: Unify legacy `~/.config/codex-fleet` / `~/.local/state/codex-fleet` paths into `~/.config/opl-flow` / `~/.local/state/opl-flow`, retire legacy `codex-machine-sync` skill copying, and align node telemetry directly with `app/opl-fleet-agent`'s `opl_fleet_agent_telemetry.v1` / `opl_fleet_agent_provider.v1`.
+   - Fleet config/state paths default to `~/.config/opl-flow/fleet/` and `~/.local/state/opl-flow/fleet/` (with read-only fallback to legacy `~/.config/codex-fleet/`), control-repo runners isolate inside `~/.local/state/opl-flow/fleet/runner/` without copying into `~/.codex/skills/` (plus native baseline mode when no external runner is configured), worktree custody uses `opl_state_store.py` ACID SQLite WAL with synced JSON projection, and node telemetry aligns directly with `app/opl-fleet-agent` (`opl_fleet_agent_telemetry.v1` / `opl_fleet_agent_provider.v1`).
 
 ## 4. Eight-Repo Orthogonal Boundary Matrix
 
