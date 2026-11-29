@@ -12,18 +12,24 @@
   <img src="assets/branding/opl-flow-coordination.png" alt="OPL Flow routes goals and events through Router and Worker to outcomes, with Ledger preserving ongoing work and Fleet providing execution support when needed" width="100%" />
 </p>
 
-OPL Flow is delivered as a **single-repo, two-layer package** (see
-[architecture vision](docs/architecture-vision.md)):
+OPL Flow helps **Codex, AntiGravity, and OPL DSH** work together without losing
+long-running goals or colliding in shared workspaces. Delivered as a
+**single-repo, two-layer package** (see
+[architecture vision](docs/architecture-vision.md)), it lets you start lightweight
+and scale up only when your work demands it:
 
-- **Layer 1 · Lightweight Baseline**: concise user Profile (`AGENTS.md` / `TASTE.md`),
-  three router Skills (`$opl-flow`, `$software-development`, `$manage-codex-tasks`),
-  workflow capability policy, and optional AntiGravity baseline templates—usable with
-  zero daemon or private ledger setup.
-- **Layer 2 · Full Control Plane & Fleet Engine** (opt-in, non-degraded): private
-  Beads/Dolt Ledger with Obsidian + Bases archive and optional Linear projection,
-  zero-token unified event router across **Codex, AntiGravity, and OPL DSH**, Fleet
-  cross-machine continuity/leases/worktree custody, and the canonical `decision-dashboard`
-  MCP App.
+- **Layer 1 · Lightweight Baseline (Zero Daemon)**: Keep your personal
+  instructions (`AGENTS.md` / `TASTE.md`), three focused workflow skills
+  (`$opl-flow`, `$software-development`, `$manage-codex-tasks`), capability
+  guardrails, and optional AntiGravity templates portable across tools—ready
+  to use with no background service or private tracking repo.
+- **Layer 2 · Persistent Tracking & Multi-Machine Fleet (Opt-in, Non-Degraded)**:
+  When tasks span days, tools, or machines, turn on durable goal tracking across
+  sessions (backed by a private Beads/Dolt Ledger, readable Obsidian + Bases
+  archives, and optional Linear cards), a zero-token background router that spots
+  live chats and prevents concurrent workspace edits across **Codex, AntiGravity,
+  and OPL DSH** (git worktree isolation), cross-machine handoff and capacity
+  management (Fleet), and a shared visual cockpit (`decision-dashboard` MCP App).
 
 Flow is optional. Its absence does not block Codex, OPL Base, the App, another
 Package, or domain work. A missing recommended capability degrades the
@@ -37,7 +43,7 @@ experience and offers repair while Flow remains usable.
 | Develop, review, improve architecture, govern docs, or deliver software | `$software-development` |
 | Coordinate native Codex tasks, integrate work, recover, or migrate an owner | `$manage-codex-tasks` |
 | Keep durable objectives and an optional Linear portal | `$opl-flow start` |
-| Admit remote capacity and continue work across machines | `$opl-flow fleet` |
+| Connect remote machines and continue work across devices | `$opl-flow fleet` |
 
 The Plugin exposes three router Skills. Each loads its focused references only
 when needed; ordinary small changes remain model-native. Independent
@@ -94,10 +100,11 @@ python3 scripts/opl_workflow.py antigravity apply --dry-run --json
 python3 scripts/opl_workflow.py antigravity apply --json
 ```
 
-When running the unified background event router (`opl-flow up`, defaulting to
-`--bridge auto`), Codex, AntiGravity, and OPL DSH conversations share one
-Beads/Dolt Ledger with zero-token local session discovery (`opl-flow sessions`,
-`opl-flow ps`) and automatic workspace collision protection.
+To coordinate live chats on one machine, start the unified background event
+router (`opl-flow up`, defaulting to `--bridge auto`): Codex, AntiGravity, and
+OPL DSH conversations share one durable task ledger (Beads/Dolt) with
+zero-token local session discovery (`opl-flow sessions`, `opl-flow ps`) and
+automatic workspace collision protection.
 
 Setup deploys capabilities. Explicit `$opl-flow start` additionally creates or
 reuses the Ledger Dashboard, Bead, Linear projection, and one hourly
@@ -110,6 +117,14 @@ Codex catalog without runtime policy projection coupling. Flow does not inject
 a hidden prompt.
 
 ## Ownership
+
+OPL Flow keeps its scope focused on your personal cross-carrier control plane—leaving
+app UI hosting, package distribution, and domain verdicts to their owning
+repositories, and keeping credentials, sessions, and private paths out of public
+packages.
+
+<details>
+<summary>Architecture & Cross-Repository Ownership</summary>
 
 | Component | Responsibility |
 | --- | --- |
@@ -139,6 +154,8 @@ The [human archive and active projection](skills/opl-flow/references/ledger-huma
 keep completed history readable without requiring a Linear card for every
 session or historical Bead. Archive readback and actual workspace quota are
 separate acceptance surfaces.
+
+</details>
 
 ## Develop
 
