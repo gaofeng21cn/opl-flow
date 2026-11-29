@@ -12,10 +12,10 @@
   <img src="assets/branding/opl-flow-coordination.png" alt="OPL Flow 由 Router 接收目标与事件，交给 Worker 形成成果；Ledger 保存持续工作的进展，Fleet 按需提供执行支持" width="100%" />
 </p>
 
-OPL Flow 采用**单仓双层**架构交付（详见[架构愿景与跨仓边界](docs/architecture-vision.md)）：
+OPL Flow 帮助 **Codex、AntiGravity 与 OPL DSH** 协同工作——既能在单机共享工作区里防止多个对话同时改动同一份代码而互相撞车，也能让跨天、跨工具、跨机器的长周期目标始终不丢上下文。它采用**单仓双层**架构交付（详见[架构愿景与跨仓边界](docs/architecture-vision.md)），你可以先轻量上手，再按需开启完整能力：
 
-- **Layer 1 · 轻量基线层**：精简个人指令模板（`AGENTS.md` / `TASTE.md`）、三枚路由 Skill（`$opl-flow`、`$software-development`、`$manage-codex-tasks`）、工作流能力策略与可选 AntiGravity 基线——无需后台常驻进程或私有实例库即可开箱使用。
-- **Layer 2 · 完整控制面与多机引擎层**（按需启用，能力零降级）：私有 Beads/Dolt 耐久总账（含 Obsidian + Bases 人读档案与可选 Linear 门户）、面向 **Codex / AntiGravity / OPL DSH** 的零 Token 统一事件路由器、Fleet 跨机接力/租约/Worktree 托管，以及单一跨端 `decision-dashboard` MCP App。
+- **Layer 1 · 轻量基线层（零后台进程）**：可跨工具携带的个人偏好指令（`AGENTS.md` / `TASTE.md`）、三枚按需展开的工作流 Skill（`$opl-flow`、`$software-development`、`$manage-codex-tasks`）、能力守则与可选 AntiGravity 基线模板——无需启动常驻服务或建立私有账本即可开箱使用。
+- **Layer 2 · 持久追踪与多机协同层（按需开启，能力零降级）**：当任务跨天、跨工具或跨设备推进时，可开启跨会话的耐久目标追踪（由私有 Beads/Dolt 总账、可读的 Obsidian + Bases 档案与可选 Linear 门户支撑）、面向 **Codex / AntiGravity / OPL DSH** 的零 Token 后台事件路由（自动感知本机活跃对话并以 git worktree 隔离避免并发冲突）、跨机接力与算力调度（Fleet），以及统一可视化决策看板（`decision-dashboard` MCP App）。
 
 Flow 是可选组件。缺少 Flow 不阻断 Codex、OPL Base、App、其他 Package 或领域工作。
 推荐能力缺失时，体验状态降级并提供修复入口，Flow 仍可使用。
@@ -28,7 +28,7 @@ Flow 是可选组件。缺少 Flow 不阻断 Codex、OPL Base、App、其他 Pac
 | 开发、评审、架构优化、文档治理或软件交付 | `$software-development` |
 | 协调原生 Codex 任务、集成、恢复或迁移执行负责人 | `$manage-codex-tasks` |
 | 保存持久目标并使用可选 Linear 门户 | `$opl-flow start` |
-| 准入远端资源并跨机器继续工作 | `$opl-flow fleet` |
+| 接入远端机器并跨设备接力工作 | `$opl-flow fleet` |
 
 插件提供三个路由 Skill，按任务需要加载详细指南；普通小改由模型直接完成。
 独立非开发工作流由 [OPL Skills](https://github.com/gaofeng21cn/opl-skills)
@@ -75,7 +75,7 @@ python3 scripts/opl_workflow.py antigravity apply --dry-run --json
 python3 scripts/opl_workflow.py antigravity apply --json
 ```
 
-启动统一零 Token 后台事件路由器（`opl-flow up`，默认 `--bridge auto`）后，Codex、AntiGravity 与 OPL DSH 对话共用同一份 Beads/Dolt 总账，并通过 `opl-flow sessions` 与 `opl-flow ps` 自动感知本机活跃对话及触发工作区防撞车保护。
+如需在单机上协同多个工具的实时对话，可启动统一零 Token 后台事件路由器（`opl-flow up`，默认 `--bridge auto`）：Codex、AntiGravity 与 OPL DSH 对话将共用同一份耐久任务总账（Beads/Dolt），并通过 `opl-flow sessions` 与 `opl-flow ps` 自动感知本机活跃对话及触发工作区防撞车保护。
 
 Setup 部署能力。显式执行 `$opl-flow start` 才创建或复用总账 Dashboard、Bead、
 Linear 投影和唯一每小时 `OPL Flow Supervisor`。基础使用不要求 Linear 或 Fleet。
@@ -85,6 +85,11 @@ Linear 投影和唯一每小时 `OPL Flow Supervisor`。基础使用不要求 Li
 不再依赖 Framework 运行期特例投影。Flow 不注入隐藏提示词。
 
 ## 职责归属
+
+OPL Flow 只聚焦于你的个人跨载体控制面与工作流基线——应用宿主、通用打包分发与各领域裁决由对应仓库各自负责，凭据、会话内容与私人路径也绝不进入公开包。
+
+<details>
+<summary>架构与跨仓职责边界</summary>
 
 | 组件 | 职责 |
 | --- | --- |
@@ -98,7 +103,7 @@ Linear 投影和唯一每小时 `OPL Flow Supervisor`。基础使用不要求 Li
 | OPL 总账 / Beads + Obsidian + Linear | 私人持久目标真值（Beads/Dolt）、完整人读任务档案（Obsidian + Bases）与可选活跃目标门户（Linear） |
 | 私人 OPL Instance | 私人总账、拓扑、策略、运营记录和个人配置 |
 
-Fleet workspace 与 owner migration 合同已有源码实现；具体节点、迁移或已安装
+Fleet workspace 与 owner migration 合同已有源码实现；[只读工作区盘点](docs/opl-fleet-architecture.md#read-only-workspace-inventory)可在不修改 Git 状态或纳入托管的前提下发现独立克隆、linked worktree 与未声明源码。具体节点、迁移或已安装
 Package 仍须独立回读。[Fleet 架构](docs/opl-fleet-architecture.md)明确区分了
 已有实现与更广泛的设计工作。
 
@@ -109,12 +114,16 @@ Package 仍须独立回读。[Fleet 架构](docs/opl-fleet-architecture.md)明�
 完成历史，无需为每次会话或每条历史 Bead 保留 Linear 卡片。档案回读和平台实际
 额度分别验收。
 
+</details>
+
 ## 开发
 
 ```bash
 scripts/verify.sh
 scripts/verify.sh full
 ```
+
+通用的 v2 Package 准备、OCI 发布与内容锁编码由 OPL Framework（`one-person-lab`：`opl pack` 与 `scripts/package-release-cli.py`）和 `opl-release` 负责。可传入 `--framework-root /path/to/one-person-lab` 联动检查 Framework 的规范打包发布 CLI 是否就绪。
 
 这些检查验证源码合同，不安装、不发布，也不证明用户机器生效。
 [文档索引](docs/README.md)分别指向架构、安装、协议和维护指南。
