@@ -47,7 +47,7 @@
     },
     {
       "id": "codex-supervisor",
-      "role": "explicit_codex_delegation_and_supervision",
+      "role": "proactive_codex_delegation_and_supervision",
       "source": "https://github.com/cxgit12138/codex-supervisor",
       "install_command": "git clone --depth 1 https://github.com/cxgit12138/codex-supervisor.git ~/.gemini/config/plugins/codex-supervisor",
       "cli_install_command": "agy plugin install https://github.com/cxgit12138/codex-supervisor",
@@ -98,7 +98,7 @@
     {
       "skill_id": "modern-web-guidance",
       "plugin_id": "modern-web-guidance-plugin",
-      "reason": "Avoid loading both the standalone skill symlink and the official plugin."
+      "reason": "Avoid loading both a standalone skill under ~/.gemini/config/skills or ~/.agents/skills and the official plugin."
     }
   ],
   "optional_pretool_guard": {

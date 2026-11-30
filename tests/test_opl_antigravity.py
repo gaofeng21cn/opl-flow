@@ -54,7 +54,12 @@ class OplAntigravityTests(unittest.TestCase):
             self.assertLess(tpl.stat().st_size, manifest["rule_budgets"]["warn_bytes"])
         gemini_tpl = (REPO_ROOT / "templates/antigravity/GEMINI.md").read_text(encoding="utf-8")
         self.assertIn("Antigravity 与 Codex Supervisor 派活与分工原则", gemini_tpl)
-        self.assertIn("主动监督进度、超时止损拉回", gemini_tpl)
+        self.assertIn("按分工主动委派 Codex", gemini_tpl)
+        self.assertIn("前端页面代码落地", gemini_tpl)
+        self.assertIn("主动监督进度、低轮询与超时止损拉回", gemini_tpl)
+        dual_tpl = (REPO_ROOT / "templates/antigravity/opl-flow-dual-carrier.md").read_text(encoding="utf-8")
+        self.assertIn("Proactive role-based Codex delegation", dual_tpl)
+        self.assertIn("frontend UI implementation/polish", dual_tpl)
         for skill in manifest["skills"]:
             if skill["source"] == "bundled_template":
                 self.assertTrue((REPO_ROOT / skill["template_path"]).is_file())
@@ -358,6 +363,7 @@ class OplAntigravityTests(unittest.TestCase):
         self.assertTrue(opt_after["codex_supervisor_enabled"])
         self.assertEqual(opt_after["codex_supervisor_version"], "1.4.0")
         self.assertTrue(opt_after["codex_supervisor_ctl_present"])
+        self.assertIn("codex-supervisor", applied["doctor_readback"]["planes"]["runtime_surface"]["enabled_plugins"])
         self.assertEqual(applied["doctor_readback"]["status"], "ready")
 
         cfg_path = self.gemini_home / "config" / "config.json"
@@ -374,7 +380,135 @@ class OplAntigravityTests(unittest.TestCase):
         )
         self.assertEqual(disabled_report["status"], "ready")
         self.assertFalse(disabled_report["planes"]["optional_enhancements"]["codex_supervisor_enabled"])
+        self.assertNotIn("codex-supervisor", disabled_report["planes"]["runtime_surface"]["enabled_plugins"])
         self.assertTrue(any("codex-supervisor" in f for f in disabled_report["findings"]))
+
+    def test_doctor_flags_duplicate_web_skill_in_agents_home_and_parses_codex_compaction_telemetry(self) -> None:
+        self._seed_agy_fast_plugin()
+        cfg_path = self.gemini_home / "config" / "config.json"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg["plugins"]["modern-web-guidance-plugin"] = {"enabled": True}
+        cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+        agents_dup = self.agents_home / "skills" / "modern-web-guidance"
+        agents_dup.mkdir(parents=True, exist_ok=True)
+        (agents_dup / "SKILL.md").write_text("---\nname: modern-web-guidance\ndescription: web\n---\n", encoding="utf-8")
+
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+        main_log = self.gemini_home / "antigravity/brain/conv-codex/.system_generated/logs/transcript_full.jsonl"
+        main_log.parent.mkdir(parents=True, exist_ok=True)
+        main_log.write_text(
+            "\n".join(
+                [
+                    json.dumps({"type": "USER_INPUT", "created_at": now_iso, "content": "run codex"}),
+                    json.dumps(
+                        {
+                            "type": "PLANNER_RESPONSE",
+                            "created_at": now_iso,
+                            "input_tokens": 50000,
+                            "cache_read_tokens": 350000,
+                            "tool_calls": [
+                                {"name": "run_command", "args": {"CommandLine": "node $CTL status thr-1"}},
+                                {"name": "run_command", "args": {"CommandLine": "node $CTL status thr-1"}},
+                                {"name": "run_command", "args": {"CommandLine": "node $CTL status thr-1"}},
+                            ],
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "type": "PLANNER_RESPONSE",
+                            "created_at": now_iso,
+                            "input_tokens": 10000,
+                            "cache_read_tokens": 90000,
+                            "tool_calls": [],
+                        }
+                    ),
+                    json.dumps({"type": "SYSTEM_MESSAGE", "created_at": now_iso, "content": '{"wakeup":"turn_completed"}'}),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        report = opl_antigravity.antigravity_doctor(
+            gemini_home=self.gemini_home,
+            agents_home=self.agents_home,
+            root=REPO_ROOT,
+            days=7,
+            run_plugin_doctor=False,
+        )
+        self.assertEqual(report["status"], "degraded")
+        dups = report["planes"]["experience_baseline"]["duplicates"]
+        self.assertEqual(len(dups), 1)
+        self.assertIn(str(agents_dup.resolve()), dups[0]["paths"])
+        main_role = report["telemetry"]["roles"]["main"]
+        self.assertEqual(main_role["turns_ge_300k"], 1)
+        self.assertEqual(main_role["compactions"], 1)
+        codex_tel = report["telemetry"]["codex_supervisor"]
+        self.assertEqual(codex_tel["calls"], 3)
+        self.assertEqual(codex_tel["poll_bursts"], 1)
+        self.assertEqual(codex_tel["wakeups"].get("turn_completed"), 1)
+
+    def test_pretool_guard_rewrites_validate_and_tailed_checks_but_preserves_inspect(self) -> None:
+        guard = REPO_ROOT / "templates/antigravity/agy-pretool-guard.mjs"
+
+        def run_guard(payload: dict) -> dict:
+            proc = subprocess.run(
+                ["node", str(guard)],
+                input=json.dumps(payload),
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            return json.loads(proc.stdout.strip())
+
+        r1 = run_guard(
+            {
+                "toolCall": {
+                    "name": "mcp_agy-fast_fast_run_checks",
+                    "args": {
+                        "outputMode": "full",
+                        "commands": [
+                            {"command": "npm run validate:product-boundary"},
+                            {"command": "npm run test:source 2>&1 | tail -n 80"},
+                        ],
+                    },
+                }
+            }
+        )
+        self.assertEqual(r1["decision"], "allow")
+        self.assertEqual(r1["overwrite"]["outputMode"], "compact")
+
+        r2 = run_guard(
+            {
+                "toolCall": {
+                    "name": "mcp_agy-fast_fast_run_checks",
+                    "args": {"outputMode": "full", "commands": [{"command": "bash scripts/verify.sh core"}]},
+                }
+            }
+        )
+        self.assertEqual(r2["decision"], "allow")
+        self.assertEqual(r2["overwrite"]["outputMode"], "compact")
+
+        r3 = run_guard(
+            {
+                "toolCall": {
+                    "name": "mcp_agy-fast_fast_run_checks",
+                    "args": {
+                        "outputMode": "full",
+                        "commands": [
+                            {"command": "git status --short"},
+                            {"command": "cat foo.txt | head -n 20"},
+                        ],
+                    },
+                }
+            }
+        )
+        self.assertEqual(r3["decision"], "allow")
+        self.assertNotIn("overwrite", r3)
+
+        r4 = run_guard({"toolCall": {"name": "run_command", "args": {"CommandLine": "brew update"}}})
+        self.assertEqual(r4["decision"], "deny")
 
 
 if __name__ == "__main__":
