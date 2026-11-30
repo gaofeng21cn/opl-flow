@@ -192,6 +192,8 @@ def inspect_recent_telemetry(gemini_home: Path, days: int) -> dict[str, Any]:
             "multi_edit": 0,
             "in_tok": 0,
             "cache_tok": 0,
+            "turns_ge_300k": 0,
+            "compactions": 0,
         }
     )
     bs_queries: list[int] = []
@@ -208,12 +210,27 @@ def inspect_recent_telemetry(gemini_home: Path, days: int) -> dict[str, Any]:
     qo_paths: list[int] = []
     snap_new_main = 0
     snap_hit = 0
+    codex_calls = 0
+    codex_by_sub: Counter[str] = Counter()
+    codex_poll_bursts = 0
+    codex_wakeups: Counter[str] = Counter()
     skills_read: Counter[str] = Counter()
     errors: Counter[str] = Counter()
     spill_sources: Counter[str] = Counter()
 
     if days <= 0 or not brain_dir.is_dir():
-        return {"days": days, "scanned": False, "roles": {}, "top_spills": {}}
+        return {
+            "days": days,
+            "scanned": False,
+            "roles": {},
+            "top_spills": {},
+            "codex_supervisor": {
+                "calls": 0,
+                "by_sub": {},
+                "poll_bursts": 0,
+                "wakeups": {},
+            },
+        }
 
     for entry in brain_dir.iterdir():
         if not entry.is_dir() or entry.name == "tempmediaStorage":
@@ -275,6 +292,8 @@ def inspect_recent_telemetry(gemini_home: Path, days: int) -> dict[str, Any]:
             ):
                 snap_hit += 1
 
+        prev_tot = 0
+        consec_codex_polls = 0
         for idx, step in enumerate(steps):
             s_ts = _parse_iso(step.get("created_at")) or 0.0
             if s_ts < cutoff:
@@ -282,6 +301,11 @@ def inspect_recent_telemetry(gemini_home: Path, days: int) -> dict[str, Any]:
             stype = step.get("type")
             if stype == "USER_INPUT" and isinstance(step.get("media"), list) and step["media"]:
                 st["user_media"] += len(step["media"])
+                continue
+            if stype == "SYSTEM_MESSAGE":
+                scontent = str(step.get("content") or "")
+                for w in re.findall(r'"wakeup"\s*:\s*"([^"]+)"', scontent):
+                    codex_wakeups[w] += 1
                 continue
             if stype == "ERROR_MESSAGE":
                 err_txt = str(step.get("error") or step.get("content") or "").lower()
@@ -298,8 +322,17 @@ def inspect_recent_telemetry(gemini_home: Path, days: int) -> dict[str, Any]:
                 continue
 
             st["turns"] += 1
-            st["in_tok"] += int(step.get("input_tokens") or 0)
-            st["cache_tok"] += int(step.get("cache_read_tokens") or 0)
+            inp_tok = int(step.get("input_tokens") or 0)
+            cache_tok = int(step.get("cache_read_tokens") or 0)
+            st["in_tok"] += inp_tok
+            st["cache_tok"] += cache_tok
+            tot_tok = inp_tok + cache_tok
+            if tot_tok >= 300000:
+                st["turns_ge_300k"] += 1
+            if prev_tot >= 350000 and 0 < tot_tok < prev_tot * 0.55:
+                st["compactions"] += 1
+            if tot_tok > 0:
+                prev_tot = tot_tok
             tcs = [tc for tc in (step.get("tool_calls") or []) if isinstance(tc, dict)]
             results: list[dict[str, Any]] = []
             j = idx + 1
@@ -402,7 +435,28 @@ def inspect_recent_telemetry(gemini_home: Path, days: int) -> dict[str, Any]:
                     cmd = str(args.get("CommandLine") or "")
                     if "mcp-server.mjs" in cmd and "--cli" in cmd:
                         st["cli_calls"] += 1
+                    if "codex-ctl.mjs" in cmd or "$CTL" in cmd:
+                        cm = re.search(
+                            r'(?:codex-ctl\.mjs["\']?|"?\$CTL"?)(?:[ \t]|\\\r?\n)+([a-z-]+)',
+                            cmd,
+                        )
+                        sub = cm.group(1) if cm else ("bridge-daemon" if "bridge-daemon.mjs" in cmd else "other")
+                        codex_calls += 1
+                        codex_by_sub[sub] += 1
+                        if sub in ("status", "history"):
+                            consec_codex_polls += 1
+                        elif sub in ("wait", "start", "send", "steer", "interrupt"):
+                            if consec_codex_polls >= 3:
+                                codex_poll_bursts += 1
+                            consec_codex_polls = 0
+                        if sub == "wait":
+                            mw = re.search(r'"wakeup"\s*:\s*"([^"]+)"', rc)
+                            if mw:
+                                codex_wakeups[mw.group(1)] += 1
                 st["ops"] += ops
+
+        if consec_codex_polls >= 3:
+            codex_poll_bursts += 1
 
     roles_out: dict[str, Any] = {}
     for role, st in by_role.items():
@@ -449,6 +503,12 @@ def inspect_recent_telemetry(gemini_home: Path, days: int) -> dict[str, Any]:
             },
             "session_start_new_main_hit": snap_hit,
             "session_start_new_main_total": snap_new_main,
+        },
+        "codex_supervisor": {
+            "calls": codex_calls,
+            "by_sub": dict(codex_by_sub),
+            "poll_bursts": codex_poll_bursts,
+            "wakeups": dict(codex_wakeups),
         },
         "skills_read": dict(skills_read),
         "errors": dict(errors),
@@ -554,9 +614,19 @@ def antigravity_doctor(
             config_data = {}
 
     plugins_cfg = config_data.get("plugins") if isinstance(config_data.get("plugins"), dict) else {}
-    enabled_plugins = sorted(
+    plugins_dir = ghome / "config" / "plugins"
+    discovered_plugins: set[str] = set()
+    if plugins_dir.is_dir():
+        for entry in plugins_dir.iterdir():
+            if entry.is_dir() and (entry / "plugin.json").is_file():
+                discovered_plugins.add(entry.name)
+    enabled_set = {
         k for k, v in plugins_cfg.items() if isinstance(v, dict) and v.get("enabled", True)
-    )
+    }
+    for pid in discovered_plugins:
+        if pid not in plugins_cfg:
+            enabled_set.add(pid)
+    enabled_plugins = sorted(enabled_set)
     disabled_plugins = sorted(
         k for k, v in plugins_cfg.items() if isinstance(v, dict) and not v.get("enabled", True)
     )
@@ -618,13 +688,21 @@ def antigravity_doctor(
                 "overlapping_headings": [],
             }
 
-    # Global skills & duplicate check
+    # Global skills & duplicate check (both ~/.gemini/config/skills and ~/.agents/skills)
     skills_dir = ghome / "config" / "skills"
+    agents_skills_dir = ahome / "skills"
     installed_skills = sorted(p.name for p in skills_dir.iterdir()) if skills_dir.is_dir() else []
-    duplicates: list[dict[str, str]] = []
+    duplicates: list[dict[str, Any]] = []
     for dup in manifest.get("avoid_duplicates", []):
-        if dup["skill_id"] in installed_skills and dup["plugin_id"] in enabled_plugins:
-            duplicates.append(dup)
+        if dup["plugin_id"] not in enabled_plugins:
+            continue
+        dup_paths: list[str] = []
+        for base_dir in (skills_dir, agents_skills_dir):
+            candidate = base_dir / dup["skill_id"]
+            if candidate.exists() or candidate.is_symlink():
+                dup_paths.append(str(candidate))
+        if dup_paths:
+            duplicates.append({**dup, "paths": dup_paths})
 
     impeccable_shared = (ahome / "skills" / "impeccable").exists()
     impeccable_installed = (skills_dir / "impeccable").exists()
@@ -707,21 +785,23 @@ def antigravity_doctor(
         recommended_actions.append("Run `python3 scripts/opl_workflow.py antigravity apply --json` to install bundled global skills.")
 
     for dup in duplicates:
+        paths_str = ", ".join(dup.get("paths") or [str(skills_dir / dup["skill_id"])])
         findings.append(
-            f"Duplicate web guidance detected: skill '{dup['skill_id']}' is linked while plugin '{dup['plugin_id']}' is enabled."
+            f"Duplicate web guidance detected: skill '{dup['skill_id']}' ({paths_str}) exists while plugin '{dup['plugin_id']}' is enabled."
         )
-        recommended_actions.append(
-            f"Remove the standalone symlink under {skills_dir / dup['skill_id']} to avoid double-loading."
-        )
+        for dup_path in dup.get("paths") or [str(skills_dir / dup["skill_id"])]:
+            recommended_actions.append(
+                f"Remove the standalone skill/symlink at {dup_path} to avoid double-loading."
+            )
 
     if codex_supervisor_installed and not codex_supervisor_enabled:
         findings.append("Optional plugin 'codex-supervisor' is installed but disabled in config.json.")
         recommended_actions.append(
-            "Enable 'codex-supervisor' in AntiGravity Plugins Manager or `agy plugin enable codex-supervisor` when explicit Codex delegation is needed."
+            "Enable 'codex-supervisor' in AntiGravity Plugins Manager or `agy plugin enable codex-supervisor` when proactive role-based Codex delegation is needed."
         )
     elif not codex_supervisor_installed and shutil.which("codex"):
         recommended_actions.append(
-            "Optional: install 'codex-supervisor' via `python3 scripts/opl_workflow.py antigravity apply --install-plugins --json` or `agy plugin install https://github.com/cxgit12138/codex-supervisor` for explicit Codex delegation."
+            "Optional: install 'codex-supervisor' via `python3 scripts/opl_workflow.py antigravity apply --install-plugins --json` or `agy plugin install https://github.com/cxgit12138/codex-supervisor` for proactive role-based Codex delegation."
         )
 
     if impeccable_shared and not impeccable_installed:

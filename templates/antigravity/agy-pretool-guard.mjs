@@ -165,7 +165,7 @@ const INSPECT_STDOUT_RE =
   /\b(git\s+(status|diff|log|branch|rev-parse|show|remote)|ls|cat|head|tail|echo|printf|ps|lsof|gh|curl|jq|find|rg|grep|wc|stat|du|df|env|printenv|which|uname|sw_vers|lipo|codesign|spctl|shasum|plutil|defaults)\b|print\(|console\.log/;
 
 const CHECK_CMD_RE =
-  /^(?:(?:\S+\/)?(?:npm|pnpm|bun|yarn)\s+(?:run\s+)?(?:test|lint|typecheck|check|build|verify)(?::[\w:-]+)?|(?:\S+\/)?(?:npx|bunx)\s+(?:tsc|vitest|jest|eslint|biome)|(?:\S+\/)?(?:tsc|vitest|jest|pytest)|(?:\S+\/)?python3?\s+-m\s+(?:unittest|pytest|py_compile)|(?:\S+\/)?node\s+(?:--test|--check)|(?:\S+\/)?cargo\s+(?:test|check|clippy|build)|(?:\S+\/)?go\s+(?:test|vet|build)|(?:\S+\/)?swift\s+(?:test|build)|xcodebuild|(?:\S+\/)?(?:eslint|ruff|mypy|flake8|shellcheck)|(?:\.\/)?scripts\/(?:check|verify|test)[\w.-]*)(?:\s|$)/;
+  /^(?:(?:\S+\/)?(?:npm|pnpm|bun|yarn)\s+(?:run\s+)?(?:test|lint|typecheck|check|build|verify|validate|fmt|format)(?::[\w:-]+)?|(?:\S+\/)?(?:npx|bunx)\s+(?:tsc|vitest|jest|eslint|biome)|(?:\S+\/)?(?:tsc|vitest|jest|pytest)|(?:\S+\/)?python3?\s+-m\s+(?:unittest|pytest|py_compile)|(?:\S+\/)?uv\s+run\s+(?:pytest|ruff|mypy|python3?\s+-m\s+(?:unittest|pytest|py_compile))|(?:\S+\/)?node\s+(?:--test|--check)|(?:\S+\/)?cargo\s+(?:test|check|clippy|build|fmt\s+--check)|(?:\S+\/)?go\s+(?:test|vet|build)|(?:\S+\/)?swift\s+(?:test|build)|xcodebuild|(?:\.\/)?gradlew?\s+(?:test|check|build|assemble[\w]*|lint[\w]*)|(?:\S+\/)?(?:eslint|ruff|mypy|flake8|shellcheck)|(?:(?:ba)?sh\s+)?(?:\.\/)?scripts\/(?:check|verify|test|validate)[\w.-]*)(?:\s|$)/;
 
 function stripCdAndEnv(raw) {
   let s = String(raw || "").trim();
@@ -187,6 +187,28 @@ function stripCdAndEnv(raw) {
   return s;
 }
 
+function stripTrailingOutputLimiter(raw) {
+  let s = String(raw || "").trim();
+  let changed = true;
+  while (changed) {
+    changed = false;
+    const mPipe = s.match(
+      /^(.*?)\s*\|\s*(?:tail|head)(?:\s+(?:-[ncq]\s*\d+|-\d+|--lines=?\d+|--bytes=?\d+))*\s*$/
+    );
+    if (mPipe) {
+      s = mPipe[1].trim();
+      changed = true;
+      continue;
+    }
+    const mRedir = s.match(/^(.*?)\s+2>&1\s*$/);
+    if (mRedir) {
+      s = mRedir[1].trim();
+      changed = true;
+    }
+  }
+  return s;
+}
+
 function inspectRunChecks(args) {
   if (String(args?.outputMode || "") !== "full") {
     return allow();
@@ -199,13 +221,16 @@ function inspectRunChecks(args) {
   for (const item of cmds) {
     const raw = typeof item === "string" ? item : String(item?.command || "");
     if (!raw.trim()) return allow();
-    if (INSPECT_STDOUT_RE.test(raw)) return allow();
     const cleaned = stripCdAndEnv(raw);
     const parts = cleaned
       .split(/(?:&&|;)/)
-      .map(stripCdAndEnv)
+      .map((p) => stripTrailingOutputLimiter(stripCdAndEnv(p)))
       .filter((p) => p && !/^cd(?:\s|$)/.test(p));
-    if (parts.length === 0 || !parts.every((p) => CHECK_CMD_RE.test(p))) {
+    if (
+      parts.length === 0 ||
+      parts.some((p) => INSPECT_STDOUT_RE.test(p)) ||
+      !parts.every((p) => CHECK_CMD_RE.test(p))
+    ) {
       return allow();
     }
   }
