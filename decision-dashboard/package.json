@@ -1,7 +1,7 @@
 {
   "name": "opl-flow-decision-dashboard",
   "private": true,
-  "version": "0.1.99",
+  "version": "0.1.100",
   "type": "module",
   "scripts": {
     "build": "node build.mjs",

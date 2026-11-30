@@ -70,7 +70,7 @@ wheels = [
 
 [[package]]
 name = "opl-flow"
-version = "0.1.99"
+version = "0.1.100"
 source = { virtual = "." }
 dependencies = [
     { name = "filelock" },
