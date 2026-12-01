@@ -688,21 +688,17 @@ def antigravity_doctor(
                 "overlapping_headings": [],
             }
 
-    # Global skills & duplicate check (both ~/.gemini/config/skills and ~/.agents/skills)
+    # Global skills & duplicate check (scoped strictly to AntiGravity's own ~/.gemini/config/skills;
+    # never flag or recommend deleting cross-harness shared skills under ~/.agents/skills)
     skills_dir = ghome / "config" / "skills"
-    agents_skills_dir = ahome / "skills"
     installed_skills = sorted(p.name for p in skills_dir.iterdir()) if skills_dir.is_dir() else []
     duplicates: list[dict[str, Any]] = []
     for dup in manifest.get("avoid_duplicates", []):
         if dup["plugin_id"] not in enabled_plugins:
             continue
-        dup_paths: list[str] = []
-        for base_dir in (skills_dir, agents_skills_dir):
-            candidate = base_dir / dup["skill_id"]
-            if candidate.exists() or candidate.is_symlink():
-                dup_paths.append(str(candidate))
-        if dup_paths:
-            duplicates.append({**dup, "paths": dup_paths})
+        candidate = skills_dir / dup["skill_id"]
+        if candidate.exists() or candidate.is_symlink():
+            duplicates.append({**dup, "paths": [str(candidate)]})
 
     impeccable_shared = (ahome / "skills" / "impeccable").exists()
     impeccable_installed = (skills_dir / "impeccable").exists()

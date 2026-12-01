@@ -15,8 +15,10 @@ AntiGravity imposes concrete runtime budgets and isolation boundaries:
    injected into every session's system prompt and competes in tool routing.
    Keep global resident plugins minimal (`agy-fast` for batched search/outline/edit/checks
    and `SessionStart` snapshots, plus `modern-web-guidance-plugin` for web work).
-   Do not double-load a standalone `modern-web-guidance` skill under
-   `~/.gemini/config/skills/` or `~/.agents/skills/` when the official plugin is enabled.
+   Do not double-load a standalone `modern-web-guidance` skill or symlink under
+   `~/.gemini/config/skills/` when the official plugin is enabled (cross-harness
+   shared copies under `~/.agents/skills/` for Codex/DSH are separate and must
+   not be flagged for removal by AntiGravity).
 3. **Prompt Cache and multimodal hygiene**:
    - Avoid unnecessary Plan Mode toggling inside implementation loops (changing
      the system prefix is a primary Prompt Cache miss driver).

@@ -98,7 +98,7 @@
     {
       "skill_id": "modern-web-guidance",
       "plugin_id": "modern-web-guidance-plugin",
-      "reason": "Avoid loading both a standalone skill under ~/.gemini/config/skills or ~/.agents/skills and the official plugin."
+      "reason": "Avoid loading both a standalone skill/symlink under ~/.gemini/config/skills and the official plugin. Cross-harness shared skills under ~/.agents/skills are out of AntiGravity's deletion boundary."
     }
   ],
   "optional_pretool_guard": {
