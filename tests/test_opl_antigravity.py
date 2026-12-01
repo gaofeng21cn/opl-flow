@@ -383,16 +383,16 @@ class OplAntigravityTests(unittest.TestCase):
         self.assertNotIn("codex-supervisor", disabled_report["planes"]["runtime_surface"]["enabled_plugins"])
         self.assertTrue(any("codex-supervisor" in f for f in disabled_report["findings"]))
 
-    def test_doctor_flags_duplicate_web_skill_in_agents_home_and_parses_codex_compaction_telemetry(self) -> None:
+    def test_doctor_ignores_shared_agents_web_skill_and_parses_codex_compaction_telemetry(self) -> None:
         self._seed_agy_fast_plugin()
         cfg_path = self.gemini_home / "config" / "config.json"
         cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
         cfg["plugins"]["modern-web-guidance-plugin"] = {"enabled": True}
         cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
 
-        agents_dup = self.agents_home / "skills" / "modern-web-guidance"
-        agents_dup.mkdir(parents=True, exist_ok=True)
-        (agents_dup / "SKILL.md").write_text("---\nname: modern-web-guidance\ndescription: web\n---\n", encoding="utf-8")
+        agents_shared = self.agents_home / "skills" / "modern-web-guidance"
+        agents_shared.mkdir(parents=True, exist_ok=True)
+        (agents_shared / "SKILL.md").write_text("---\nname: modern-web-guidance\ndescription: web\n---\n", encoding="utf-8")
 
         now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
         main_log = self.gemini_home / "antigravity/brain/conv-codex/.system_generated/logs/transcript_full.jsonl"
@@ -437,10 +437,9 @@ class OplAntigravityTests(unittest.TestCase):
             days=7,
             run_plugin_doctor=False,
         )
-        self.assertEqual(report["status"], "degraded")
         dups = report["planes"]["experience_baseline"]["duplicates"]
-        self.assertEqual(len(dups), 1)
-        self.assertIn(str(agents_dup.resolve()), dups[0]["paths"])
+        self.assertEqual(dups, [])
+        self.assertFalse(any(str(agents_shared.resolve()) in a for a in report["recommended_actions"]))
         main_role = report["telemetry"]["roles"]["main"]
         self.assertEqual(main_role["turns_ge_300k"], 1)
         self.assertEqual(main_role["compactions"], 1)
