@@ -184,8 +184,7 @@
         "dashboard-onboarding",
         "hourly-supervision",
         "linear-ledger-projection",
-        "multi-machine-fleet",
-        "codegraph-bootstrap"
+        "multi-machine-fleet"
       ]
     }
   }
