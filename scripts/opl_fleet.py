@@ -103,19 +103,19 @@ from fleet.fleet_features import (
 from fleet.fleet_lease import (
     lease_paths, empty_lease_store, validate_owner_id, validate_role, validate_admission, validate_lease, validate_lease_store, lease_lock,
     read_lease_store, write_lease_store, lease_is_expired, audit_lease, reap_expired_leases, public_lease, active_lease_map, validate_ttl,
-    build_lease, acquire_lease_record, assert_lease_cas, renew_lease_record, release_lease_record, select_nodes,
+    build_lease, acquire_lease_record, assert_lease_cas, renew_lease_record, release_lease_record, score_node_candidate, select_nodes,
 )
 
 from fleet.fleet_runner import (
     validate_work_volume_route, read_routes, validate_runner_control, tailscale_online, work_volume_status, doctor_result, data_job_admission, controller_guard, runner_role_nodes,
     assert_runner_role_node, assert_runner_role_workload, assert_lease_admission, build_admission_receipt, verify_lease_record, runner_transaction_path, runner_binding, runner_control_route,
     runner_control_call, github_runner_state, wait_runner_state, wait_runner_processes, read_runner_transaction, runner_transaction_from_lease, confirm_runner_shutdown, fleet_runner_start,
-    fleet_runner_stop, fleet_runner_renew, fleet_runner_status,
+    fleet_runner_stop, fleet_runner_renew, fleet_runner_status, tcp_probe, resolve_ssh_alias, probe_route_reachability, power_status, power_wake, power_sleep,
 )
 
 from fleet.fleet_dispatch import (
     validate_execution_requirements, read_execution_requirements, request_value, dispatch_adapter_from_args, dispatch_request, dispatch_candidates, dispatch_plan_payload, dispatch_lease,
-    fleet_dispatch_plan, fleet_dispatch_acquire, fleet_dispatch_verify, validate_execution_argv, validate_execution_result, execute_ssh_session, validate_data_job_artifact_path, fetch_data_job_artifact, run_data_job, fleet_dispatch_execute, fleet_dispatch_release,
+    fleet_dispatch_plan, fleet_dispatch_acquire, fleet_dispatch_verify, validate_execution_argv, validate_execution_result, execute_ssh_session, validate_data_job_artifact_path, fetch_data_job_artifact, run_data_job, fleet_dispatch_execute, fleet_dispatch_release, fleet_run_pool,
 )
 
 from fleet.fleet_attempts import (
@@ -136,7 +136,7 @@ from fleet.fleet_adapter import (
 
 from fleet.fleet_cli import (
     fleet_status, fleet_assets, fleet_nodes, fleet_select, fleet_doctor, fleet_data_job_run, fleet_lease_show, fleet_lease_acquire, fleet_lease_verify,
-    fleet_lease_renew, fleet_lease_release, fleet_lease_reap, parse_args, main,
+    fleet_lease_renew, fleet_lease_release, fleet_lease_reap, fleet_power_command, fleet_run_command, parse_args, main,
 )
 
 

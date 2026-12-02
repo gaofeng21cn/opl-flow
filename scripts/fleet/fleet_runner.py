@@ -6,12 +6,15 @@ from typing import Annotated, Any, Literal
 from pathlib import Path
 import argparse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, field_validator
+import base64
 import datetime as dt
+import ipaddress
 import json
 import plistlib
 import re
 import shlex
 import shutil
+import socket
 import time
 import uuid
 from fleet_inventory import collect_inventory, validate_inventory
@@ -64,13 +67,66 @@ class _RunnerControlModel(BaseModel):
     status: _RunnerCmdStr
 
 
+class _PowerControlModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    kind: Literal["wol"]
+    mac: StrictStr
+    broadcast: StrictStr
+    port: Annotated[StrictInt, Field(ge=1, le=65535)] = 9
+    relay_ssh_host: StrictStr | None = None
+    wake_timeout_seconds: Annotated[StrictInt, Field(ge=10, le=300)] = 90
+    sleep_command: _RunnerCmdStr | None = None
+    sleep_shell: Literal["posix", "powershell"] = "posix"
+    lan_probe_port: Annotated[StrictInt, Field(ge=1, le=65535)] = 22
+
+    @field_validator("mac")
+    @classmethod
+    def _valid_mac(cls, value: str) -> str:
+        if not re.fullmatch(r"(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}|[0-9A-Fa-f]{12}", value.strip()):
+            raise ValueError("power control MAC address is invalid")
+        return value
+
+    @field_validator("broadcast")
+    @classmethod
+    def _valid_broadcast(cls, value: str) -> str:
+        try:
+            ipaddress.IPv4Address(value.strip())
+        except ValueError as exc:
+            raise ValueError("power control broadcast address is invalid") from exc
+        return value
+
+    @field_validator("relay_ssh_host")
+    @classmethod
+    def _valid_relay(cls, value: str | None) -> str | None:
+        if value is not None and not re.fullmatch(r"[A-Za-z0-9._-]{1,120}", value):
+            raise ValueError("power control relay SSH host is invalid")
+        return value
+
+
 class _FleetRouteModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
     local: StrictBool | None = None
     ssh: StrictStr | None = None
+    lan_host: StrictStr | None = None
+    lan_ssh: StrictStr | None = None
     tailscale_host: StrictStr | None = None
     work_volume: _WorkVolumeRouteModel | None = None
     runner_control: _RunnerControlModel | None = None
+    power_control: _PowerControlModel | None = None
+
+    @field_validator("lan_host")
+    @classmethod
+    def _valid_lan_host(cls, value: str | None) -> str | None:
+        if value is not None and (not value or len(value) > 255 or re.search(r"[\x00-\x20]", value)):
+            raise ValueError("fleet route lan_host is invalid")
+        return value
+
+    @field_validator("lan_ssh")
+    @classmethod
+    def _valid_lan_ssh(cls, value: str | None) -> str | None:
+        if value is not None and not re.fullmatch(r"[A-Za-z0-9._-]{1,120}", value):
+            raise ValueError("fleet route lan_ssh is invalid")
+        return value
 
 
 def validate_work_volume_route(value: Any) -> dict[str, Any]:
@@ -99,7 +155,19 @@ def read_routes() -> dict[str, Any]:
     for node_id, route in routes.items():
         if normalize_node_id(str(node_id)) != node_id or not isinstance(route, dict):
             raise FleetError(f"fleet route is invalid: {node_id}")
-        if any(k in route and route[k] is None for k in ("local", "ssh", "tailscale_host", "work_volume", "runner_control")):
+        if any(
+            k in route and route[k] is None
+            for k in (
+                "local",
+                "ssh",
+                "lan_host",
+                "lan_ssh",
+                "tailscale_host",
+                "work_volume",
+                "runner_control",
+                "power_control",
+            )
+        ):
             raise FleetError(f"fleet route is invalid: {node_id}")
         fleet_common.runtime.validate_model(_FleetRouteModel, route, error_cls=FleetError, message=f"fleet route is invalid: {node_id}")
     return payload
@@ -241,6 +309,235 @@ def work_volume_status(
         "ready": ready,
     }
 
+def tcp_probe(host: str, port: int, timeout: float = 1.2) -> bool:
+    if not host:
+        return False
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _normalize_mac_hex(raw: str) -> str:
+    hex_only = re.sub(r"[^0-9a-fA-F]", "", raw)
+    if len(hex_only) != 12:
+        raise FleetError(f"invalid MAC address: {raw!r}")
+    return hex_only.lower()
+
+
+def _on_same_subnet(broadcast: str, port: int = 9) -> bool:
+    try:
+        network = ipaddress.IPv4Network(f"{broadcast}/24", strict=False)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect((broadcast, port))
+            local_ip = sock.getsockname()[0]
+        return ipaddress.IPv4Address(local_ip) in network
+    except OSError:
+        return False
+
+
+def resolve_ssh_alias(route: dict[str, Any]) -> tuple[str | None, str]:
+    if route.get("local") is True:
+        return None, "local"
+    lan_host = str(route.get("lan_host") or "").strip()
+    if lan_host:
+        power_cfg = route.get("power_control") or {}
+        probe_port = int(power_cfg.get("lan_probe_port") or 22)
+        if tcp_probe(lan_host, probe_port, 1.2):
+            lan_ssh = route.get("lan_ssh") or route.get("ssh")
+            if lan_ssh:
+                return str(lan_ssh), "lan"
+    ssh_alias = route.get("ssh")
+    return (str(ssh_alias), "default") if ssh_alias else (None, "none")
+
+
+def probe_route_reachability(route: dict[str, Any], *, timeout_seconds: int = 5) -> dict[str, Any]:
+    if route.get("local") is True:
+        return {"reachable": True, "channel": "local", "ssh_alias": None}
+    lan_host = str(route.get("lan_host") or "").strip()
+    power_cfg = route.get("power_control") or {}
+    probe_port = int(power_cfg.get("lan_probe_port") or 22)
+    if lan_host and tcp_probe(lan_host, probe_port, 1.2):
+        alias = str(route.get("lan_ssh") or route.get("ssh") or "")
+        return {"reachable": bool(alias), "channel": "lan", "ssh_alias": alias or None}
+    ssh_alias = str(route.get("ssh") or "").strip()
+    if not ssh_alias:
+        return {"reachable": False, "channel": "none", "ssh_alias": None}
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,120}", ssh_alias):
+        raise FleetError("SSH route alias is invalid")
+    probe = run(
+        [
+            "ssh",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            f"ConnectTimeout={max(1, int(timeout_seconds))}",
+            "-o",
+            "ConnectionAttempts=1",
+            ssh_alias,
+            "true",
+        ],
+        check=False,
+    )
+    return {
+        "reachable": probe.returncode == 0,
+        "channel": "default" if probe.returncode == 0 else "offline",
+        "ssh_alias": ssh_alias,
+    }
+
+
+def power_status(
+    node_id: str,
+    *,
+    catalog: dict[str, Any] | None = None,
+    routes: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    normalized = normalize_node_id(node_id)
+    route_map = routes if routes is not None else read_routes()["routes"]
+    route = route_map.get(normalized) or {}
+    reach = probe_route_reachability(route, timeout_seconds=5)
+    power_cfg = route.get("power_control")
+    availability_policy = None
+    if catalog is None:
+        try:
+            catalog = remote_asset_catalog()
+        except Exception:
+            catalog = None
+    if isinstance(catalog, dict):
+        entry = next((item for item in catalog.get("nodes", []) if item.get("node_id") == normalized), None)
+        if entry:
+            availability_policy = (entry.get("policy") or {}).get("availability_policy")
+    return {
+        "schema": "opl_fleet_power_status.v1",
+        "node_id": normalized,
+        "online": reach["reachable"],
+        "channel": reach["channel"],
+        "ssh_alias": reach["ssh_alias"],
+        "availability_policy": availability_policy,
+        "power_control_configured": bool(power_cfg),
+        "power_control_kind": power_cfg.get("kind") if isinstance(power_cfg, dict) else None,
+        "sleep_configured": bool(isinstance(power_cfg, dict) and power_cfg.get("sleep_command")),
+    }
+
+
+def power_wake(
+    node_id: str,
+    *,
+    wait_seconds: int | None = None,
+    via_relay: bool = False,
+    routes: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    normalized = normalize_node_id(node_id)
+    route_map = routes if routes is not None else read_routes()["routes"]
+    route = route_map.get(normalized) or {}
+    power_cfg = route.get("power_control")
+    if not isinstance(power_cfg, dict) or power_cfg.get("kind") != "wol":
+        raise FleetError(f"power_control (wol) is not configured for {normalized}")
+    mac_hex = _normalize_mac_hex(str(power_cfg["mac"]))
+    broadcast = str(power_cfg["broadcast"]).strip()
+    port = int(power_cfg.get("port", 9))
+    relay_host = power_cfg.get("relay_ssh_host")
+    default_wait = int(power_cfg.get("wake_timeout_seconds", 90))
+    effective_wait = default_wait if wait_seconds is None else int(wait_seconds)
+
+    use_relay = bool(via_relay or not _on_same_subnet(broadcast, port))
+    if not use_relay:
+        packet = b"\xff" * 6 + bytes.fromhex(mac_hex) * 16
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            sock.sendto(packet, (broadcast, port))
+        transport = "local-broadcast"
+    else:
+        if not relay_host:
+            raise FleetError(f"not on target subnet and no relay_ssh_host configured for {normalized}")
+        py_inline = (
+            "import socket; "
+            f"p=b'\\xff'*6+bytes.fromhex({mac_hex!r})*16; "
+            "s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); "
+            "s.setsockopt(socket.SOL_SOCKET,socket.SO_BROADCAST,1); "
+            f"s.sendto(p,({broadcast!r},{port})); "
+            "s.close()"
+        )
+        res = run(
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", str(relay_host), f"python3 -c {shlex.quote(py_inline)}"],
+            check=False,
+        )
+        if res.returncode != 0:
+            raise FleetError(f"WOL relay via {relay_host} failed: {res.stderr.strip() or res.stdout.strip()}")
+        transport = f"relay:{relay_host}"
+
+    started = time.monotonic()
+    reach = {"reachable": False, "channel": None, "ssh_alias": None}
+    if effective_wait <= 0:
+        return {
+            "schema": "opl_fleet_power_wake.v1",
+            "node_id": normalized,
+            "woken": None,
+            "transport": transport,
+            "elapsed_seconds": 0.0,
+            "channel": None,
+        }
+
+    deadline = started + effective_wait
+    while time.monotonic() < deadline:
+        reach = probe_route_reachability(route, timeout_seconds=4)
+        if reach["reachable"]:
+            return {
+                "schema": "opl_fleet_power_wake.v1",
+                "node_id": normalized,
+                "woken": True,
+                "transport": transport,
+                "elapsed_seconds": round(time.monotonic() - started, 3),
+                "channel": reach["channel"],
+                "ssh_alias": reach["ssh_alias"],
+            }
+        time.sleep(4)
+    raise FleetError(f"timed out after {effective_wait}s waiting for {normalized} to wake")
+
+
+def power_sleep(
+    node_id: str,
+    *,
+    force: bool = False,
+    routes: dict[str, dict[str, Any]] | None = None,
+    state_root: Path | None = None,
+) -> dict[str, Any]:
+    normalized = normalize_node_id(node_id)
+    route_map = routes if routes is not None else read_routes()["routes"]
+    route = route_map.get(normalized) or {}
+    power_cfg = route.get("power_control")
+    if not isinstance(power_cfg, dict) or not power_cfg.get("sleep_command"):
+        raise FleetError(f"sleep_command is not configured for {normalized}")
+    if not force:
+        leases = active_lease_map(state_root=state_root)
+        if normalized in leases:
+            raise FleetError(f"refusing sleep while active lease exists for {normalized}")
+
+    ssh_alias, channel = resolve_ssh_alias(route)
+    if not ssh_alias:
+        raise FleetError(f"controlled SSH route is unavailable for {normalized}")
+    sleep_cmd = str(power_cfg["sleep_command"])
+    sleep_shell = str(power_cfg.get("sleep_shell", "posix"))
+    if sleep_shell == "powershell":
+        encoded = base64.b64encode(sleep_cmd.encode("utf-16le")).decode("ascii")
+        remote_cmd = ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
+    else:
+        remote_cmd = ["bash", "-lc", shlex.quote(sleep_cmd)]
+    res = run(
+        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", ssh_alias, *remote_cmd],
+        check=False,
+    )
+    if res.returncode not in (0, 255):
+        raise FleetError(f"sleep command failed on {normalized}: {res.stderr.strip() or res.stdout.strip()}")
+    return {
+        "schema": "opl_fleet_power_sleep.v1",
+        "node_id": normalized,
+        "triggered": True,
+        "channel": channel,
+    }
+
+
 def doctor_result(
     node_id: str,
     *,
@@ -260,7 +557,7 @@ def doctor_result(
     route_map = routes if routes is not None else read_routes()["routes"]
     route = route_map.get(node_id) or {}
     local = bool(route.get("local"))
-    ssh_alias = route.get("ssh")
+    ssh_alias, _ = resolve_ssh_alias(route)
     tailnet_online = tailscale_online(route.get("tailscale_host"))
     ssh_reachable: bool | None = True if local else None
     ssh_probe_attempts = 0
@@ -395,12 +692,22 @@ def doctor_result(
     )
     leases = active_lease_map(state_root=state_root, now=observed)
     lease = leases.get(node_id)
+    live_run_ready = bool(
+        (entry.get("policy") or {}).get("approved")
+        and (local or ssh_reachable is True)
+        and (local or live_inventory is not None)
+        and dispatch_eligible
+        and scheduling_gates_ready
+        and volume["ready"] is True
+        and lease is None
+    )
     result = {
         "schema": "codex_fleet_doctor.v1",
         "node_id": node_id,
         "checked_at": observed.astimezone(dt.timezone.utc).isoformat(),
         "inventory_age_seconds": inventory_age,
         "ready_for_dispatch": admission_ready and lease is None,
+        "live_run_ready": live_run_ready,
         "admission_ready": admission_ready,
         "approved": bool((entry.get("policy") or {}).get("approved")),
         "availability_policy": availability_policy,

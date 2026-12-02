@@ -541,6 +541,20 @@ def mac_hid_idle_seconds() -> int | None:
     return 1800 if status and status.group(1) == "0" else None
 
 
+def _has_local_android_emulator() -> bool:
+    if shutil.which("emulator"):
+        return True
+    home = Path.home()
+    return any(
+        candidate.is_file()
+        for candidate in (
+            home / "Library/Android/sdk/emulator/emulator",
+            home / "Android/Sdk/emulator/emulator",
+            home / "Android/Sdk/emulator/emulator.exe",
+        )
+    )
+
+
 def mac_capabilities() -> dict[str, Any]:
     tart = shutil.which("tart")
     tart_version = first_line(run([tart, "--version"])) if tart else None
@@ -571,6 +585,7 @@ def mac_capabilities() -> dict[str, Any]:
             "vmware": {"present": vmware},
             "wsl": {"present": False},
         },
+        "android_emulator": {"present": _has_local_android_emulator()},
         "gui": {
             "available": interactive,
             "interactive_session": interactive,
@@ -621,12 +636,14 @@ def wsl_capabilities() -> dict[str, Any]:
         "@(Get-ScheduledTask -TaskName $brokerName -ErrorAction SilentlyContinue)"
         "}else{@()};"
         "$broker=if($brokerTasks.Count -eq 1){$brokerTasks[0]}else{$null};"
+        "$emuExe=if($env:LOCALAPPDATA){Join-Path $env:LOCALAPPDATA 'Android\\Sdk\\emulator\\emulator.exe'}else{''};"
         "[pscustomobject]@{hypervisor=[bool]$cs.HypervisorPresent;"
         "interactive=[bool]$cs.UserName;battery_present=($battery.Count -gt 0);"
         "idle_seconds=$idleSeconds;"
         "battery_percent=if($battery.Count){$battery[0].EstimatedChargeRemaining}else{$null};"
         "battery_status=if($battery.Count){$battery[0].BatteryStatus}else{$null};"
         "vmware_present=($vmware.Count -gt 0);"
+        "android_emulator=[bool]($emuExe -and (Test-Path $emuExe));"
         "broker_available=[bool]($broker -and "
         "$broker.State -in @('Ready','Running'));"
         "broker_system=[bool]($broker -and "
@@ -658,6 +675,7 @@ def wsl_capabilities() -> dict[str, Any]:
             "vmware": {"present": bool(windows.get("vmware_present"))},
             "wsl": {"present": True},
         },
+        "android_emulator": {"present": bool(windows.get("android_emulator"))},
         "gui": {
             "available": bool(windows.get("interactive")),
             "interactive_session": bool(windows.get("interactive")),

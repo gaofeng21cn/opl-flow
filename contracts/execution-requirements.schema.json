@@ -32,6 +32,15 @@
       "uniqueItems": true,
       "default": []
     },
+    "prefer": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z0-9][a-z0-9-]{0,39}$"
+      },
+      "uniqueItems": true,
+      "default": []
+    },
     "min_memory_gb": {
       "type": "integer",
       "minimum": 0,

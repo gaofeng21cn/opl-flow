@@ -592,6 +592,79 @@ def release_lease_record(
         write_lease_store(store, state_root=state_root)
     return current
 
+def score_node_candidate(
+    entry: dict[str, Any],
+    *,
+    prefer: set[str] | None = None,
+    selection_status: str = "online",
+) -> tuple[int, dict[str, int]]:
+    """Compute transparent Fleet runner-pool score (larger = preferred)."""
+    policy = entry.get("policy") or {}
+    inventory = entry.get("inventory") or {}
+    policy_sched = policy.get("scheduling") or {}
+    inv_sched = inventory.get("scheduling") or {}
+    workload = (inventory.get("capabilities") or {}).get("workload") or {}
+
+    preferred_for = {
+        str(item)
+        for item in (policy_sched.get("preferred_for") or inv_sched.get("preferred_for") or [])
+    }
+    prefer_set = {str(item) for item in (prefer or ())}
+    preferred_match = min(800, 400 * len(prefer_set & preferred_for))
+
+    availability_tier = {
+        "online": 300,
+        "on_demand_stale": 180,
+        "wakeable": 50,
+    }.get(selection_status, 0)
+
+    idle_headroom = 0
+    if inv_sched.get("busy") is False:
+        idle_headroom += 60
+    if inv_sched.get("interactive_busy") is False:
+        idle_headroom += 60
+    if "controller" not in (policy.get("labels") or []):
+        idle_headroom += 40
+    idle_seconds = inv_sched.get("idle_seconds")
+    idle_threshold = int(
+        inv_sched.get("idle_threshold_seconds")
+        or policy_sched.get("idle_threshold_seconds")
+        or 900
+    )
+    if isinstance(idle_seconds, int) and idle_seconds >= idle_threshold:
+        idle_headroom += 20
+    load_per_core = workload.get("load_1_per_core")
+    if isinstance(load_per_core, (int, float)) and not isinstance(load_per_core, bool) and load_per_core < 0.5:
+        idle_headroom += 20
+
+    raw_priority = policy_sched.get("priority")
+    node_priority_raw = 500 if raw_priority is None else int(raw_priority)
+    node_priority = round(node_priority_raw / 10)
+
+    mem_gb = int((inventory.get("hardware") or {}).get("memory_bytes") or 0) // (1024**3)
+    max_vram_gb = max(
+        (int(gpu.get("memory_bytes") or 0) // (1024**3) for gpu in gpu_profiles(entry)),
+        default=0,
+    )
+    resource_headroom = min(30, mem_gb // 8) + min(20, max_vram_gb // 4)
+
+    total = (
+        preferred_match
+        + availability_tier
+        + idle_headroom
+        + node_priority
+        + resource_headroom
+    )
+    breakdown = {
+        "preferred_match": preferred_match,
+        "availability_tier": availability_tier,
+        "idle_headroom": idle_headroom,
+        "node_priority": node_priority,
+        "resource_headroom": resource_headroom,
+    }
+    return total, breakdown
+
+
 def select_nodes(
     catalog: dict[str, Any],
     *,
@@ -602,20 +675,42 @@ def select_nodes(
     min_gpu_memory_gb: int = 0,
     gpu_model: str | None = None,
     leases: dict[str, dict[str, Any]] | None = None,
+    prefer: set[str] | None = None,
+    include_wakeable: bool = False,
+    include_on_demand_stale: bool = False,
+    routes: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     selected = []
     leases = leases or {}
+    route_map = routes or {}
     minimum = min_memory_gb * 1024**3
     for entry in catalog["nodes"]:
         policy = entry.get("policy") or {}
         receipt = entry.get("receipt") or {}
         inventory = entry.get("inventory")
+        if not policy.get("approved") or entry["node_id"] in leases:
+            continue
+
+        availability_policy = str(policy.get("availability_policy") or "always_on")
         if (
-            not policy.get("approved")
-            or receipt.get("state") != "CURRENT"
-            or not isinstance(inventory, dict)
-            or not inventory_is_fresh(inventory, max_age_hours)
-            or int((inventory.get("hardware") or {}).get("memory_bytes") or 0) < minimum
+            receipt.get("state") == "CURRENT"
+            and isinstance(inventory, dict)
+            and inventory_is_fresh(inventory, max_age_hours)
+        ):
+            selection_status = "online"
+        elif availability_policy == "on_demand" and isinstance(inventory, dict):
+            has_power = bool((route_map.get(entry["node_id"]) or {}).get("power_control"))
+            if include_on_demand_stale:
+                selection_status = "on_demand_stale"
+            elif include_wakeable and has_power:
+                selection_status = "wakeable"
+            else:
+                continue
+        else:
+            continue
+
+        if (
+            int((inventory.get("hardware") or {}).get("memory_bytes") or 0) < minimum
             or not required.issubset(node_features(entry))
             or (
                 (gpu_api != "any" or min_gpu_memory_gb or gpu_model)
@@ -626,9 +721,28 @@ def select_nodes(
                     gpu_model=gpu_model,
                 )
             )
-            or entry["node_id"] in leases
         ):
             continue
+
+        score, score_breakdown = score_node_candidate(
+            entry,
+            prefer=prefer,
+            selection_status=selection_status,
+        )
+        policy_sched = policy.get("scheduling") or {}
+        inv_sched = inventory.get("scheduling") or {}
+        preferred_for = sorted(
+            {
+                str(item)
+                for item in (
+                    policy_sched.get("preferred_for")
+                    or inv_sched.get("preferred_for")
+                    or []
+                )
+            }
+        )
+        raw_priority = policy_sched.get("priority")
+        node_priority = 500 if raw_priority is None else int(raw_priority)
         selected.append(
             {
                 "node_id": entry["node_id"],
@@ -639,6 +753,12 @@ def select_nodes(
                 "inventory_observed_at": inventory["observed_at"],
                 "scheduling": inventory.get("scheduling"),
                 "lease": {"state": "available"},
+                "score": score,
+                "score_breakdown": score_breakdown,
+                "availability_policy": availability_policy,
+                "preferred_for": preferred_for,
+                "node_priority": node_priority,
+                "selection_status": selection_status,
             }
         )
-    return sorted(selected, key=lambda item: item["node_id"])
+    return sorted(selected, key=lambda item: (-item["score"], item["node_id"]))

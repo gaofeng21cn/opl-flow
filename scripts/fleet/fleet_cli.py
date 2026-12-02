@@ -14,9 +14,9 @@ from fleet_inventory import collect_inventory
 from .fleet_common import FleetError, GPU_APIS, LOCAL_DISPATCH_ADAPTERS, configure_instance, install_fleet_command, node_identity, normalize_node_id, parse_requirements, run, utc_now, write_instance_pointer
 from .fleet_control import control_commit, manifest, node_registry
 from .fleet_reconcile import fetch_state_file, fleet_repositories, join, reconcile, record_receipt, remote_asset_catalog
-from .fleet_lease import acquire_lease_record, active_lease_map, lease_lock, public_lease, read_lease_store, reap_expired_leases, release_lease_record, renew_lease_record, select_nodes, write_lease_store
-from .fleet_runner import assert_lease_admission, assert_runner_role_node, assert_runner_role_workload, build_admission_receipt, controller_guard, doctor_result, fleet_runner_renew, fleet_runner_start, fleet_runner_status, fleet_runner_stop, verify_lease_record
-from .fleet_dispatch import dispatch_adapter_from_args, fleet_dispatch_acquire, fleet_dispatch_execute, fleet_dispatch_plan, fleet_dispatch_release, fleet_dispatch_verify, run_data_job, validate_execution_argv
+from .fleet_lease import acquire_lease_record, active_lease_map, lease_lock, public_lease, read_lease_store, reap_expired_leases, release_lease_record, renew_lease_record, score_node_candidate, select_nodes, write_lease_store
+from .fleet_runner import assert_lease_admission, assert_runner_role_node, assert_runner_role_workload, build_admission_receipt, controller_guard, doctor_result, fleet_runner_renew, fleet_runner_start, fleet_runner_status, fleet_runner_stop, power_sleep, power_status, power_wake, read_routes, verify_lease_record
+from .fleet_dispatch import dispatch_adapter_from_args, fleet_dispatch_acquire, fleet_dispatch_execute, fleet_dispatch_plan, fleet_dispatch_release, fleet_dispatch_verify, fleet_run_pool, run_data_job, validate_execution_argv
 from .fleet_attempts import check_stale_attempts, get_attempt, heartbeat_attempt, list_attempts, observe_attempts, plan_preemption, suspend_attempt
 from .fleet_queue import plan_queue
 from .fleet_adapter import dispatch_complete, dispatch_group_plan, dispatch_group_run, dispatch_group_status, dispatch_run
@@ -100,9 +100,13 @@ def fleet_select(args: argparse.Namespace) -> int:
     }
     if any(not re.fullmatch(r"[a-z0-9-]{1,40}", item) for item in required):
         raise FleetError("select requirements are invalid")
+    prefer = parse_requirements(getattr(args, "prefer", "") or "")
     if args.gpu_api not in GPU_APIS or args.min_gpu_memory_gb < 0:
         raise FleetError("select GPU requirements are invalid")
     max_age = int((manifest().get("inventory") or {}).get("max_age_hours", 36))
+    include_wakeable = bool(getattr(args, "include_wakeable", False))
+    include_on_demand = bool(getattr(args, "include_on_demand", False))
+    routes = read_routes()["routes"] if (include_wakeable or include_on_demand) else None
     selected = select_nodes(
         remote_asset_catalog(),
         required=required,
@@ -112,11 +116,16 @@ def fleet_select(args: argparse.Namespace) -> int:
         gpu_model=args.gpu_model,
         max_age_hours=max_age,
         leases=active_lease_map(),
+        prefer=prefer,
+        include_wakeable=include_wakeable,
+        include_on_demand_stale=include_on_demand,
+        routes=routes,
     )
     result = {
         "schema": "codex_fleet_selection.v1",
         "scope": "catalog-plus-controller-lease-live-doctor-on-acquire",
         "requires": sorted(required),
+        "prefer": sorted(prefer),
         "min_memory_gb": args.min_memory_gb,
         "gpu_api": args.gpu_api,
         "min_gpu_memory_gb": args.min_gpu_memory_gb,
@@ -125,6 +134,62 @@ def fleet_select(args: argparse.Namespace) -> int:
     }
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0 if selected else 1
+
+
+def fleet_power_command(args: argparse.Namespace) -> int:
+    if args.power_action == "status":
+        result = power_status(args.node_id)
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return 0 if result["online"] else 2
+    if args.power_action == "wake":
+        result = power_wake(
+            args.node_id,
+            wait_seconds=args.wait,
+            via_relay=bool(args.via_relay),
+        )
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return 0
+    result = power_sleep(args.node_id, force=bool(args.force))
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return 0
+
+
+def fleet_run_command(args: argparse.Namespace) -> int:
+    result = fleet_run_pool(
+        argv=validate_execution_argv(args.argv_json),
+        requires=args.requires,
+        prefer=args.prefer,
+        min_memory_gb=args.min_memory_gb,
+        gpu_api=args.gpu_api,
+        min_gpu_memory_gb=args.min_gpu_memory_gb,
+        gpu_model=args.gpu_model,
+        node_id=args.node_id,
+        cwd=args.cwd,
+        timeout_seconds=args.timeout_seconds,
+        allow_wake=bool(args.allow_wake),
+        fallback_local=bool(args.fallback_local),
+        dry_run=bool(args.dry_run),
+    )
+    if args.json:
+        print(json.dumps(result, indent=2, sort_keys=True))
+    else:
+        exec_res = result.get("execution")
+        if isinstance(exec_res, dict):
+            if exec_res.get("stdout"):
+                print(exec_res["stdout"], end="" if exec_res["stdout"].endswith("\n") else "\n")
+            if exec_res.get("stderr"):
+                print(exec_res["stderr"], file=sys.stderr, end="" if exec_res["stderr"].endswith("\n") else "\n")
+        else:
+            print(json.dumps(result, indent=2, sort_keys=True))
+    status = result.get("status")
+    if status == "unavailable":
+        return 2
+    if status in {"failed", "unknown"}:
+        exec_res = result.get("execution")
+        if isinstance(exec_res, dict) and isinstance(exec_res.get("exit_code"), int) and exec_res["exit_code"] != 0:
+            return int(exec_res["exit_code"])
+        return 1
+    return 0
 
 def fleet_doctor(node_id: str) -> int:
     result = doctor_result(node_id)
@@ -358,6 +423,7 @@ dispatch_app = _typer("plan, lease, verify, execute, or release task capacity")
 dispatch_group_app = _typer("plan, execute, or inspect fan-out/fan-in dispatch groups")
 attempt_app = _typer("manage and observe sanitized execution attempts")
 queue_app = _typer("priority queueing and backpressure planning")
+power_app = _typer("inspect or trigger on-demand node power transitions")
 runner_app = _typer()
 lease_app = _typer()
 
@@ -365,7 +431,7 @@ dispatch_app.add_typer(dispatch_group_app, name="group")
 for _name, _sub in (
     ("flagship", flagship_app), ("workflow", workflow_app), ("repos", repos_app),
     ("workspace", workspace_app), ("data-job", data_job_app), ("dispatch", dispatch_app),
-    ("attempt", attempt_app), ("queue", queue_app), ("runner", runner_app), ("lease", lease_app),
+    ("attempt", attempt_app), ("queue", queue_app), ("power", power_app), ("runner", runner_app), ("lease", lease_app),
 ):
     cli_app.add_typer(_sub, name=_name)
 
@@ -481,10 +547,62 @@ def _cmd_data_job_run(
 
 @cli_app.command("select")
 def _cmd_select(
-    ctx: typer.Context, requires: str = "", min_memory_gb: int = 0,
-    gpu_api: GpuApiChoice = "any", min_gpu_memory_gb: int = 0, gpu_model: str | None = None,
+    ctx: typer.Context,
+    requires: str = "",
+    prefer: str = "",
+    min_memory_gb: int = 0,
+    gpu_api: GpuApiChoice = "any",
+    min_gpu_memory_gb: int = 0,
+    gpu_model: str | None = None,
+    include_wakeable: Annotated[bool, typer.Option("--include-wakeable")] = False,
+    include_on_demand: Annotated[bool, typer.Option("--include-on-demand")] = False,
 ) -> argparse.Namespace:
     return _ns(ctx, "select")
+
+
+@cli_app.command("run", help="select the best available runner-pool node and execute one structured command")
+def _cmd_run_pool(
+    ctx: typer.Context,
+    argv_json: ReqStr,
+    requires: str = "",
+    prefer: str = "",
+    min_memory_gb: int = 0,
+    gpu_api: GpuApiChoice = "any",
+    min_gpu_memory_gb: int = 0,
+    gpu_model: str | None = None,
+    node_id: str | None = None,
+    cwd: str | None = None,
+    timeout_seconds: int = 900,
+    allow_wake: Annotated[bool, typer.Option("--allow-wake")] = False,
+    fallback_local: Annotated[bool, typer.Option("--fallback-local")] = False,
+    dry_run: Annotated[bool, typer.Option("--dry-run")] = False,
+    json_output: Annotated[bool, typer.Option("--json")] = False,
+) -> argparse.Namespace:
+    return _ns(ctx, "run")
+
+
+@power_app.command("status")
+def _cmd_power_status(ctx: typer.Context, node_id: str) -> argparse.Namespace:
+    return _ns(ctx, "power", power_action="status")
+
+
+@power_app.command("wake")
+def _cmd_power_wake(
+    ctx: typer.Context,
+    node_id: str,
+    wait: int | None = None,
+    via_relay: Annotated[bool, typer.Option("--via-relay")] = False,
+) -> argparse.Namespace:
+    return _ns(ctx, "power", power_action="wake")
+
+
+@power_app.command("sleep")
+def _cmd_power_sleep(
+    ctx: typer.Context,
+    node_id: str,
+    force: Annotated[bool, typer.Option("--force")] = False,
+) -> argparse.Namespace:
+    return _ns(ctx, "power", power_action="sleep")
 
 
 @dispatch_app.command("plan")
@@ -492,7 +610,7 @@ def _cmd_dispatch_plan(
     ctx: typer.Context, requirements_json: str | None = None,
     handoff_json: Annotated[str | None, typer.Option(help="carrier-neutral Worker handoff JSON or @file")] = None,
     adapter: AdapterChoice | None = None, node_id: str | None = None, role: str | None = None,
-    requires: str | None = None, min_memory_gb: int | None = None, gpu_api: GpuApiChoice | None = None,
+    requires: str | None = None, prefer: str | None = None, min_memory_gb: int | None = None, gpu_api: GpuApiChoice | None = None,
     min_gpu_memory_gb: int | None = None, gpu_model: str | None = None, workload_class: WorkloadChoice | None = None,
     priority: int | None = None, preemptible: OptPreempt = None, phase: PhaseChoice | None = None,
     ttl_seconds: int | None = None,
@@ -505,7 +623,7 @@ def _cmd_dispatch_acquire(
     ctx: typer.Context, owner_task: ReqStr, requirements_json: str | None = None,
     handoff_json: Annotated[str | None, typer.Option(help="carrier-neutral Worker handoff JSON or @file")] = None,
     adapter: AdapterChoice | None = None, node_id: str | None = None, role: str | None = None,
-    requires: str | None = None, min_memory_gb: int | None = None, gpu_api: GpuApiChoice | None = None,
+    requires: str | None = None, prefer: str | None = None, min_memory_gb: int | None = None, gpu_api: GpuApiChoice | None = None,
     min_gpu_memory_gb: int | None = None, gpu_model: str | None = None, workload_class: WorkloadChoice | None = None,
     priority: int | None = None, preemptible: OptPreempt = None, phase: PhaseChoice | None = None,
     ttl_seconds: int | None = None, owner_thread: str | None = None, owner_run: str | None = None,
@@ -538,7 +656,7 @@ def _cmd_dispatch_run(
     ctx: typer.Context, owner_task: ReqStr, requirements_json: str | None = None,
     handoff_json: Annotated[str | None, typer.Option(help="carrier-neutral Worker handoff JSON or @file")] = None,
     adapter: AdapterChoice | None = None, node_id: str | None = None, role: str | None = None,
-    requires: str | None = None, min_memory_gb: int | None = None, gpu_api: GpuApiChoice | None = None,
+    requires: str | None = None, prefer: str | None = None, min_memory_gb: int | None = None, gpu_api: GpuApiChoice | None = None,
     min_gpu_memory_gb: int | None = None, gpu_model: str | None = None, workload_class: WorkloadChoice | None = None,
     priority: int | None = None, preemptible: OptPreempt = None, phase: PhaseChoice | None = None,
     ttl_seconds: int | None = None, owner_thread: str | None = None, owner_run: str | None = None,
@@ -746,6 +864,8 @@ def writes_instance_state(args: argparse.Namespace) -> bool:
         "runner": ("runner_action", {"start", "stop", "renew"}),
         "attempt": ("attempt_action", {"heartbeat", "suspend", "stale-check"}),
     }
+    if args.action == "run":
+        return not getattr(args, "dry_run", False)
     if args.action in {"join", "reconcile", "record", "data-job"}:
         return True
     field, actions = mutations.get(args.action, ("", set()))
@@ -807,6 +927,10 @@ def main(argv: list[str] | None = None) -> int:
         return fleet_data_job_run(args)
     if args.action == "select":
         return fleet_select(args)
+    if args.action == "run":
+        return fleet_run_command(args)
+    if args.action == "power":
+        return fleet_power_command(args)
     if args.action == "dispatch":
         if args.dispatch_action == "plan":
             return fleet_dispatch_plan(args)
