@@ -13,6 +13,12 @@ second heartbeat for another registered project. Read
 [Human Archive And Active Projection](ledger-human-archive.md) when enrolling,
 updating, or retiring a human record; the same Supervisor owns reconciliation.
 
+Reserve strict fail-closed halts for cross-machine writes (such as owner
+migration or remote Fleet dispatch), real money/spending, and irreversible
+operations (such as task archival or destructive remote mutations). In routine
+personal-ledger episodes, isolate single-item drift or ambiguity with a clear
+diagnostic while keeping unaffected objectives moving.
+
 Responsibility is dynamic, not a hard-coded repository or product exclusion.
 Maintain a responsibility registry in the private Supervisor memory with one
 entry per observed work item classified as `personal_responsibility`,
@@ -90,10 +96,12 @@ runtime owner on every heartbeat.
    `supervisor plan` performs the deterministic Phase A diff in code (`scripts/opl_supervisor.py`):
    exit `0` (`wake_agent=false`, `notification="DONT_NOTIFY"`) ends the episode with zero Agent
    expansion; exit `2` (`wake_agent=true`) emits sanitized change events so Phase B expands only
-   those objects; exit `3` signals fail-closed control-plane drift.
+   those objects; exit `3` signals control-plane validation errors on affected Beads.
 
-3. Treat a snapshot `validation_errors` entry or exit `3` as control-plane
-   drift. Fail closed for that affected Bead; do not guess a status or mapping.
+3. Treat a snapshot `validation_errors` entry or exit `3` as per-item
+   drift: leave that affected Bead's status and mapping unguessed, report it,
+   and continue unaffected objectives unless the anomaly crosses a cross-machine,
+   money, or irreversible boundary.
 4. Use the snapshot's dynamic ready set, unfinished issues, execution modes,
    dependencies, narrow metadata, and `counts.semantic`. Treat raw `unfinished`
    as the Beads row count; use `semantic.unfinished_tasks` for real tasks and
@@ -229,7 +237,8 @@ and an explicit projection decision; absence from Linear never means Done.
 Deduplicate by the stored
 `metadata.linear_issue_identifier`/URL and the Bead ID embedded in the issue
 description. Never match by title. Repair a missing mapping only when identity
-is exact; duplicates or ambiguous identity fail closed.
+is exact; skip mutating duplicate or ambiguous mappings and report them for
+repair.
 
 Project only: Bead ID, Chinese title, parent/child hierarchy, status, priority,
 due date, concise motivation, verified outcome, remaining/acceptance boundary,
@@ -239,8 +248,9 @@ paths, credentials, logs, full notes, checkpoints, or internal metadata.
 Project assignee is a human-accountability projection, not execution truth.
 When the heartbeat supplies exactly one `authorized_human_accounts` entry,
 assign every issue in every registered project, including completed issues, to
-that account. If multiple accounts are configured, require an explicit
-project-to-account mapping and fail closed when it is absent. During ordinary
+that account. If multiple accounts are configured without an explicit
+project-to-account mapping, skip assignee writes for that project and report the
+missing mapping without blocking unrelated issues. During ordinary
 heartbeats, inspect assignee only on issues selected by the project waterline
 and repair only mismatches. Perform one full-project assignee audit only after
 an explicit user request, a policy change, or a missing assignment waterline;
@@ -314,8 +324,9 @@ For managed objectives, project:
 Needs Action means the next step requires user login, decision, or authority.
 Blocked means an external event or upstream dependency prevents progress.
 Neither allocates an Agent. Preserve an existing Beads `blocked` lifecycle for
-Needs Action/Blocked; otherwise preserve `in_progress`. Unknown mode or missing
-Linear status fails closed and must not be guessed back to Todo.
+Needs Action/Blocked; otherwise preserve `in_progress`. When execution mode is
+unknown or Linear status is missing, leave that issue's status untouched (never
+guess it back to Todo) and report it without stalling other items.
 
 Backlog means a finite `managed_objective` is planned but has no allocated
 executor yet; capacity planning or a declared dependency release promotes it
