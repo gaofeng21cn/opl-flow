@@ -527,6 +527,22 @@ elif sys.argv[1:2] == ["list"]:
         self.assertFalse(result["layers"]["layer2_control_plane"]["enabled"])
         self.assertEqual(result["layers"]["layer2_control_plane"]["peer_bridges_available"], ["dsh"])
 
+    def test_prepend_site_dir_places_venv_ahead_of_system_dist_packages(self) -> None:
+        from scripts import opl_runtime
+
+        with tempfile.TemporaryDirectory() as tmp:
+            venv_site = Path(tmp) / "venv" / "lib" / "python3.12" / "site-packages"
+            venv_site.mkdir(parents=True)
+            original_path = list(sys.path)
+            try:
+                sys.path[:] = ["/app/scripts", "/usr/lib/python3/dist-packages"]
+                opl_runtime._prepend_site_dir(venv_site)
+                self.assertEqual(sys.path[0], "/app/scripts")
+                self.assertEqual(sys.path[1], str(venv_site.resolve()))
+                self.assertEqual(sys.path[-1], "/usr/lib/python3/dist-packages")
+            finally:
+                sys.path[:] = original_path
+
 
 if __name__ == "__main__":
     unittest.main()

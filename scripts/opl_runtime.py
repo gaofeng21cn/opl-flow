@@ -41,9 +41,20 @@ def _all_third_party_modules_available() -> bool:
     for module_name in _REQUIRED_THIRD_PARTY_MODULES:
         try:
             __import__(module_name)
-        except ModuleNotFoundError:
+        except (ModuleNotFoundError, ImportError):
             return False
     return True
+
+
+def _prepend_site_dir(site_dir: Path) -> None:
+    before = set(sys.path)
+    site.addsitedir(str(site_dir))
+    added = [entry for entry in sys.path if entry not in before]
+    if str(site_dir) not in added:
+        added.insert(0, str(site_dir))
+    remaining = [entry for entry in sys.path if entry not in added]
+    insert_at = 1 if remaining else 0
+    sys.path[:] = [*remaining[:insert_at], *added, *remaining[insert_at:]]
 
 
 def _find_uv_binary() -> str | None:
@@ -117,15 +128,18 @@ def _ensure_cached_uv_venv(repo_root: Path) -> Path | None:
 
 def bootstrap_venv() -> None:
     """Attach a project .venv or uv.lock cached venv site-packages when invoked under bare python3."""
+    repo_root = Path(__file__).resolve().parent.parent
+    project_site = _site_packages_dir(repo_root / ".venv")
+    if project_site is not None and str(project_site) not in sys.path:
+        _prepend_site_dir(project_site)
     if _all_third_party_modules_available():
         return
-    repo_root = Path(__file__).resolve().parent.parent
-    for site_dir in (_site_packages_dir(repo_root / ".venv"), _ensure_cached_uv_venv(repo_root)):
-        if site_dir is not None:
-            if str(site_dir) not in sys.path:
-                site.addsitedir(str(site_dir))
-            if _all_third_party_modules_available():
-                return
+    cached_site = _ensure_cached_uv_venv(repo_root)
+    if cached_site is not None:
+        if str(cached_site) not in sys.path:
+            _prepend_site_dir(cached_site)
+        if _all_third_party_modules_available():
+            return
 
 
 bootstrap_venv()
