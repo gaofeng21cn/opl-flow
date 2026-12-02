@@ -362,6 +362,17 @@ class FleetInventoryTests(unittest.TestCase):
             ],
         )
 
+    def test_android_emulator_capability_is_reported_without_raw_paths(self) -> None:
+        with (
+            mock.patch.object(inventory, "powershell_json", return_value={"android_emulator": True}),
+            mock.patch.object(inventory, "nvidia_runtime", return_value={}),
+        ):
+            caps = inventory.wsl_capabilities()
+        self.assertEqual(caps["android_emulator"], {"present": True})
+        sample = copy.deepcopy(fixture())
+        sample["capabilities"] = caps
+        self.assertEqual(inventory.validate_inventory(sample), sample)
+
 
 if __name__ == "__main__":
     unittest.main()

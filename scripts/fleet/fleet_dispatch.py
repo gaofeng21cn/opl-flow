@@ -6,7 +6,9 @@ from typing import Annotated, Any, Literal
 from pathlib import Path
 import argparse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, field_validator, model_validator
+import datetime as dt
 import json
+import os
 import re
 import shlex
 import shutil
@@ -17,15 +19,17 @@ import opl_execution
 from . import fleet_common
 from .fleet_common import EXECUTION_REQUIREMENTS_SCHEMA, FleetError, GPU_APIS, LEASE_PHASES, LEASE_WORKLOAD_CLASSES, MAX_EXECUTION_OUTPUT_BYTES, MAX_EXECUTION_REQUIREMENTS_BYTES, PREEMPTIBLE_WORKLOAD_CLASSES, REMOTE_EXECUTION_TIMEOUT_SECONDS, REMOTE_EXECUTOR, dispatch_adapter, normalize_node_id, parse_requirements, parse_utc, run, utc_now
 from .fleet_control import control_commit, manifest, node_registry
+from .fleet_features import gpu_profiles
 from .fleet_reconcile import remote_asset_catalog
 from .fleet_lease import acquire_lease_record, active_lease_map, lease_lock, public_lease, read_lease_store, release_lease_record, select_nodes, validate_owner_id, validate_role, validate_ttl
-from .fleet_runner import assert_lease_admission, assert_runner_role_node, assert_runner_role_workload, build_admission_receipt, controller_guard, data_job_admission, doctor_result, read_routes, runner_role_nodes, verify_lease_record
+from .fleet_runner import assert_lease_admission, assert_runner_role_node, assert_runner_role_workload, build_admission_receipt, controller_guard, data_job_admission, doctor_result, power_wake, probe_route_reachability, read_routes, resolve_ssh_alias, runner_role_nodes, verify_lease_record
 
 class _ExecutionRequirementsModel(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
     schema_version: Literal["opl_execution_requirements.v1"] = Field(alias="schema")
     adapter: StrictStr = "lease-only"
     requires: list[StrictStr] = Field(default_factory=list)
+    prefer: list[StrictStr] = Field(default_factory=list)
     min_memory_gb: Annotated[StrictInt, Field(ge=0)] = 0
     gpu_api: Literal["any", "cuda", "metal"] = "any"
     min_gpu_memory_gb: Annotated[StrictInt, Field(ge=0)] = 0
@@ -41,6 +45,9 @@ class _ExecutionRequirementsModel(BaseModel):
         if len(self.requires) != len(set(self.requires)):
             raise ValueError("execution requirements list is invalid")
         parse_requirements(",".join(self.requires))
+        if len(self.prefer) != len(set(self.prefer)):
+            raise ValueError("execution prefer list is invalid")
+        parse_requirements(",".join(self.prefer))
         dispatch_adapter(self.adapter)
         if self.workload_class not in LEASE_WORKLOAD_CLASSES:
             raise ValueError("execution requirements workload class is invalid")
@@ -95,6 +102,7 @@ def validate_execution_requirements(value: Any) -> dict[str, Any]:
         "schema": EXECUTION_REQUIREMENTS_SCHEMA,
         "adapter": parsed.adapter,
         "requires": sorted(reqs),
+        "prefer": sorted(parsed.prefer),
         "min_memory_gb": parsed.min_memory_gb,
         "gpu_api": parsed.gpu_api,
         "min_gpu_memory_gb": parsed.min_gpu_memory_gb,
@@ -164,6 +172,10 @@ def dispatch_request(args: argparse.Namespace) -> dict[str, Any]:
     required = parse_requirements(
         str(explicit_requires)
     ) if explicit_requires is not None else set(requirements["requires"])
+    explicit_prefer = getattr(args, "prefer", None)
+    prefer = parse_requirements(
+        str(explicit_prefer)
+    ) if explicit_prefer is not None else set(requirements.get("prefer") or ())
     min_memory_gb = int(request_value(args, requirements, "min_memory_gb", 0))
     gpu_api = str(request_value(args, requirements, "gpu_api", "any"))
     min_gpu_memory_gb = int(
@@ -225,6 +237,7 @@ def dispatch_request(args: argparse.Namespace) -> dict[str, Any]:
         "requires_fleet": metadata["requires_fleet"],
         "execution": metadata["execution"],
         "requires": sorted(required),
+        "prefer": sorted(prefer),
         "min_memory_gb": min_memory_gb,
         "gpu_api": gpu_api,
         "min_gpu_memory_gb": min_gpu_memory_gb,
@@ -250,6 +263,7 @@ def dispatch_candidates(
     selected = select_nodes(
         catalog,
         required=set(request["requires"]),
+        prefer=set(request.get("prefer") or ()),
         min_memory_gb=int(request["min_memory_gb"]),
         max_age_hours=max_age,
         gpu_api=str(request.get("gpu_api", "any")),
@@ -598,7 +612,7 @@ def execute_ssh_session(
     ):
         raise FleetError("SSH execution cwd is invalid")
     route = read_routes()["routes"].get(normalize_node_id(node_id)) or {}
-    ssh_alias = route.get("ssh")
+    ssh_alias, _ = resolve_ssh_alias(route)
     local = route.get("local") is True
     if local and not allow_local:
         raise FleetError(f"controlled SSH route is unavailable: {node_id}")
@@ -880,3 +894,308 @@ def fleet_dispatch_release(args: argparse.Namespace) -> int:
         )
     )
     return 0
+
+
+def _run_local_argv(
+    argv: list[str],
+    *,
+    cwd: str | None,
+    timeout_seconds: int,
+) -> dict[str, Any]:
+    started_at = utc_now().astimezone(dt.timezone.utc).isoformat()
+    resolved_cwd = os.path.expanduser(cwd) if cwd else None
+    try:
+        completed = subprocess.run(
+            argv,
+            cwd=resolved_cwd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_seconds,
+            check=False,
+        )
+        timed_out = False
+        exit_code: int | None = completed.returncode
+        raw_out = completed.stdout or ""
+        raw_err = completed.stderr or ""
+    except subprocess.TimeoutExpired as exc:
+        timed_out = True
+        exit_code = None
+        raw_out = (exc.stdout or "") if isinstance(exc.stdout, str) else ((exc.stdout or b"").decode("utf-8", errors="replace"))
+        raw_err = (exc.stderr or "") if isinstance(exc.stderr, str) else ((exc.stderr or b"").decode("utf-8", errors="replace"))
+    limit = MAX_EXECUTION_OUTPUT_BYTES
+    return {
+        "schema": "codex_fleet_ssh_execution_result.v1",
+        "started_at": started_at,
+        "finished_at": utc_now().astimezone(dt.timezone.utc).isoformat(),
+        "exit_code": exit_code,
+        "timed_out": timed_out,
+        "stdout": raw_out[:limit],
+        "stderr": raw_err[:limit],
+        "stdout_truncated": len(raw_out.encode("utf-8")) > limit,
+        "stderr_truncated": len(raw_err.encode("utf-8")) > limit,
+    }
+
+
+def _doctor_matches_run_requirements(
+    doctor: dict[str, Any],
+    *,
+    required: set[str],
+    min_memory_gb: int,
+    gpu_api: str,
+    min_gpu_memory_gb: int,
+    gpu_model: str | None,
+) -> tuple[bool, str | None]:
+    policy_avail = doctor.get("availability_policy")
+    eligible = bool(
+        (doctor.get("admission_ready") and doctor.get("ready_for_dispatch"))
+        or (policy_avail == "on_demand" and doctor.get("live_run_ready"))
+    )
+    if not eligible:
+        return False, "doctor-not-ready"
+    features = {str(item) for item in (doctor.get("features") or [])}
+    if not required.issubset(features):
+        return False, "missing-features"
+    if int(doctor.get("memory_bytes") or 0) < min_memory_gb * 1024**3:
+        return False, "insufficient-memory"
+    if gpu_api != "any" or min_gpu_memory_gb or gpu_model:
+        model = gpu_model.casefold() if gpu_model else None
+        minimum_gpu = min_gpu_memory_gb * 1024**3
+        matched = [
+            gpu
+            for gpu in doctor.get("gpus") or []
+            if (gpu_api == "any" or gpu_api in (gpu.get("apis") or []))
+            and int(gpu.get("memory_bytes") or 0) >= minimum_gpu
+            and (not model or model in str(gpu.get("name") or "").casefold())
+        ]
+        if not matched:
+            return False, "missing-gpu"
+    return True, None
+
+
+def fleet_run_pool(
+    *,
+    argv: list[str],
+    requires: str = "",
+    prefer: str = "",
+    min_memory_gb: int = 0,
+    gpu_api: str = "any",
+    min_gpu_memory_gb: int = 0,
+    gpu_model: str | None = None,
+    node_id: str | None = None,
+    cwd: str | None = None,
+    timeout_seconds: int = 900,
+    allow_wake: bool = False,
+    fallback_local: bool = False,
+    dry_run: bool = False,
+    state_root: Path | None = None,
+) -> dict[str, Any]:
+    if not argv or any(not isinstance(item, str) or not item for item in argv):
+        raise FleetError("run argv must be a non-empty list of strings")
+    if gpu_api not in GPU_APIS or min_memory_gb < 0 or min_gpu_memory_gb < 0:
+        raise FleetError("run requirements are invalid")
+    if not 1 <= timeout_seconds <= REMOTE_EXECUTION_TIMEOUT_SECONDS:
+        raise FleetError("run timeout is invalid")
+
+    controller_guard()
+    required_set = parse_requirements(requires)
+    if gpu_api != "any":
+        required_set.update({gpu_api, "gpu"})
+    elif min_gpu_memory_gb or gpu_model:
+        required_set.add("gpu")
+    prefer_set = parse_requirements(prefer)
+
+    catalog = remote_asset_catalog()
+    route_map = read_routes()["routes"]
+    leases = active_lease_map(state_root=state_root)
+    max_age = int((manifest().get("inventory") or {}).get("max_age_hours", 36))
+    candidates = select_nodes(
+        catalog,
+        required=required_set,
+        min_memory_gb=min_memory_gb,
+        max_age_hours=max_age,
+        gpu_api=gpu_api,
+        min_gpu_memory_gb=min_gpu_memory_gb,
+        gpu_model=gpu_model,
+        leases=leases,
+        prefer=prefer_set,
+        include_wakeable=allow_wake,
+        include_on_demand_stale=True,
+        routes=route_map,
+    )
+    if node_id:
+        pinned = normalize_node_id(node_id)
+        candidates = [item for item in candidates if item["node_id"] == pinned]
+
+    skipped: list[str] = []
+    for cand in candidates:
+        cid = str(cand["node_id"])
+        route = route_map.get(cid) or {}
+        if route.get("local") is True:
+            doctor = doctor_result(cid, catalog=catalog, routes=route_map, state_root=state_root)
+            ok, reason = _doctor_matches_run_requirements(
+                doctor,
+                required=required_set,
+                min_memory_gb=min_memory_gb,
+                gpu_api=gpu_api,
+                min_gpu_memory_gb=min_gpu_memory_gb,
+                gpu_model=gpu_model,
+            )
+            if not ok:
+                skipped.append(f"{cid}:{reason}")
+                continue
+            if dry_run:
+                return {
+                    "schema": "opl_fleet_run.v1",
+                    "status": "planned",
+                    "selected_node": cid,
+                    "executed_on": cid,
+                    "fallback": False,
+                    "score": cand["score"],
+                    "score_breakdown": cand["score_breakdown"],
+                    "skipped": skipped,
+                }
+            execution = _run_local_argv(argv, cwd=cwd, timeout_seconds=timeout_seconds)
+            return {
+                "schema": "opl_fleet_run.v1",
+                "status": "completed" if execution["exit_code"] == 0 and not execution["timed_out"] else "failed",
+                "executed_on": cid,
+                "fallback": False,
+                "score": cand["score"],
+                "score_breakdown": cand["score_breakdown"],
+                "lease_released": None,
+                "execution": execution,
+                "skipped": skipped,
+            }
+
+        reach = probe_route_reachability(route, timeout_seconds=5)
+        if not reach["reachable"]:
+            if allow_wake and route.get("power_control"):
+                try:
+                    power_wake(cid, routes=route_map)
+                except FleetError as exc:
+                    skipped.append(f"{cid}:wake-failed:{str(exc)[:80]}")
+                    continue
+            else:
+                skipped.append(f"{cid}:offline")
+                continue
+
+        doctor = doctor_result(cid, catalog=catalog, routes=route_map, state_root=state_root)
+        ok, reason = _doctor_matches_run_requirements(
+            doctor,
+            required=required_set,
+            min_memory_gb=min_memory_gb,
+            gpu_api=gpu_api,
+            min_gpu_memory_gb=min_gpu_memory_gb,
+            gpu_model=gpu_model,
+        )
+        if not ok:
+            skipped.append(f"{cid}:{reason}")
+            continue
+        if dry_run:
+            return {
+                "schema": "opl_fleet_run.v1",
+                "status": "planned",
+                "selected_node": cid,
+                "executed_on": cid,
+                "fallback": False,
+                "score": cand["score"],
+                "score_breakdown": cand["score_breakdown"],
+                "skipped": skipped,
+            }
+
+        owner_task = f"fleet-run-{uuid.uuid4().hex[:8]}"
+        owner_run = f"run-{uuid.uuid4().hex[:8]}"
+        admission = build_admission_receipt(
+            doctor,
+            required=required_set,
+            min_memory_gb=min_memory_gb,
+            gpu_api=gpu_api,
+            min_gpu_memory_gb=min_gpu_memory_gb,
+            gpu_model=gpu_model,
+        )
+        lease = acquire_lease_record(
+            node_id=cid,
+            owner_task=owner_task,
+            owner_thread=owner_task,
+            owner_run=owner_run,
+            role=None,
+            workload_class="job",
+            priority=300,
+            preemptible=False,
+            phase="interruptible",
+            ttl_seconds=max(300, min(86_400, timeout_seconds + 120)),
+            control_revision=control_commit(),
+            admission=admission,
+            dispatch_adapter_name="ssh-session",
+            state_root=state_root,
+        )
+        execution = execute_ssh_session(
+            cid,
+            argv=argv,
+            cwd=cwd,
+            timeout_seconds=timeout_seconds,
+        )
+        if not execution["known"]:
+            return {
+                "schema": "opl_fleet_run.v1",
+                "status": "unknown",
+                "executed_on": cid,
+                "fallback": False,
+                "score": cand["score"],
+                "score_breakdown": cand["score_breakdown"],
+                "dispatch_id": lease["lease_id"],
+                "lease_released": False,
+                "transport": execution,
+                "skipped": skipped,
+            }
+        release_lease_record(
+            node_id=cid,
+            lease_id=lease["lease_id"],
+            generation=int(lease["generation"]),
+            nonce=lease["nonce"],
+            owner_task=owner_task,
+            state_root=state_root,
+        )
+        res = execution["result"]
+        return {
+            "schema": "opl_fleet_run.v1",
+            "status": "completed" if res["exit_code"] == 0 and not res["timed_out"] else "failed",
+            "executed_on": cid,
+            "fallback": False,
+            "score": cand["score"],
+            "score_breakdown": cand["score_breakdown"],
+            "dispatch_id": lease["lease_id"],
+            "lease_released": True,
+            "execution": res,
+            "skipped": skipped,
+        }
+
+    if dry_run and fallback_local:
+        return {
+            "schema": "opl_fleet_run.v1",
+            "status": "planned_fallback_local",
+            "executed_on": "local",
+            "fallback": True,
+            "skipped": skipped,
+        }
+    if fallback_local:
+        execution = _run_local_argv(argv, cwd=cwd, timeout_seconds=timeout_seconds)
+        return {
+            "schema": "opl_fleet_run.v1",
+            "status": "completed" if execution["exit_code"] == 0 and not execution["timed_out"] else "failed",
+            "executed_on": "local",
+            "fallback": True,
+            "lease_released": None,
+            "execution": execution,
+            "skipped": skipped,
+        }
+    return {
+        "schema": "opl_fleet_run.v1",
+        "status": "unavailable",
+        "executed_on": None,
+        "fallback": False,
+        "skipped": skipped,
+        "hint": "pass --allow-wake or --fallback-local",
+    }

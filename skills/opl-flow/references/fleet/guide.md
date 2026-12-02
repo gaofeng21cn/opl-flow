@@ -79,7 +79,9 @@ Choose the narrow command family:
 - `flagship status|set`: inspect or explicitly change the workflow authoring node.
 - `workflow status|sync|record-projection`: inspect, receive, or record a reviewed
   Profile projection. See the authoring and delivery boundary below.
-- `select`: choose a node from fresh capabilities and policy.
+- `select`: choose and rank candidate nodes from capabilities, `preferred_for` specialty tags (`--prefer`), live idle headroom, and `scheduling.priority` (with optional `--include-on-demand` / `--include-wakeable`).
+- `run`: one-step runner-pool dispatch (`run --requires ... --prefer ... [--allow-wake] [--fallback-local]`), acquiring a lease around live execution and falling back locally with zero blocking when no remote node is online.
+- `power`: inspect or manage `on_demand` node power transitions (`power status|wake|sleep <node_id>`) using private `routes.json` `power_control`.
 - `lease`: acquire, verify, renew, release, or reconcile protected capacity.
 - `dispatch`: plan, acquire, verify, execute, run (single-transaction adapter, supporting `--use-codex-bridge`, `--use-antigravity-bridge`, `--use-dsh-bridge`), complete, group (`plan|run|status`), or release one adapter-bound execution transaction.
 - `attempt`: inspect, observe (`opl_fleet_attempt_telemetry.v1`), heartbeat, evaluate preemption (`preempt-plan`), gracefully suspend (`suspend`), or detect stale attempts (`stale-check`).
@@ -167,6 +169,17 @@ as available until they appear in current `--help` output and pass canonical
 source plus real cross-machine readback.
 
 ## Dispatch
+
+Python/Fleet CLI examples:
+
+```bash
+python3 scripts/opl_fleet.py --instance <opl-instance> select \
+  --requires wsl --prefer linux-offload --include-wakeable
+python3 scripts/opl_fleet.py --instance <opl-instance> power wake <node-id> --wait 90
+python3 scripts/opl_fleet.py --instance <opl-instance> run \
+  --requires wsl --prefer linux-offload --fallback-local \
+  --argv-json '["pytest", "-q"]'
+```
 
 Use the explicit dispatch transaction when a task needs remote or protected
 capacity:

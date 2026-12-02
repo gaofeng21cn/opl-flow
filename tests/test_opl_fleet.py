@@ -4114,6 +4114,344 @@ class WorkspaceProfileTests(unittest.TestCase):
         self.assertFalse(result["admission_ready"])
         self.assertFalse(result["ready_for_dispatch"])
 
+    def test_select_nodes_scores_prefer_idle_headroom_and_priority(self) -> None:
+        ctrl_inv = dispatchable_inventory("fictional-controller")
+        ctrl_inv["scheduling"]["interactive_busy"] = True
+        ctrl_inv["scheduling"]["idle_seconds"] = 10
+        ctrl_policy = {
+            **fictional_node_policy(["controller", "linux-host"]),
+            "scheduling": {
+                "requires_ac": False,
+                "min_free_gb": 50,
+                "occupancy_required": True,
+                "idle_threshold_seconds": 900,
+                "preferred_for": ["mac-gui"],
+                "work_volume_required": False,
+                "priority": 300,
+            },
+        }
+        worker_low_inv = dispatchable_inventory("fictional-worker-low")
+        worker_low_inv["scheduling"]["idle_seconds"] = 1800
+        worker_low_policy = {
+            **fictional_node_policy(["windows", "wsl", "docker"]),
+            "scheduling": {
+                "requires_ac": False,
+                "min_free_gb": 50,
+                "occupancy_required": True,
+                "idle_threshold_seconds": 900,
+                "preferred_for": ["gpu-compute"],
+                "work_volume_required": False,
+                "priority": 400,
+            },
+        }
+        worker_best_inv = dispatchable_inventory("fictional-worker-best")
+        worker_best_inv["scheduling"]["idle_seconds"] = 1800
+        worker_best_inv["capabilities"]["workload"] = {"load_1_per_core": 0.1, "busy": False, "thermal_state": "nominal"}
+        worker_best_policy = {
+            **fictional_node_policy(["windows", "wsl", "docker"]),
+            "scheduling": {
+                "requires_ac": False,
+                "min_free_gb": 50,
+                "occupancy_required": True,
+                "idle_threshold_seconds": 900,
+                "preferred_for": ["linux-offload", "android-emulator"],
+                "work_volume_required": False,
+                "priority": 750,
+            },
+        }
+        catalog = {
+            "nodes": [
+                {"node_id": "fictional-controller", "policy": ctrl_policy, "receipt": receipt("fictional-controller"), "inventory": ctrl_inv},
+                {"node_id": "fictional-worker-low", "policy": worker_low_policy, "receipt": receipt("fictional-worker-low"), "inventory": worker_low_inv},
+                {"node_id": "fictional-worker-best", "policy": worker_best_policy, "receipt": receipt("fictional-worker-best"), "inventory": worker_best_inv},
+            ]
+        }
+        ranked = fleet.select_nodes(
+            catalog,
+            required=set(),
+            min_memory_gb=16,
+            max_age_hours=36,
+            prefer={"linux-offload"},
+        )
+        self.assertEqual(
+            [item["node_id"] for item in ranked],
+            ["fictional-worker-best", "fictional-worker-low", "fictional-controller"],
+        )
+        self.assertGreater(ranked[0]["score_breakdown"]["preferred_match"], 0)
+        self.assertGreater(ranked[0]["score"], ranked[1]["score"])
+        self.assertGreater(ranked[1]["score"], ranked[2]["score"])
+
+    def test_select_nodes_supports_on_demand_stale_and_wakeable_policies(self) -> None:
+        stale_inv = dispatchable_inventory("fictional-ondemand")
+        stale_inv["observed_at"] = "2026-01-01T00:00:00+00:00"
+        stale_inv["capabilities"]["android_emulator"] = {"present": True}
+        old_receipt = {**receipt("fictional-ondemand"), "state": "UPDATE_REQUIRED"}
+        policy = {
+            **fictional_node_policy(["windows", "wsl"]),
+            "availability_policy": "on_demand",
+            "scheduling": {
+                "requires_ac": False,
+                "min_free_gb": 50,
+                "occupancy_required": True,
+                "idle_threshold_seconds": 900,
+                "preferred_for": ["android-emulator"],
+                "work_volume_required": False,
+                "priority": 750,
+            },
+        }
+        catalog = {
+            "nodes": [
+                {"node_id": "fictional-ondemand", "policy": policy, "receipt": old_receipt, "inventory": stale_inv}
+            ]
+        }
+        routes = {
+            "fictional-ondemand": {
+                "ssh": "fictional-ssh",
+                "lan_host": "192.0.2.10",
+                "lan_ssh": "fictional-lan-ssh",
+                "power_control": {
+                    "kind": "wol",
+                    "mac": "00:11:22:33:44:55",
+                    "broadcast": "192.0.2.255",
+                    "port": 9,
+                },
+            }
+        }
+        self.assertEqual(
+            fleet.select_nodes(catalog, required={"android-emulator"}, min_memory_gb=16, max_age_hours=36),
+            [],
+        )
+        wakeable = fleet.select_nodes(
+            catalog,
+            required={"android-emulator"},
+            min_memory_gb=16,
+            max_age_hours=36,
+            prefer={"android-emulator"},
+            include_wakeable=True,
+            routes=routes,
+        )
+        self.assertEqual(len(wakeable), 1)
+        self.assertEqual(wakeable[0]["selection_status"], "wakeable")
+        on_demand = fleet.select_nodes(
+            catalog,
+            required={"android-emulator"},
+            min_memory_gb=16,
+            max_age_hours=36,
+            include_on_demand_stale=True,
+            routes=routes,
+        )
+        self.assertEqual(len(on_demand), 1)
+        self.assertEqual(on_demand[0]["selection_status"], "on_demand_stale")
+
+    def test_node_registry_accepts_optional_priority_and_rejects_invalid_priority(self) -> None:
+        reg = fictional_registry()
+        reg["nodes"]["fictional-gpu-a"]["scheduling"]["priority"] = 750
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "nodes.json").write_text(json.dumps(reg), encoding="utf-8")
+            validated = fleet.node_registry(control_root=root)
+            self.assertEqual(validated["nodes"]["fictional-gpu-a"]["scheduling"]["priority"], 750)
+            reg["nodes"]["fictional-gpu-a"]["scheduling"]["priority"] = True
+            (root / "nodes.json").write_text(json.dumps(reg), encoding="utf-8")
+            with self.assertRaisesRegex(fleet.FleetError, "scheduling policy"):
+                fleet.node_registry(control_root=root)
+            reg["nodes"]["fictional-gpu-a"]["scheduling"]["priority"] = 1001
+            (root / "nodes.json").write_text(json.dumps(reg), encoding="utf-8")
+            with self.assertRaisesRegex(fleet.FleetError, "scheduling policy"):
+                fleet.node_registry(control_root=root)
+
+    def test_routes_validate_power_control_and_lan_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            rp = Path(td) / "routes.json"
+            payload = {
+                "schema": "codex_fleet_routes.v1",
+                "routes": {
+                    "fictional-ws": {
+                        "ssh": "fictional-ws",
+                        "lan_host": "192.0.2.5",
+                        "lan_ssh": "fictional-ws-lan",
+                        "power_control": {
+                            "kind": "wol",
+                            "mac": "00:11:22:33:44:55",
+                            "broadcast": "192.0.2.255",
+                            "port": 9,
+                            "relay_ssh_host": "fictional-home",
+                        },
+                    }
+                },
+            }
+            rp.write_text(json.dumps(payload), encoding="utf-8")
+            rp.chmod(0o600)
+            previous = fleet.ROUTES_PATH
+            try:
+                set_fleet("ROUTES_PATH", rp)
+                loaded = fleet.read_routes()
+                self.assertEqual(loaded["routes"]["fictional-ws"]["lan_ssh"], "fictional-ws-lan")
+                payload["routes"]["fictional-ws"]["power_control"]["mac"] = "not-a-mac"
+                rp.write_text(json.dumps(payload), encoding="utf-8")
+                with self.assertRaisesRegex(fleet.FleetError, "invalid"):
+                    fleet.read_routes()
+                payload["routes"]["fictional-ws"]["power_control"]["mac"] = "00:11:22:33:44:55"
+                payload["routes"]["fictional-ws"]["power_control"]["broadcast"] = "bad-ip"
+                rp.write_text(json.dumps(payload), encoding="utf-8")
+                with self.assertRaisesRegex(fleet.FleetError, "invalid"):
+                    fleet.read_routes()
+            finally:
+                set_fleet("ROUTES_PATH", previous)
+
+    def test_execution_requirements_normalizes_prefer_list(self) -> None:
+        validated = fleet.validate_execution_requirements(
+            {
+                "schema": "opl_execution_requirements.v1",
+                "requires": ["wsl"],
+                "prefer": ["linux-offload", "android-emulator"],
+            }
+        )
+        self.assertEqual(validated["prefer"], ["android-emulator", "linux-offload"])
+
+    def test_fleet_run_pool_executes_remote_fallbacks_local_wakes_and_dry_runs(self) -> None:
+        now = fleet.dt.datetime(2026, 8, 1, tzinfo=fleet.dt.timezone.utc)
+        inv = dispatchable_inventory("fictional-gpu-a")
+        inv["observed_at"] = now.isoformat()
+        policy = {
+            **fictional_node_policy(["windows", "wsl", "docker"]),
+            "availability_policy": "on_demand",
+            "scheduling": {
+                "requires_ac": False,
+                "min_free_gb": 50,
+                "occupancy_required": True,
+                "idle_threshold_seconds": 900,
+                "preferred_for": ["linux-offload"],
+                "work_volume_required": False,
+                "priority": 750,
+            },
+        }
+        catalog = {
+            "nodes": [
+                {"node_id": "fictional-gpu-a", "policy": policy, "receipt": receipt("fictional-gpu-a"), "inventory": inv}
+            ]
+        }
+        routes = {
+            "routes": {
+                "fictional-gpu-a": {
+                    "ssh": "fictional-gpu-a-ssh",
+                    "power_control": {
+                        "kind": "wol",
+                        "mac": "00:11:22:33:44:55",
+                        "broadcast": "192.0.2.255",
+                        "port": 9,
+                    },
+                }
+            }
+        }
+        doctor_ok = {
+            "approved": True,
+            "availability_policy": "on_demand",
+            "receipt_state": "UPDATE_REQUIRED",
+            "inventory_fresh": False,
+            "codex_ready": True,
+            "ssh": {"reachable": True},
+            "tailscale": {"online": False},
+            "scheduling": {
+                "power_ok": True,
+                "storage_ok": True,
+                "thermal_ok": True,
+                "interactive_busy": False,
+                "busy": False,
+            },
+            "work_volume": {"ready": True},
+            "features": ["docker", "windows", "wsl"],
+            "memory_bytes": 64 * 1024**3,
+            "gpus": [],
+            "inventory_age_seconds": 0,
+            "checked_at": now.isoformat(),
+            "admission_ready": False,
+            "ready_for_dispatch": False,
+            "live_run_ready": True,
+        }
+        exec_ok = {
+            "known": True,
+            "result": {
+                "schema": "codex_fleet_ssh_execution_result.v1",
+                "started_at": now.isoformat(),
+                "finished_at": now.isoformat(),
+                "exit_code": 0,
+                "timed_out": False,
+                "stdout": "remote-ok\n",
+                "stderr": "",
+                "stdout_truncated": False,
+                "stderr_truncated": False,
+            },
+        }
+        with tempfile.TemporaryDirectory() as td:
+            previous_state = fleet.STATE_ROOT
+            try:
+                set_fleet("STATE_ROOT", Path(td))
+                with (
+                    patch_fleet("controller_guard"),
+                    patch_fleet("remote_asset_catalog", return_value=catalog),
+                    patch_fleet("read_routes", return_value=routes),
+                    patch_fleet("manifest", return_value={"inventory": {"max_age_hours": 36}}),
+                    patch_fleet("control_commit", return_value=TEST_CONTROL_COMMIT),
+                    patch_fleet("utc_now", return_value=now),
+                    patch_fleet("doctor_result", return_value=doctor_ok),
+                ):
+                    with (
+                        patch_fleet("probe_route_reachability", return_value={"reachable": True, "channel": "default", "ssh_alias": "fictional-gpu-a-ssh"}),
+                        patch_fleet("execute_ssh_session", return_value=exec_ok),
+                    ):
+                        planned = fleet.fleet_run_pool(
+                            argv=["echo", "hi"],
+                            requires="wsl",
+                            prefer="linux-offload",
+                            dry_run=True,
+                            state_root=Path(td),
+                        )
+                        self.assertEqual(planned["status"], "planned")
+                        self.assertEqual(planned["executed_on"], "fictional-gpu-a")
+
+                        res = fleet.fleet_run_pool(
+                            argv=["echo", "hi"],
+                            requires="wsl",
+                            prefer="linux-offload",
+                            state_root=Path(td),
+                        )
+                        self.assertEqual(res["status"], "completed")
+                        self.assertEqual(res["executed_on"], "fictional-gpu-a")
+                        self.assertFalse(res["fallback"])
+                        self.assertTrue(res["lease_released"])
+                        self.assertEqual(fleet.active_lease_map(state_root=Path(td)), {})
+
+                    with patch_fleet("probe_route_reachability", return_value={"reachable": False, "channel": "offline", "ssh_alias": "fictional-gpu-a-ssh"}):
+                        fb = fleet.fleet_run_pool(
+                            argv=[sys.executable, "-c", "print('local-ok')"],
+                            requires="wsl",
+                            prefer="linux-offload",
+                            fallback_local=True,
+                            state_root=Path(td),
+                        )
+                        self.assertEqual(fb["status"], "completed")
+                        self.assertEqual(fb["executed_on"], "local")
+                        self.assertTrue(fb["fallback"])
+                        self.assertIn("local-ok", fb["execution"]["stdout"])
+
+                    with (
+                        patch_fleet("probe_route_reachability", return_value={"reachable": False, "channel": "offline", "ssh_alias": "fictional-gpu-a-ssh"}),
+                        patch_fleet("power_wake", return_value={"woken": True}) as wake_mock,
+                        patch_fleet("execute_ssh_session", return_value=exec_ok),
+                    ):
+                        woken = fleet.fleet_run_pool(
+                            argv=["echo", "hi"],
+                            requires="wsl",
+                            prefer="linux-offload",
+                            allow_wake=True,
+                            state_root=Path(td),
+                        )
+                        wake_mock.assert_called_once()
+                        self.assertEqual(woken["executed_on"], "fictional-gpu-a")
+            finally:
+                set_fleet("STATE_ROOT", previous_state)
+
 
 class OplFleetFacadeTests(unittest.TestCase):
     """Characterization of the facade: re-export surface, CLI contract, entry."""

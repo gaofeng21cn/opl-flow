@@ -121,6 +121,9 @@ def node_features(
         if detail.get("present"):
             features.add(str(tool))
     virtualization = (inventory.get("capabilities") or {}).get("virtualization") or {}
+    android_emu = (inventory.get("capabilities") or {}).get("android_emulator") or {}
+    if android_emu.get("present") is True:
+        features.add("android-emulator")
     hyper_v = virtualization.get("hyper_v") or {}
     broker = virtualization.get("hyper_v_broker") or {}
     if (
