@@ -36,8 +36,7 @@
           "dashboard-onboarding",
           "hourly-supervision",
           "linear-ledger-projection",
-          "multi-machine-fleet",
-          "codegraph-bootstrap"
+          "multi-machine-fleet"
         ],
         "defaultPrompt": "Use $opl-flow doctor to check my Codex baseline, or $opl-flow start for idempotent Ledger onboarding.",
         "logo": "./assets/branding/opl-flow-logo.png",
