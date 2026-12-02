@@ -6,6 +6,12 @@ project list. Setup, update, and install never run this route.
 Read [Human Archive And Active Projection](ledger-human-archive.md) for the
 Obsidian + Bases / Linear split and task granularity.
 
+Reserve strict fail-closed halts for cross-machine writes (such as owner
+migration or remote Fleet mutations), real money/spending, and irreversible
+operations (such as task archival or destructive remote mutations). For routine
+personal-ledger ambiguities, isolate and report the affected item without
+stalling unrelated onboarding.
+
 ## Idempotent Onboarding
 
 1. Resolve the saved Codex project, local environment, unique private Instance,
@@ -14,17 +20,20 @@ Obsidian + Bases / Linear split and task granularity.
    match `(project_id, objective_fingerprint)`. Keep `invalid_arguments`,
    `permission_denied`, `timeout_unknown`, and genuine `unavailable` distinct;
    never relabel one caller-schema failure as owner-tool unavailability. Reuse
-   one Dashboard, use `create_thread` only for zero matches, and fail closed on
-   multiple matches. Pin it with `move_thread_to_sidebar_section` using
+   the pinned or primary Dashboard, use `create_thread` only for zero matches,
+   and if multiple matches exist, surface the duplicate cleanly for selection
+   without creating another. Pin it with `move_thread_to_sidebar_section` using
    `sectionId: "pinned"`, then read back `list_threads.pinnedThreads` and the
    exact project, thread ID, and title through `read_thread`.
 3. Run `bd dolt pull`, then use the owner `bd` CLI to reuse the one Bead whose
    `external_ref` is exactly `codex://thread/<thread_id>` or create it when
-   absent. Multiple matches fail closed; never initialize a second Ledger.
+   absent. If multiple matching Beads exist, report the duplicate and reconcile
+   against the primary Bead; never initialize a second Ledger.
 4. Use `automation_update` view to match
    `(kind=heartbeat, target_thread_id, objective_fingerprint)`. Create only for
-   zero matches, update one match, and fail closed on unreadable or multiple
-   matches. Read back one active hourly heartbeat named exactly
+   zero matches, update one match, and if matches are unreadable or duplicated,
+   report the anomaly without creating a second heartbeat. Read back one active
+   hourly heartbeat named exactly
    `OPL Flow Supervisor`; all registered Linear projects share it.
 5. Each Supervisor run uses `list_threads` and a saved intake cursor to classify
    unseen or changed local tasks as `managed_objective`, `interactive_longline`,
@@ -80,8 +89,9 @@ Obsidian + Bases / Linear split and task granularity.
    work, or another explicit authority. Treat this marker as non-user provenance
    even when Linear uses the same account as the human. Ignore Supervisor,
    Agent, Automation, and other non-user comments. `codex-paused` stops dispatch
-   only; reconciliation and comment intake continue. A Cloud delegate is a
-   conflict and fails closed.
+   only; reconciliation and comment intake continue. If a Cloud delegate is
+   active on an issue, skip local dispatch for that issue and report the
+   conflict without halting unrelated items.
 10. Keep Ambient Ops inside this Ledger as an OPL Fleet observability extension;
    it never creates another Supervisor or heartbeat.
 11. After one coherent mutation, run `bd dolt push`, then pull and read the
@@ -122,8 +132,9 @@ Do not build a parallel receipt. Complete `start` only when the same run reads:
 - `bd dolt pull` after push or explicit no-change: no remaining remote drift.
 
 Repeating `start` must return the same Dashboard, Bead, and heartbeat IDs and
-must create zero duplicates. Any missing, stale, unreadable, or ambiguous
-readback leaves the action incomplete.
+must create zero duplicates. Report any missing, stale, unreadable, or
+ambiguous readback clearly so the affected step can be reconciled without
+silently creating duplicate state.
 
 ## Thread Intake And Titles
 
@@ -205,8 +216,8 @@ displays `Todo`.
 Aggregate issues roll up descendants: an active descendant displays `In
 Progress`; otherwise owner action takes precedence over external blocking,
 which takes precedence over monitoring. No unresolved descendants displays
-`Done`. Unknown or ambiguous execution mode fails closed without changing
-Linear.
+`Done`. When execution mode is unknown or ambiguous, leave Linear unchanged
+and surface the item for repair without stalling unaffected projections.
 
 Project only identity, title, hierarchy, status, priority, due, pause intent,
 execution mode, display status, cancel intent, short blocker/result, and links.
