@@ -20,7 +20,7 @@ import uuid
 from fleet_inventory import collect_inventory, validate_inventory
 from . import fleet_common
 from .fleet_common import COMMIT_PATTERN, FleetError, GPU_APIS, LEASE_PHASES, LEASE_WORKLOAD_CLASSES, PREEMPTIBLE_WORKLOAD_CLASSES, ROUTES_PATH, STATE_ROOT, atomic_json, dispatch_adapter, node_identity, normalize_node_id, parse_utc, read_json, run, utc_now
-from .fleet_features import gpu_profiles, inventory_age_seconds, node_features
+from .fleet_features import MAX_FUTURE_CLOCK_SKEW_SECONDS, gpu_profiles, inventory_age_seconds, node_features
 from .fleet_control import control_commit, manifest, node_registry
 from .fleet_reconcile import remote_asset_catalog
 from .fleet_lease import acquire_lease_record, active_lease_map, public_lease, release_lease_record, renew_lease_record, validate_admission, validate_lease, validate_owner_id, validate_role, validate_ttl
@@ -626,7 +626,7 @@ def doctor_result(
     fresh = bool(
         isinstance(inventory, dict)
         and inventory_age is not None
-        and 0 <= inventory_age <= max_age * 3600
+        and -MAX_FUTURE_CLOCK_SKEW_SECONDS <= inventory_age <= max_age * 3600
     )
     codex_ready = bool(
         isinstance(inventory, dict)
@@ -638,12 +638,15 @@ def doctor_result(
         else {}
     )
     dispatch_eligible = scheduling.get("eligible") is True
-    scheduling_gates_ready = bool(
+    non_interactive_gates_ready = bool(
         scheduling.get("power_ok") is True
         and scheduling.get("storage_ok") is True
         and scheduling.get("thermal_ok") is True
-        and scheduling.get("interactive_busy") is False
         and scheduling.get("busy") is False
+    )
+    scheduling_gates_ready = bool(
+        non_interactive_gates_ready
+        and scheduling.get("interactive_busy") is False
     )
     volume = work_volume_status(
         node_id=node_id,
@@ -703,13 +706,23 @@ def doctor_result(
         and volume["ready"] is True
         and lease is None
     )
+    live_run_ready_interactive = bool(
+        (entry.get("policy") or {}).get("approved")
+        and (local or ssh_reachable is True)
+        and (local or live_inventory is not None)
+        and non_interactive_gates_ready
+        and volume["ready"] is True
+        and lease is None
+    )
     result = {
         "schema": "codex_fleet_doctor.v1",
         "node_id": node_id,
         "checked_at": observed.astimezone(dt.timezone.utc).isoformat(),
         "inventory_age_seconds": inventory_age,
+        "clock_skew_seconds": abs(inventory_age) if isinstance(inventory_age, int) and inventory_age < 0 else 0,
         "ready_for_dispatch": admission_ready and lease is None,
         "live_run_ready": live_run_ready,
+        "live_run_ready_interactive": live_run_ready_interactive,
         "admission_ready": admission_ready,
         "approved": bool((entry.get("policy") or {}).get("approved")),
         "availability_policy": availability_policy,
@@ -924,7 +937,7 @@ def build_admission_receipt(
     return validate_admission(
         {
             "checked_at": doctor["checked_at"],
-            "inventory_age_seconds": int(doctor["inventory_age_seconds"]),
+            "inventory_age_seconds": max(0, int(doctor["inventory_age_seconds"])),
             "requirements": sorted(required),
             "min_memory_gb": min_memory_gb,
             "gpu_api": gpu_api,

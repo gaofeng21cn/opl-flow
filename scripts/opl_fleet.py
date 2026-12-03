@@ -97,7 +97,7 @@ from fleet.fleet_workflow import (
 )
 
 from fleet.fleet_features import (
-    inventory_is_fresh, inventory_age_seconds, parse_memory_bytes, gpu_profiles, matching_gpus, node_features,
+    MAX_FUTURE_CLOCK_SKEW_SECONDS, inventory_is_fresh, inventory_age_seconds, parse_memory_bytes, gpu_profiles, matching_gpus, node_features,
 )
 
 from fleet.fleet_lease import (

@@ -155,7 +155,7 @@ MAX_EXECUTION_OUTPUT_BYTES = 64 * 1024
 REMOTE_EXECUTION_TIMEOUT_SECONDS = 3_600
 
 REMOTE_EXECUTOR = r'''
-import datetime, json, subprocess, sys
+import datetime, json, os, subprocess, sys
 
 def now():
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -163,6 +163,21 @@ def now():
 def bounded(value, limit):
     text = value.decode("utf-8", "replace") if isinstance(value, bytes) else str(value)
     return text[:limit], len(text) > limit
+
+def executor_env():
+    env = os.environ.copy()
+    preferred = [
+        os.path.expanduser("~/.local/bin"),
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+    ]
+    existing = [item for item in env.get("PATH", "").split(os.pathsep) if item]
+    merged = []
+    for item in [*preferred, *existing]:
+        if item not in merged and (item in existing or os.path.isdir(item)):
+            merged.append(item)
+    env["PATH"] = os.pathsep.join(merged)
+    return env
 
 payload = json.load(sys.stdin)
 argv = payload["argv"]
@@ -173,6 +188,7 @@ try:
     completed = subprocess.run(
         argv,
         cwd=payload.get("cwd") or None,
+        env=executor_env(),
         input=stdin_text.encode("utf-8") if isinstance(stdin_text, str) else None,
         capture_output=True,
         timeout=payload["timeout_seconds"],

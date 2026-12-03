@@ -951,11 +951,26 @@ def _doctor_matches_run_requirements(
     gpu_api: str,
     min_gpu_memory_gb: int,
     gpu_model: str | None,
+    allow_interactive: bool = False,
 ) -> tuple[bool, str | None]:
     policy_avail = doctor.get("availability_policy")
+    scheduling = doctor.get("scheduling") or {}
+    interactive_fallback = bool(
+        allow_interactive
+        and doctor.get("approved")
+        and (doctor.get("local") or (doctor.get("ssh") or {}).get("reachable") is True)
+        and (doctor.get("local") or doctor.get("live_inventory") is not False)
+        and scheduling.get("power_ok") is True
+        and scheduling.get("storage_ok") is True
+        and scheduling.get("thermal_ok") is True
+        and scheduling.get("busy") is False
+        and (doctor.get("work_volume") or {}).get("ready") is True
+        and (doctor.get("lease") or {}).get("state", "available") == "available"
+    )
     eligible = bool(
         (doctor.get("admission_ready") and doctor.get("ready_for_dispatch"))
         or (policy_avail == "on_demand" and doctor.get("live_run_ready"))
+        or (allow_interactive and (doctor.get("live_run_ready_interactive") or interactive_fallback))
     )
     if not eligible:
         return False, "doctor-not-ready"
@@ -1099,6 +1114,7 @@ def fleet_run_pool(
     cwd: str | None = None,
     timeout_seconds: int = 900,
     allow_wake: bool = False,
+    allow_interactive: bool = False,
     fallback_local: bool = False,
     dry_run: bool = False,
     state_root: Path | None = None,
@@ -1155,6 +1171,7 @@ def fleet_run_pool(
                 gpu_api=gpu_api,
                 min_gpu_memory_gb=min_gpu_memory_gb,
                 gpu_model=gpu_model,
+                allow_interactive=allow_interactive,
             )
             if not ok:
                 skipped.append(f"{cid}:{reason}")
@@ -1223,6 +1240,7 @@ def fleet_run_pool(
             gpu_api=gpu_api,
             min_gpu_memory_gb=min_gpu_memory_gb,
             gpu_model=gpu_model,
+            allow_interactive=allow_interactive,
         )
         if not ok:
             skipped.append(f"{cid}:{reason}")
