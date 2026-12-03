@@ -70,7 +70,7 @@ from fleet.fleet_common import (
 )
 
 from fleet.fleet_control import (
-    manifest, managed_repository_owner, node_registry, control_commit, checkout_commit, update_checkout, update_flow, update_control, github_repository_from_remote, git_value, restart_after_flow_update, github_head,
+    manifest, managed_repository_owner, node_registry, control_commit, checkout_commit, update_checkout, update_checkout_best_effort, update_flow, update_control, github_repository_from_remote, git_value, restart_after_flow_update, github_head,
 )
 
 from fleet.fleet_reconcile import (

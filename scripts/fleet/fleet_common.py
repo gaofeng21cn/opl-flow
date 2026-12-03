@@ -257,12 +257,9 @@ def instance_pointer() -> Path | None:
         return None
     if INSTANCE_POINTER_PATH.is_symlink() or not INSTANCE_POINTER_PATH.is_file():
         raise FleetError("OPL Instance pointer must be a regular file")
-    if INSTANCE_POINTER_PATH.stat().st_mode & 0o077:
-        raise FleetError("OPL Instance pointer must have mode 0600")
     pointer = read_json(INSTANCE_POINTER_PATH)
     if (
-        set(pointer) != {"schema", "path"}
-        or pointer.get("schema") != "opl_flow_instance_pointer.v1"
+        pointer.get("schema") != "opl_flow_instance_pointer.v1"
         or not isinstance(pointer.get("path"), str)
         or not Path(pointer["path"]).expanduser().is_absolute()
     ):

@@ -179,15 +179,12 @@ def instance_pointer(pointer_path: Path | None = None) -> Path | None:
         return None
     if path.is_symlink() or not path.is_file():
         raise WorkflowError("OPL Instance pointer must be a regular file")
-    if path.stat().st_mode & 0o077:
-        raise WorkflowError("OPL Instance pointer must have mode 0600")
     try:
         pointer = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise WorkflowError("OPL Instance pointer is unreadable") from exc
     if (
         not isinstance(pointer, dict)
-        or set(pointer) != {"schema", "path"}
         or pointer.get("schema") != "opl_flow_instance_pointer.v1"
         or not isinstance(pointer.get("path"), str)
         or not Path(pointer["path"]).expanduser().is_absolute()

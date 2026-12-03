@@ -47,11 +47,12 @@ def _all_third_party_modules_available() -> bool:
 
 
 def _prepend_site_dir(site_dir: Path) -> None:
+    resolved_site_dir = site_dir.resolve()
     before = set(sys.path)
-    site.addsitedir(str(site_dir))
+    site.addsitedir(str(resolved_site_dir))
     added = [entry for entry in sys.path if entry not in before]
-    if str(site_dir) not in added:
-        added.insert(0, str(site_dir))
+    if str(resolved_site_dir) not in added:
+        added.insert(0, str(resolved_site_dir))
     remaining = [entry for entry in sys.path if entry not in added]
     insert_at = 1 if remaining else 0
     sys.path[:] = [*remaining[:insert_at], *added, *remaining[insert_at:]]

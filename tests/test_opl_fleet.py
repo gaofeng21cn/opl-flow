@@ -731,8 +731,17 @@ class CodexFleetTests(unittest.TestCase):
             self.assertEqual(deferred_result["state"], "CURRENT")
             self.assertEqual(deferred_result["drift"], [])
             for state, ahead, behind in (
-                ("DIRTY", 0, None), ("DIRTY", 1, 0), ("DIRTY", 1, 1), ("DIVERGED", 1, 1),
-                ("FETCH_TIMEOUT", None, None), ("FETCH_FAILED", None, None),
+                ("DIRTY", 0, None), ("DIRTY", 1, 0), ("DIRTY", 1, 1),
+                ("LOCAL_AHEAD", 1, 0), ("FETCH_TIMEOUT", None, None), ("FETCH_FAILED", None, None),
+                ("TASK_BRANCH", None, None),
+            ):
+                with self.subTest(state=state, ahead=ahead, behind=behind):
+                    entry.update(state=state, ahead=ahead, behind=behind)
+                    result = fleet.reconcile(report=False, install_required=False)
+                    self.assertEqual(result["state"], "CURRENT")
+                    self.assertEqual(result["drift"], [])
+            for state, ahead, behind in (
+                ("DIVERGED", 1, 1),
                 ("UPDATE_FAILED", 0, 1),
             ):
                 with self.subTest(state=state, ahead=ahead, behind=behind):
@@ -1246,7 +1255,7 @@ class CodexFleetTests(unittest.TestCase):
 
         def update_control() -> str:
             order.append("instance")
-            raise fleet.FleetError("stop after update ordering proof")
+            raise fleet.FleetError("dirty instance checkout")
 
         with (
             patch_fleet("run") as command,
@@ -1257,15 +1266,42 @@ class CodexFleetTests(unittest.TestCase):
                 side_effect=restart,
             ),
             patch_fleet("update_control", side_effect=update_control),
-            self.assertRaisesRegex(fleet.FleetError, "ordering proof"),
+            patch_fleet(
+                "manifest",
+                return_value={"repository": "example/fleet", "runner": {}, "receipt_workflow": "receipt.yml"},
+            ),
+            patch_fleet("reconcile_pets"),
+            patch_fleet("reconcile_workflow", return_value={"state": "CURRENT"}),
+            patch_fleet("install_runner", return_value="b" * 40),
+            patch_fleet("fetch_skill_reference", return_value={"discovery_roots": []}),
+            patch_fleet("reconcile_flow_experience_baseline", return_value={"status": "current"}),
+            patch_fleet("runner_call", return_value={"ok": True, "result": {"ok": True, "drift": []}}),
+            patch_fleet("build_receipt", side_effect=lambda *args, **kwargs: receipt()),
+            patch_fleet(
+                "reconcile_workspace_repositories",
+                return_value={"state": "CURRENT", "repositories": []},
+            ),
+            patch_fleet("collect_inventory", return_value={}),
+            patch_fleet("node_registry", return_value={}),
+            patch_fleet("atomic_json") as atomic_json,
         ):
-            fleet.reconcile(report=False, install_required=False)
+            result = fleet.reconcile(report=False, install_required=False)
 
+        self.assertEqual(result["state"], "CURRENT")
         self.assertEqual(
             order,
             ["flow", f"restart:{'a' * 40}:{'b' * 40}", "instance"],
         )
         self.assertNotIn(mock.call(["gh", "auth", "status"]), command.mock_calls)
+        notes_calls = [
+            call.args[1]
+            for call in atomic_json.call_args_list
+            if call.args[0] == fleet.STATE_ROOT / "reconcile-notes.json"
+        ]
+        self.assertEqual(len(notes_calls), 1)
+        self.assertTrue(
+            any("instance self-update skipped" in note for note in notes_calls[0]["notes"])
+        )
 
     def test_lease_lifecycle_enforces_owner_and_compare_and_swap(self) -> None:
         now = fleet.dt.datetime(2026, 7, 27, tzinfo=fleet.dt.timezone.utc)
@@ -4675,6 +4711,138 @@ class OplFleetFacadeTests(unittest.TestCase):
             completed.stderr.strip(),
             r"^\[\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+00:00\] opl-fleet failed: OPL Instance has no Fleet configuration:",
         )
+
+    def test_node_registry_allows_long_notes_extra_fields_and_normalizes_lists(self) -> None:
+        reg = fictional_registry()
+        reg["extra_top"] = {"v": 1}
+        node = reg["nodes"]["fictional-gpu-a"]
+        node["extra_node_field"] = True
+        node["display_name"] = "A" * 120
+        node["notes"] = [{"category": "ops", "summary": "长中文备注" * 100, "extra": 1}]
+        node["scheduling"]["extra_sched"] = "ok"
+        reg["runner_roles"]["fictional-role"] = ["fictional-gpu-b", "fictional-gpu-a", "fictional-gpu-a"]
+        reg["runner_role_workloads"]["fictional-role"] = ["background", "background"]
+        reg["runner_bindings"]["fictional-role"] = {
+            "launch_mode": "ssh-session",
+            "min_memory_gb": 16,
+            "node_id": "fictional-gpu-a",
+            "repository": "example/fleet-fixture",
+            "required_features": ["wsl", "gpu", "gpu"],
+            "runner_name": "runner-1",
+            "extra_binding": "ignored",
+        }
+        reg["desired_unregistered"] = []
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "nodes.json").write_text(json.dumps(reg), encoding="utf-8")
+            validated = fleet.node_registry(control_root=root)
+        self.assertEqual(validated["runner_roles"]["fictional-role"], ["fictional-gpu-a", "fictional-gpu-b"])
+        self.assertEqual(validated["runner_role_workloads"]["fictional-role"], ["background"])
+        self.assertEqual(validated["runner_bindings"]["fictional-role"]["required_features"], ["gpu", "wsl"])
+
+    def test_update_checkout_best_effort_skips_dirty_without_clobbering(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            _, _, checkout = repository_fixture(Path(td))
+            expected = git(checkout, "rev-parse", "HEAD")
+            (checkout / "tracked.txt").write_text("uncommitted\n", encoding="utf-8")
+            revision, note = fleet.update_checkout_best_effort(checkout, label="OPL Flow")
+            self.assertEqual(revision, expected)
+            self.assertIsNotNone(note)
+            self.assertIn("OPL Flow self-update skipped", note)
+            self.assertEqual((checkout / "tracked.txt").read_text(encoding="utf-8"), "uncommitted\n")
+
+    def test_reconcile_gracefully_degrades_when_gh_auth_update_flow_and_report_fail(self) -> None:
+        def fake_run(cmd: list[str], **kwargs: object) -> object:
+            raise fleet.FleetError(f"failed: {' '.join(cmd)}")
+
+        with (
+            patch_fleet("run", side_effect=fake_run),
+            patch_fleet("checkout_commit", return_value="a" * 40),
+            patch_fleet("update_flow", side_effect=fleet.FleetError("OPL Flow checkout is dirty")),
+            patch_fleet("update_control", side_effect=fleet.FleetError("OPL Instance checkout is dirty")),
+            patch_fleet(
+                "manifest",
+                return_value={"repository": "example/fleet", "runner": {}, "receipt_workflow": "receipt.yml"},
+            ),
+            patch_fleet("reconcile_workflow", return_value={"state": "CURRENT"}),
+            patch_fleet("reconcile_pets"),
+            patch_fleet("install_runner", return_value="b" * 40),
+            patch_fleet("fetch_skill_reference", side_effect=fleet.FleetError("missing ref")),
+            patch_fleet("reconcile_flow_experience_baseline", return_value={"status": "current"}),
+            patch_fleet("runner_call", return_value={"ok": True, "result": {"ok": True, "drift": []}}),
+            patch_fleet("build_receipt", side_effect=lambda *args, **kwargs: receipt()),
+            patch_fleet("reconcile_workspace_repositories", return_value={"state": "CURRENT", "repositories": []}),
+            patch_fleet("collect_inventory", return_value={}),
+            patch_fleet("node_registry", return_value={}),
+            patch_fleet("report_receipt", side_effect=fleet.FleetError("gh failed")) as report_mock,
+            patch_fleet("atomic_json") as atomic_json,
+        ):
+            result = fleet.reconcile(report=True, install_required=False)
+        self.assertEqual(result["state"], "CURRENT")
+        report_mock.assert_not_called()
+        notes = next(
+            call.args[1]["notes"]
+            for call in atomic_json.call_args_list
+            if call.args[0] == fleet.STATE_ROOT / "reconcile-notes.json"
+        )
+        self.assertTrue(any("gh auth unavailable" in n for n in notes))
+        self.assertTrue(any("flow self-update skipped" in n for n in notes))
+        self.assertTrue(any("instance self-update skipped" in n for n in notes))
+        self.assertTrue(any("skill reference skipped" in n for n in notes))
+
+    def test_install_missing_skills_records_owner_action_on_custom_or_failing_route(self) -> None:
+        reference = {
+            "discovery_roots": [".codex/skills"],
+            "packages": {
+                "officecli": {
+                    "required": True,
+                    "ownership": "external",
+                    "install": {"kind": "brew", "command": "brew install officecli"},
+                    "skills": ["officecli"],
+                },
+                "failing-pack": {
+                    "required": True,
+                    "ownership": "external",
+                    "install": {"kind": "opl-package"},
+                    "skills": ["failing-pack"],
+                },
+            },
+        }
+        with (
+            patch_fleet("skill_present", return_value=False),
+            patch_fleet("codex_plugin_skill_roots", return_value=()),
+            patch_fleet("run", side_effect=fleet.FleetError("network down")),
+        ):
+            actions = fleet.install_missing_owner_skills(reference)
+        self.assertEqual(actions, ["failing-pack", "officecli"])
+
+    def test_instance_pointer_allows_non_0600_mode_and_extra_fields(self) -> None:
+        previous = fleet.CONTROL_ROOT
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            instance = root / "instance"
+            (instance / "fleet").mkdir(parents=True)
+            for name in ("fleet.json", "nodes.json"):
+                (instance / "fleet" / name).write_text("{}\n", encoding="utf-8")
+            pointer = root / "instance.json"
+            pointer.write_text(
+                json.dumps({
+                    "schema": "opl_flow_instance_pointer.v1",
+                    "path": str(instance),
+                    "note": "extra",
+                }),
+                encoding="utf-8",
+            )
+            pointer.chmod(0o644)
+            try:
+                with (
+                    mock.patch.dict(fleet.os.environ, {}, clear=True),
+                    patch_fleet("INSTANCE_POINTER_PATH", pointer),
+                    patch_fleet("CONFIG_PATH", root / "node.json"),
+                ):
+                    self.assertEqual(fleet.configure_instance(None), instance.resolve())
+            finally:
+                set_fleet("CONTROL_ROOT", previous)
 
 
 if __name__ == "__main__":

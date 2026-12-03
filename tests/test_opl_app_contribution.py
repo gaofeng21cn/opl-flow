@@ -445,20 +445,27 @@ class OplAppContributionTests(unittest.TestCase):
             self.assertTrue(sent["result"]["router_tick"]["hook_invoked"])
             self.assertIs(mocked_send_tick.call_args.kwargs["control_hook_resolver"], fake_resolver)
 
-    def test_instance_pointer_resolution_enforces_0600_and_schema(self) -> None:
+    def test_instance_pointer_resolution_allows_non_0600_and_extra_fields(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             inst = root / "inst"
             inst.mkdir()
             pointer = root / "instance.json"
             pointer.write_text(
-                json.dumps({"schema": "opl_flow_instance_pointer.v1", "path": str(inst)}),
+                json.dumps({
+                    "schema": "opl_flow_instance_pointer.v1",
+                    "path": str(inst),
+                    "extra_note": "ignored",
+                }),
                 encoding="utf-8",
             )
-            pointer.chmod(0o600)
-            self.assertEqual(opl_workflow.instance_pointer(pointer), inst.resolve())
             pointer.chmod(0o644)
-            with self.assertRaisesRegex(opl_workflow.WorkflowError, "0600"):
+            self.assertEqual(opl_workflow.instance_pointer(pointer), inst.resolve())
+            pointer.write_text(
+                json.dumps({"schema": "wrong", "path": str(inst)}),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(opl_workflow.WorkflowError, "invalid"):
                 opl_workflow.instance_pointer(pointer)
 
     def test_manifests_declarative_contribution_and_html_visual_contract(self) -> None:
