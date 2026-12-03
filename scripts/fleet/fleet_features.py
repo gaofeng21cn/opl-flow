@@ -7,9 +7,12 @@ import datetime as dt
 import re
 from .fleet_common import FleetError, GPU_APIS, LIVE_ONLY_POLICY_FEATURES, parse_utc, utc_now
 
+MAX_FUTURE_CLOCK_SKEW_SECONDS = 300
+
+
 def inventory_is_fresh(inventory: dict[str, Any], max_age_hours: int) -> bool:
     age = inventory_age_seconds(inventory)
-    return 0 <= age <= max_age_hours * 3600
+    return -MAX_FUTURE_CLOCK_SKEW_SECONDS <= age <= max_age_hours * 3600
 
 def inventory_age_seconds(
     inventory: dict[str, Any],

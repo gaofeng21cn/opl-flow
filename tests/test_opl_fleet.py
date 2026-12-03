@@ -5097,6 +5097,181 @@ class OplFleetFacadeTests(unittest.TestCase):
             finally:
                 set_fleet("CONTROL_ROOT", previous)
 
+    def test_doctor_and_freshness_tolerate_bounded_future_clock_skew(self) -> None:
+        now = fleet.dt.datetime(2026, 12, 4, 0, 0, 0, tzinfo=fleet.dt.timezone.utc)
+        bounded_future_inv = dispatchable_inventory("fictional-skew")
+        bounded_future_inv["observed_at"] = (now + fleet.dt.timedelta(seconds=155)).isoformat()
+        excessive_future_inv = dispatchable_inventory("fictional-skew")
+        excessive_future_inv["observed_at"] = (now + fleet.dt.timedelta(seconds=600)).isoformat()
+
+        with patch_fleet("utc_now", return_value=now):
+            self.assertTrue(fleet.inventory_is_fresh(bounded_future_inv, 36))
+            self.assertFalse(fleet.inventory_is_fresh(excessive_future_inv, 36))
+
+        catalog = {
+            "schema": "codex_fleet_assets.v1",
+            "nodes": [
+                {
+                    "node_id": "fictional-skew",
+                    "policy": {**fictional_node_policy(["windows", "wsl"]), "availability_policy": "on_demand"},
+                    "receipt": receipt("fictional-skew"),
+                    "inventory": bounded_future_inv,
+                }
+            ],
+        }
+        routes = {"routes": {"fictional-skew": {"local": True}}}
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with (
+                patch_fleet("collect_inventory", return_value=bounded_future_inv),
+                patch_fleet("utc_now", return_value=now),
+                patch_fleet("manifest", return_value={"inventory": {"max_age_hours": 36}}),
+                patch_fleet("node_registry", return_value={"nodes": {}}),
+                patch_fleet("tailscale_online", return_value=True),
+                patch_fleet("work_volume_status", return_value={"required": False, "configured": False, "ready": True}),
+            ):
+                result = fleet.doctor_result(
+                    "fictional-skew",
+                    catalog=catalog,
+                    routes=routes,
+                    state_root=Path(temp_dir),
+                )
+        self.assertEqual(result["inventory_age_seconds"], -155)
+        self.assertEqual(result["clock_skew_seconds"], 155)
+        self.assertTrue(result["inventory_fresh"])
+        admission = fleet.build_admission_receipt(result, required={"wsl"}, min_memory_gb=0)
+        self.assertEqual(admission["inventory_age_seconds"], 0)
+
+    def test_fleet_run_pool_allow_interactive_and_rejects_busy(self) -> None:
+        now = fleet.dt.datetime(2026, 8, 1, tzinfo=fleet.dt.timezone.utc)
+        inv = dispatchable_inventory("fictional-gpu-b")
+        inv["observed_at"] = now.isoformat()
+        policy = {
+            **fictional_node_policy(["windows", "wsl"]),
+            "availability_policy": "on_demand",
+            "scheduling": {"priority": 600, "preferred_for": ["linux-offload"]},
+        }
+        catalog = {"nodes": [{"node_id": "fictional-gpu-b", "policy": policy, "receipt": receipt("fictional-gpu-b"), "inventory": inv}]}
+        routes = {"routes": {"fictional-gpu-b": {"ssh": "fictional-gpu-b-ssh"}}}
+        interactive_doctor = {
+            "approved": True,
+            "availability_policy": "on_demand",
+            "receipt_state": "CURRENT",
+            "inventory_fresh": True,
+            "codex_ready": True,
+            "ssh": {"reachable": True},
+            "tailscale": {"online": True},
+            "scheduling": {
+                "power_ok": True,
+                "storage_ok": True,
+                "thermal_ok": True,
+                "interactive_busy": True,
+                "busy": False,
+            },
+            "work_volume": {"ready": True},
+            "features": ["windows", "wsl"],
+            "memory_bytes": 64 * 1024**3,
+            "gpus": [],
+            "inventory_age_seconds": 0,
+            "checked_at": now.isoformat(),
+            "admission_ready": False,
+            "ready_for_dispatch": False,
+            "live_run_ready": False,
+            "live_run_ready_interactive": True,
+        }
+        busy_doctor = {
+            **interactive_doctor,
+            "scheduling": {**interactive_doctor["scheduling"], "busy": True},
+            "live_run_ready_interactive": False,
+        }
+        exec_ok = {
+            "known": True,
+            "result": {
+                "schema": "codex_fleet_ssh_execution_result.v1",
+                "started_at": now.isoformat(),
+                "finished_at": now.isoformat(),
+                "exit_code": 0,
+                "timed_out": False,
+                "stdout": "interactive-ok\n",
+                "stderr": "",
+                "stdout_truncated": False,
+                "stderr_truncated": False,
+            },
+        }
+        with tempfile.TemporaryDirectory() as td:
+            previous_state = fleet.STATE_ROOT
+            set_fleet("STATE_ROOT", Path(td))
+            try:
+                with (
+                    patch_fleet("controller_guard"),
+                    patch_fleet("remote_asset_catalog", return_value=catalog),
+                    patch_fleet("read_routes", return_value=routes),
+                    patch_fleet("manifest", return_value={"inventory": {"max_age_hours": 36}}),
+                    patch_fleet("control_commit", return_value=TEST_CONTROL_COMMIT),
+                    patch_fleet("utc_now", return_value=now),
+                    patch_fleet("probe_route_reachability", return_value={"reachable": True, "channel": "default", "ssh_alias": "fictional-gpu-b-ssh"}),
+                    patch_fleet("execute_ssh_session", return_value=exec_ok),
+                ):
+                    with patch_fleet("doctor_result", return_value=interactive_doctor):
+                        blocked = fleet.fleet_run_pool(
+                            argv=["echo", "hi"],
+                            requires="wsl",
+                            allow_interactive=False,
+                            state_root=Path(td),
+                        )
+                        self.assertEqual(blocked["status"], "unavailable")
+                        allowed = fleet.fleet_run_pool(
+                            argv=["echo", "hi"],
+                            requires="wsl",
+                            allow_interactive=True,
+                            state_root=Path(td),
+                        )
+                        self.assertEqual(allowed["status"], "completed")
+                        self.assertEqual(allowed["executed_on"], "fictional-gpu-b")
+                        self.assertTrue(allowed["lease_released"])
+
+                    with patch_fleet("doctor_result", return_value=busy_doctor):
+                        still_blocked = fleet.fleet_run_pool(
+                            argv=["echo", "hi"],
+                            requires="wsl",
+                            allow_interactive=True,
+                            state_root=Path(td),
+                        )
+                        self.assertEqual(still_blocked["status"], "unavailable")
+            finally:
+                set_fleet("STATE_ROOT", previous_state)
+
+    def test_remote_executor_enriches_userspace_path(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fake_home = Path(td)
+            local_bin = fake_home / ".local" / "bin"
+            local_bin.mkdir(parents=True)
+            tool = local_bin / "opl-custom-smoke-tool"
+            tool.write_text("#!/bin/sh\necho user-bin-ok\n", encoding="utf-8")
+            tool.chmod(0o755)
+            payload = {
+                "argv": ["opl-custom-smoke-tool"],
+                "cwd": None,
+                "timeout_seconds": 10,
+                "output_limit": 4096,
+                "stdin_text": None,
+            }
+            env = {
+                "HOME": str(fake_home),
+                "PATH": "/usr/bin:/bin",
+            }
+            proc = fleet.subprocess.run(
+                [sys.executable, "-c", fleet.REMOTE_EXECUTOR],
+                input=json.dumps(payload),
+                text=True,
+                capture_output=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            out = json.loads(proc.stdout)
+            self.assertEqual(out["exit_code"], 0)
+            self.assertEqual(out["stdout"], "user-bin-ok\n")
+
 
 if __name__ == "__main__":
     unittest.main()

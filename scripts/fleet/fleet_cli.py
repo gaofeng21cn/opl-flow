@@ -168,6 +168,7 @@ def fleet_run_command(args: argparse.Namespace) -> int:
         cwd=args.cwd,
         timeout_seconds=args.timeout_seconds,
         allow_wake=bool(args.allow_wake),
+        allow_interactive=bool(getattr(args, "allow_interactive", False)),
         fallback_local=bool(args.fallback_local),
         dry_run=bool(args.dry_run),
     )
@@ -594,6 +595,7 @@ def _cmd_run_pool(
     cwd: str | None = None,
     timeout_seconds: int = 900,
     allow_wake: Annotated[bool, typer.Option("--allow-wake")] = False,
+    allow_interactive: Annotated[bool, typer.Option("--allow-interactive")] = False,
     fallback_local: Annotated[bool, typer.Option("--fallback-local")] = False,
     dry_run: Annotated[bool, typer.Option("--dry-run")] = False,
     json_output: Annotated[bool, typer.Option("--json")] = False,
