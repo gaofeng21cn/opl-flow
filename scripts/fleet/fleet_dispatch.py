@@ -24,6 +24,11 @@ from .fleet_reconcile import remote_asset_catalog
 from .fleet_lease import acquire_lease_record, active_lease_map, lease_lock, public_lease, read_lease_store, release_lease_record, select_nodes, validate_owner_id, validate_role, validate_ttl
 from .fleet_runner import assert_lease_admission, assert_runner_role_node, assert_runner_role_workload, build_admission_receipt, controller_guard, data_job_admission, doctor_result, power_wake, probe_route_reachability, read_routes, resolve_ssh_alias, runner_role_nodes, verify_lease_record
 
+try:
+    from .. import opl_state_store as state_store
+except (ImportError, ValueError):  # Direct script execution.
+    import opl_state_store as state_store
+
 class _ExecutionRequirementsModel(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
     schema_version: Literal["opl_execution_requirements.v1"] = Field(alias="schema")
@@ -974,6 +979,113 @@ def _doctor_matches_run_requirements(
     return True, None
 
 
+_SECRET_FLAG_NAMES = frozenset(
+    {"--token", "--api-key", "--apikey", "--password", "--pass", "--secret", "--auth", "--bearer", "-t", "-p"}
+)
+_SECRET_VALUE_RE = re.compile(
+    r"(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|AKIA[0-9A-Z]{16})"
+)
+_SECRET_ASSIGN_RE = re.compile(
+    r"^([A-Za-z0-9_.-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|APIKEY|AUTH|BEARER)[A-Za-z0-9_.-]*)=(.+)$",
+    re.IGNORECASE,
+)
+
+
+def _summarize_run_argv(argv: list[str]) -> str:
+    if not argv:
+        return ""
+    tokens: list[str] = [Path(str(argv[0])).name or str(argv[0])]
+    redact_next = False
+    for raw in argv[1:7]:
+        token = str(raw)
+        lowered = token.casefold()
+        if redact_next:
+            tokens.append("***")
+            redact_next = False
+            continue
+        if lowered in _SECRET_FLAG_NAMES:
+            tokens.append(token)
+            redact_next = True
+            continue
+        if "=" in token:
+            flag_part, _, val_part = token.partition("=")
+            if flag_part.casefold() in _SECRET_FLAG_NAMES:
+                tokens.append(f"{flag_part}=***")
+                continue
+            assign_match = _SECRET_ASSIGN_RE.match(token)
+            if assign_match:
+                tokens.append(f"{assign_match.group(1)}=***")
+                continue
+            if _SECRET_VALUE_RE.search(val_part):
+                tokens.append(f"{flag_part}=***")
+                continue
+        if _SECRET_VALUE_RE.search(token):
+            tokens.append("***")
+            continue
+        tokens.append(token)
+    if len(argv) > 7:
+        tokens.append("…")
+    joined = " ".join(tokens)
+    return joined if len(joined) <= 160 else joined[:159] + "…"
+
+
+def _duration_ms(started_at: str, finished_at: str) -> int:
+    try:
+        delta = parse_utc(finished_at) - parse_utc(started_at)
+        return max(0, int(round(delta.total_seconds() * 1000)))
+    except Exception:
+        return 0
+
+
+def _record_fleet_run_history(
+    *,
+    state_root: Path | None,
+    run_id: str,
+    dispatch_id: str | None,
+    status: str,
+    executed_on: str | None,
+    fallback: bool,
+    argv: list[str],
+    cwd: str | None,
+    requires: set[str],
+    prefer: set[str],
+    score: int | None,
+    started_at: str,
+    finished_at: str,
+    exit_code: int | None,
+    timed_out: bool,
+    skipped: list[str],
+) -> None:
+    record = {
+        "schema": "opl_fleet_run_record.v1",
+        "run_id": run_id,
+        "dispatch_id": dispatch_id,
+        "status": status,
+        "executed_on": executed_on,
+        "fallback": bool(fallback),
+        "command_summary": _summarize_run_argv(argv),
+        "cwd_label": Path(os.path.expanduser(cwd)).name if cwd else None,
+        "requires": sorted(requires),
+        "prefer": sorted(prefer),
+        "score": score,
+        "started_at": started_at,
+        "finished_at": finished_at,
+        "duration_ms": _duration_ms(started_at, finished_at),
+        "exit_code": exit_code,
+        "timed_out": bool(timed_out),
+        "skipped": [str(item)[:80] for item in skipped[:8]],
+    }
+    try:
+        state_store.append_run_history_sqlite(
+            state_root or fleet_common.STATE_ROOT,
+            record,
+            error_cls=FleetError,
+        )
+    except (OSError, FleetError):
+        # History recording must not mask a completed dispatch outcome.
+        pass
+
+
 def fleet_run_pool(
     *,
     argv: list[str],
@@ -999,6 +1111,8 @@ def fleet_run_pool(
         raise FleetError("run timeout is invalid")
 
     controller_guard()
+    run_id = f"run-{uuid.uuid4().hex[:8]}"
+    run_started_at = utc_now().astimezone(dt.timezone.utc).isoformat()
     required_set = parse_requirements(requires)
     if gpu_api != "any":
         required_set.update({gpu_api, "gpu"})
@@ -1057,9 +1171,29 @@ def fleet_run_pool(
                     "skipped": skipped,
                 }
             execution = _run_local_argv(argv, cwd=cwd, timeout_seconds=timeout_seconds)
+            status = "completed" if execution["exit_code"] == 0 and not execution["timed_out"] else "failed"
+            _record_fleet_run_history(
+                state_root=state_root,
+                run_id=run_id,
+                dispatch_id=None,
+                status=status,
+                executed_on=cid,
+                fallback=False,
+                argv=argv,
+                cwd=cwd,
+                requires=required_set,
+                prefer=prefer_set,
+                score=cand["score"],
+                started_at=str(execution.get("started_at") or run_started_at),
+                finished_at=str(execution.get("finished_at") or utc_now().astimezone(dt.timezone.utc).isoformat()),
+                exit_code=execution.get("exit_code"),
+                timed_out=bool(execution.get("timed_out")),
+                skipped=skipped,
+            )
             return {
                 "schema": "opl_fleet_run.v1",
-                "status": "completed" if execution["exit_code"] == 0 and not execution["timed_out"] else "failed",
+                "run_id": run_id,
+                "status": status,
                 "executed_on": cid,
                 "fallback": False,
                 "score": cand["score"],
@@ -1106,7 +1240,7 @@ def fleet_run_pool(
             }
 
         owner_task = f"fleet-run-{uuid.uuid4().hex[:8]}"
-        owner_run = f"run-{uuid.uuid4().hex[:8]}"
+        owner_run = run_id
         admission = build_admission_receipt(
             doctor,
             required=required_set,
@@ -1138,8 +1272,28 @@ def fleet_run_pool(
             timeout_seconds=timeout_seconds,
         )
         if not execution["known"]:
+            finished_at = utc_now().astimezone(dt.timezone.utc).isoformat()
+            _record_fleet_run_history(
+                state_root=state_root,
+                run_id=run_id,
+                dispatch_id=lease["lease_id"],
+                status="unknown",
+                executed_on=cid,
+                fallback=False,
+                argv=argv,
+                cwd=cwd,
+                requires=required_set,
+                prefer=prefer_set,
+                score=cand["score"],
+                started_at=run_started_at,
+                finished_at=finished_at,
+                exit_code=None,
+                timed_out=False,
+                skipped=skipped,
+            )
             return {
                 "schema": "opl_fleet_run.v1",
+                "run_id": run_id,
                 "status": "unknown",
                 "executed_on": cid,
                 "fallback": False,
@@ -1159,9 +1313,29 @@ def fleet_run_pool(
             state_root=state_root,
         )
         res = execution["result"]
+        status = "completed" if res["exit_code"] == 0 and not res["timed_out"] else "failed"
+        _record_fleet_run_history(
+            state_root=state_root,
+            run_id=run_id,
+            dispatch_id=lease["lease_id"],
+            status=status,
+            executed_on=cid,
+            fallback=False,
+            argv=argv,
+            cwd=cwd,
+            requires=required_set,
+            prefer=prefer_set,
+            score=cand["score"],
+            started_at=str(res.get("started_at") or run_started_at),
+            finished_at=str(res.get("finished_at") or utc_now().astimezone(dt.timezone.utc).isoformat()),
+            exit_code=res.get("exit_code"),
+            timed_out=bool(res.get("timed_out")),
+            skipped=skipped,
+        )
         return {
             "schema": "opl_fleet_run.v1",
-            "status": "completed" if res["exit_code"] == 0 and not res["timed_out"] else "failed",
+            "run_id": run_id,
+            "status": status,
             "executed_on": cid,
             "fallback": False,
             "score": cand["score"],
@@ -1182,17 +1356,57 @@ def fleet_run_pool(
         }
     if fallback_local:
         execution = _run_local_argv(argv, cwd=cwd, timeout_seconds=timeout_seconds)
+        status = "completed" if execution["exit_code"] == 0 and not execution["timed_out"] else "failed"
+        _record_fleet_run_history(
+            state_root=state_root,
+            run_id=run_id,
+            dispatch_id=None,
+            status=status,
+            executed_on="local",
+            fallback=True,
+            argv=argv,
+            cwd=cwd,
+            requires=required_set,
+            prefer=prefer_set,
+            score=None,
+            started_at=str(execution.get("started_at") or run_started_at),
+            finished_at=str(execution.get("finished_at") or utc_now().astimezone(dt.timezone.utc).isoformat()),
+            exit_code=execution.get("exit_code"),
+            timed_out=bool(execution.get("timed_out")),
+            skipped=skipped,
+        )
         return {
             "schema": "opl_fleet_run.v1",
-            "status": "completed" if execution["exit_code"] == 0 and not execution["timed_out"] else "failed",
+            "run_id": run_id,
+            "status": status,
             "executed_on": "local",
             "fallback": True,
             "lease_released": None,
             "execution": execution,
             "skipped": skipped,
         }
+    if not dry_run:
+        _record_fleet_run_history(
+            state_root=state_root,
+            run_id=run_id,
+            dispatch_id=None,
+            status="unavailable",
+            executed_on=None,
+            fallback=False,
+            argv=argv,
+            cwd=cwd,
+            requires=required_set,
+            prefer=prefer_set,
+            score=None,
+            started_at=run_started_at,
+            finished_at=utc_now().astimezone(dt.timezone.utc).isoformat(),
+            exit_code=None,
+            timed_out=False,
+            skipped=skipped,
+        )
     return {
         "schema": "opl_fleet_run.v1",
+        "run_id": run_id if not dry_run else None,
         "status": "unavailable",
         "executed_on": None,
         "fallback": False,

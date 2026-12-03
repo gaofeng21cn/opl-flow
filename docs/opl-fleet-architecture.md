@@ -383,10 +383,13 @@ runner pool rather than hardcoding node names in user rules:
    / `--include-wakeable`), which are still verified via live SSH `doctor`
    (`live_run_ready`) before binding capacity.
 2. **Score (Deterministic Ranking)**: Eligible candidates are scored
-   transparently (`score` + `score_breakdown`) across five orthogonal signals:
+   transparently (`score` + `score_breakdown`) across six orthogonal signals:
    - **Specialty Match** (`preferred_match`, `0..800`): overlap between caller
      `--prefer` tags and the node's declared `scheduling.preferred_for`;
    - **Availability Tier** (`availability_tier`, `online=300`, `on_demand_stale=180`, `wakeable=50`);
+   - **Network Locality** (`network_locality`, `lan=120`, `wan=40`, `remote_unreliable=0`):
+     resolved from optional `route.network_tier` override, `scheduling.network_tier`,
+     or local/LAN route presence (`scheduling.site` records human-readable site grouping);
    - **Idle Headroom** (`idle_headroom`, `0..200`): rewards non-busy, non-interactive
      sessions, non-controller offload nodes, long idle durations, and low
      per-core CPU load;
@@ -394,11 +397,16 @@ runner pool rather than hardcoding node names in user rules:
      `scheduling.priority` (`0..1000`, default `500`);
    - **Resource Headroom** (`resource_headroom`, `0..50`): host RAM and GPU VRAM
      headroom. Ties resolve deterministically by sorted `node_id`.
-3. **Reserve/Bind & On-Demand Power**: `opl-fleet run` resolves the best
-   reachable node (automatically preferring private `lan_host`/`lan_ssh` over
-   overlay routes when reachable), optionally wakes an `on_demand` node via
-   declared `power_control` (`--allow-wake`), performs live `doctor`, acquires a
-   short-lived controller lease, executes the structured command, releases the
-   lease on known completion (or retains it fail-closed on unknown outcome), and
-   supports zero-blocking local fallback (`--fallback-local`) when no remote
-   runner is reachable.
+3. **Reserve/Bind, On-Demand Power & Read-Only Pool View**: `opl-fleet run`
+   resolves the best reachable node (automatically preferring private
+   `lan_host`/`lan_ssh` over overlay routes when reachable), optionally wakes an
+   `on_demand` node via declared `power_control` (`--allow-wake`), performs live
+   `doctor`, acquires a short-lived controller lease, executes the structured
+   command, records a sanitized execution summary into `run_history.sqlite3`
+   (readable via `opl-fleet runs`), releases the lease on known completion (or
+   retains it fail-closed on unknown outcome), and supports zero-blocking local
+   fallback (`--fallback-local`) when no remote runner is reachable. The OPL Flow
+   MiniApp (`decision-dashboard`) projects a sanitized read-only `算力池` view of
+   registered nodes, capabilities, active leases, and recent `opl-fleet run`
+   history from local Instance snapshots and Controller SQLite stores without
+   triggering remote SSH or wake-on-LAN side effects.

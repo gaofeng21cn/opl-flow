@@ -770,3 +770,130 @@ def sha256_file_if_exists(path: Path) -> str | None:
         return hashlib.sha256(path.read_bytes()).hexdigest()
     except OSError:
         return None
+
+
+# ---------------------------------------------------------------------------
+# Fleet Run History Store (controller/run_history.sqlite3)
+# ---------------------------------------------------------------------------
+
+RUN_HISTORY_SCHEMA = "opl_fleet_run_history.v1"
+
+
+def _init_run_history_schema(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS run_history_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS run_history (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id TEXT NOT NULL UNIQUE,
+            started_at TEXT NOT NULL,
+            finished_at TEXT NOT NULL,
+            executed_on TEXT,
+            status TEXT NOT NULL,
+            fallback INTEGER NOT NULL DEFAULT 0,
+            record_json TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_run_history_started ON run_history(started_at DESC);
+        """
+    )
+
+
+def run_history_db_paths(state_root: Path) -> tuple[Path, Path]:
+    return (
+        state_root / "controller/run_history.sqlite3",
+        state_root / "controller/run_history.lock",
+    )
+
+
+def append_run_history_sqlite(
+    state_root: Path,
+    record: dict[str, Any],
+    *,
+    max_retained: int = 100,
+    error_cls: type[Exception] = RuntimeError,
+) -> None:
+    """Append one sanitized opl-fleet run record into ACID SQLite WAL store."""
+    if not isinstance(record, dict) or not record.get("run_id"):
+        raise error_cls("run history record is invalid")
+    db_path, lock_path = run_history_db_paths(state_root)
+    retention = max(1, min(1000, int(max_retained)))
+    serialized = json.dumps(record, ensure_ascii=False, sort_keys=True)
+
+    def _do_append() -> None:
+        with sqlite_transaction(
+            db_path, write=True, private_dir=True, init_schema=_init_run_history_schema
+        ) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO run_history_meta(key, value) VALUES('schema', ?)",
+                (RUN_HISTORY_SCHEMA,),
+            )
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO run_history(
+                    run_id, started_at, finished_at, executed_on, status, fallback, record_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(record["run_id"]),
+                    str(record.get("started_at") or ""),
+                    str(record.get("finished_at") or ""),
+                    str(record["executed_on"]) if record.get("executed_on") is not None else None,
+                    str(record.get("status") or ""),
+                    1 if record.get("fallback") else 0,
+                    serialized,
+                ),
+            )
+            conn.execute(
+                """
+                DELETE FROM run_history
+                WHERE seq NOT IN (
+                    SELECT seq FROM run_history ORDER BY seq DESC LIMIT ?
+                )
+                """,
+                (retention,),
+            )
+
+    with runtime.file_lock(lock_path, private_dir=True, mode=0o600):
+        try:
+            runtime.run_with_retry(_do_append)
+        except sqlite3.DatabaseError as exc:
+            raise error_cls(f"run history store write failed: {db_path}") from exc
+
+
+def read_run_history_sqlite(
+    state_root: Path,
+    *,
+    limit: int = 20,
+    error_cls: type[Exception] = RuntimeError,
+) -> list[dict[str, Any]]:
+    """Read newest sanitized opl-fleet run records without creating missing DB files."""
+    db_path, _ = run_history_db_paths(state_root)
+    if not db_path.is_file():
+        return []
+    _check_mode_0600(db_path, error_cls=error_cls, label="run history store")
+    capped = max(1, min(200, int(limit)))
+
+    def _do_read() -> list[dict[str, Any]]:
+        try:
+            with sqlite_transaction(
+                db_path, write=False, private_dir=True, init_schema=_init_run_history_schema
+            ) as conn:
+                meta = conn.execute(
+                    "SELECT value FROM run_history_meta WHERE key = 'schema'"
+                ).fetchone()
+                if meta is not None and meta["value"] != RUN_HISTORY_SCHEMA:
+                    raise error_cls(f"run history store schema is invalid: {db_path}")
+                rows = conn.execute(
+                    "SELECT record_json FROM run_history ORDER BY seq DESC LIMIT ?",
+                    (capped,),
+                ).fetchall()
+                return [json.loads(row["record_json"]) for row in rows]
+        except (sqlite3.DatabaseError, json.JSONDecodeError) as exc:
+            if isinstance(exc, sqlite3.OperationalError) and "locked" in str(exc).lower():
+                raise
+            raise error_cls(f"run history store is unreadable: {db_path}") from exc
+
+    return runtime.run_with_retry(_do_read)

@@ -20,6 +20,7 @@ const VIEW_TABS = [
   { id: 'attention', label: '待我处理' },
   { id: 'objectives', label: '长期目标' },
   { id: 'sessions', label: '本机对话' },
+  { id: 'fleet', label: '算力池' },
   { id: 'events', label: '事件队列' },
 ];
 
@@ -30,6 +31,7 @@ const LEGACY_TAB_MAP = {
   blocked: 'objectives',
   backlog: 'objectives',
   active_sessions: 'sessions',
+  fleet_nodes: 'fleet',
   pending_events: 'events',
 };
 
@@ -55,6 +57,8 @@ const state = {
   sessionCarrier: 'all',
   showSubagents: false,
   sessionSearch: '',
+  fleetScope: 'all',
+  fleetSearch: '',
   dialogMode: null,
   dialogTarget: null,
 };
@@ -205,6 +209,36 @@ function formatRelativeTime(iso) {
   return `${Math.floor(diffSec / 86400)} 天前`;
 }
 
+function formatBalancedSeconds(totalSeconds) {
+  const sec = Math.max(0, Math.round(Number(totalSeconds) || 0));
+  const hours = Math.floor(sec / 3600);
+  const minutes = Math.floor((sec % 3600) / 60);
+  const seconds = sec % 60;
+  const parts = {};
+  if (hours > 0) parts.hours = hours;
+  if (minutes > 0) parts.minutes = minutes;
+  if (seconds > 0 || (!hours && !minutes)) parts.seconds = seconds;
+  if (typeof Intl !== 'undefined' && typeof Intl.DurationFormat === 'function') {
+    try {
+      return new Intl.DurationFormat('zh-CN', { style: 'narrow' }).format(parts);
+    } catch {
+      // Fallback below
+    }
+  }
+  const chunks = [];
+  if (parts.hours) chunks.push(`${parts.hours}小时`);
+  if (parts.minutes) chunks.push(`${parts.minutes}分钟`);
+  if (parts.seconds !== undefined) chunks.push(`${parts.seconds}秒`);
+  return chunks.join('') || '0秒';
+}
+
+function formatDurationMs(ms) {
+  const num = Number(ms);
+  if (!Number.isFinite(num) || num < 0) return '—';
+  if (num < 1000) return `${Math.round(num)}ms`;
+  return formatBalancedSeconds(Math.round(num / 1000));
+}
+
 function isSubagentSession(sess) {
   return Boolean(sess?.is_subagent) || sess?.surface === 'subagent';
 }
@@ -291,18 +325,23 @@ function syncModelContext(data, inbox, sessions, activeTab) {
   if (!app.getHostCapabilities?.()?.updateModelContext) return;
   const selectedEntry = findEntryById(inbox, sessions, activeTab, state.selectedId);
   const isBeadTab = activeTab === 'attention' || activeTab === 'objectives';
+  const fleet = record(data.fleet);
+  const fleetCounts = record(fleet.counts);
   const navigation = {
     ...instanceArg(),
     tab: activeTab,
     ...(selectedEntry && isBeadTab && selectedEntry.bead_id ? { bead_id: selectedEntry.bead_id } : {}),
   };
-  const label = selectedEntry
-    ? activeTab === 'events'
-      ? `正在查看待处理事件 ${selectedEntry.event_id}`
-      : activeTab === 'sessions'
-        ? `正在查看本机对话 ${selectedEntry.title || selectedEntry.session_ref}（${selectedEntry.model_label || selectedEntry.carrier || ''}）`
-        : `正在查看 OPL Flow 目标 ${selectedEntry.bead_id}（${selectedEntry.title || ''}）`
-    : `正在查看 OPL Flow 总控（${VIEW_TABS.find((t) => t.id === activeTab)?.label || activeTab}）`;
+  const label =
+    activeTab === 'fleet'
+      ? `正在查看 OPL Flow 算力池（${Number(fleetCounts.total_nodes || 0)} 节点，执行中 ${Number(fleetCounts.active_leases || 0)}）`
+      : selectedEntry
+        ? activeTab === 'events'
+          ? `正在查看待处理事件 ${selectedEntry.event_id}`
+          : activeTab === 'sessions'
+            ? `正在查看本机对话 ${selectedEntry.title || selectedEntry.session_ref}（${selectedEntry.model_label || selectedEntry.carrier || ''}）`
+            : `正在查看 OPL Flow 目标 ${selectedEntry.bead_id}（${selectedEntry.title || ''}）`
+        : `正在查看 OPL Flow 总控（${VIEW_TABS.find((t) => t.id === activeTab)?.label || activeTab}）`;
   app
     .updateModelContext({
       content: [{ type: 'text', text: label }],
@@ -515,7 +554,252 @@ function renderDialog() {
   return '';
 }
 
-function renderPanelBody(activeTab, inbox, allSessions, visibleSessions, attentionCount, objectivesCount, runningPrimaryCount, primaryTotalCount, subagentCount) {
+function networkTierLabel(tier) {
+  if (tier === 'lan') return { text: 'LAN', tone: 'running' };
+  if (tier === 'remote_unreliable') return { text: '弱网备用', tone: 'warn' };
+  return { text: 'WAN', tone: '' };
+}
+
+function siteLabel(site) {
+  if (site === 'home') return 'home';
+  if (site === 'lab') return 'lab';
+  if (site === 'portable') return 'portable';
+  return site || '';
+}
+
+function fleetRunnerBadge(status) {
+  if (status === 'running') return { text: '执行中', tone: 'running' };
+  if (status === 'ready') return { text: '就绪', tone: 'running' };
+  if (status === 'on_demand') return { text: '按需休眠', tone: '' };
+  if (status === 'drift') return { text: '需同步', tone: 'warn' };
+  return { text: '未回报', tone: 'danger' };
+}
+
+function fleetRunBadge(status) {
+  if (status === 'completed') return { text: '成功', tone: 'running' };
+  if (status === 'failed') return { text: '失败', tone: 'danger' };
+  if (status === 'timed-out') return { text: '超时', tone: 'warn' };
+  if (status === 'unknown') return { text: '未知', tone: 'warn' };
+  return { text: '无可用节点', tone: '' };
+}
+
+function filterFleetNodes(nodes) {
+  const q = String(state.fleetSearch || '').trim().toLowerCase();
+  return nodes.filter((node) => {
+    if (state.fleetScope === 'running' && node.runner_status !== 'running') return false;
+    if (state.fleetScope === 'lan' && node.network_tier !== 'lan') return false;
+    if (
+      state.fleetScope === 'standby' &&
+      node.availability_policy !== 'on_demand' &&
+      node.network_tier !== 'remote_unreliable'
+    ) {
+      return false;
+    }
+    if (!q) return true;
+    const hay = [
+      node.node_id,
+      node.display_name,
+      node.hardware_summary,
+      node.platform,
+      node.site,
+      node.network_tier,
+      ...(Array.isArray(node.preferred_for) ? node.preferred_for : []),
+      ...(Array.isArray(node.capabilities) ? node.capabilities : []),
+      ...(Array.isArray(node.runner_roles) ? node.runner_roles : []),
+      ...(Array.isArray(node.labels) ? node.labels : []),
+    ]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase();
+    return hay.includes(q);
+  });
+}
+
+function renderFleetNodeRow(node) {
+  const badge = fleetRunnerBadge(node.runner_status);
+  const tier = networkTierLabel(node.network_tier);
+  const site = siteLabel(node.site);
+  const siteTierText = site ? `${site} · ${tier.text}` : tier.text;
+  const availText = node.availability_policy === 'on_demand' ? '按需休眠' : '常开';
+  const preferredList = Array.isArray(node.preferred_for) ? node.preferred_for : [];
+  const capList = Array.isArray(node.capabilities) ? node.capabilities : [];
+  const driftList = Array.isArray(node.drift) ? node.drift : [];
+  const roleList = Array.isArray(node.runner_roles) ? node.runner_roles : [];
+  const activeLease = record(node.active_lease);
+  const metaParts = [
+    node.hardware_summary || '未采集硬件摘要',
+    node.platform || '',
+    availText,
+    `最近回报 ${formatRelativeTime(node.last_seen_at)}`,
+  ].filter(Boolean);
+
+  return `<div class="row" data-row-id="${escapeHtml(node.node_id)}">
+    <div class="row-main">
+      <div class="row-title">
+        <span class="pill" ${badge.tone ? `data-tone="${badge.tone}"` : ''}><span class="dot" aria-hidden="true"></span><span>${escapeHtml(badge.text)}</span></span>
+        <strong>${escapeHtml(node.display_name || node.node_id)}</strong>
+        <code class="inline-code">${escapeHtml(node.node_id)}</code>
+        <span class="pill" data-tone="accent">P${escapeHtml(String(node.priority ?? 500))}</span>
+        <span class="pill" ${tier.tone ? `data-tone="${tier.tone}"` : ''}>${escapeHtml(siteTierText)}</span>
+        ${node.wake_capable ? '<span class="pill">可 WOL 唤醒</span>' : ''}
+        ${node.is_controller ? '<span class="pill">主控</span>' : ''}
+        ${node.is_flagship ? '<span class="pill">旗舰</span>' : ''}
+      </div>
+      <div class="row-meta" title="${escapeHtml(node.last_seen_at || '')}">${escapeHtml(metaParts.join(' · '))}</div>
+      ${
+        preferredList.length || capList.length
+          ? `<div class="tag-row">
+              ${preferredList.map((tag) => `<span class="tag-pill" data-kind="prefer">专长: ${escapeHtml(tag)}</span>`).join('')}
+              ${capList
+                .filter((c) => !preferredList.includes(c))
+                .slice(0, 10)
+                .map((cap) => `<span class="tag-pill">${escapeHtml(cap)}</span>`)
+                .join('')}
+            </div>`
+          : ''
+      }
+      <details class="row-details">
+        <summary>能力、租约与核对命令</summary>
+        <div class="row-details-body">
+          ${capList.length ? `<div>完整能力特征：<code>${escapeHtml(capList.join(', '))}</code></div>` : ''}
+          ${roleList.length ? `<div>GitHub Runner 角色：<code>${escapeHtml(roleList.join(', '))}</code></div>` : ''}
+          ${
+            activeLease.lease_id
+              ? `<div>活跃租约：<code>${escapeHtml(activeLease.owner_task || '')}</code> · ${escapeHtml(activeLease.workload_class || '')} · 剩余 ${escapeHtml(formatBalancedSeconds(activeLease.ttl_remaining_seconds))}</div>`
+              : ''
+          }
+          ${driftList.length ? `<div>待同步漂移：<code>${escapeHtml(driftList.join(', '))}</code></div>` : ''}
+          <div>只读准入核对：<code>opl-fleet doctor ${escapeHtml(node.node_id)}</code></div>
+        </div>
+      </details>
+    </div>
+  </div>`;
+}
+
+function renderFleetPanel(fleetData) {
+  const fleet = record(fleetData);
+  if (!fleet.available) {
+    return `<div class="surface"><div class="empty-state"><strong>当前实例未启用 Fleet 算力池</strong><p>${escapeHtml(fleet.reason || '实例目录下未找到 fleet/nodes.json。')}</p></div></div>`;
+  }
+
+  const allNodes = listOf(fleet.nodes);
+  const activeLeases = listOf(fleet.active_leases);
+  const activeAttempts = listOf(fleet.active_attempts);
+  const recentRuns = listOf(fleet.recent_runs);
+  const nodeNameById = new Map(allNodes.map((n) => [n.node_id, n.display_name || n.node_id]));
+
+  const runningCount = allNodes.filter((n) => n.runner_status === 'running').length;
+  const lanCount = allNodes.filter((n) => n.network_tier === 'lan').length;
+  const standbyCount = allNodes.filter(
+    (n) => n.availability_policy === 'on_demand' || n.network_tier === 'remote_unreliable',
+  ).length;
+  const visibleNodes = filterFleetNodes(allNodes);
+
+  const leaseNodes = new Set(activeLeases.map((l) => l.node_id));
+  const unmatchedAttempts = activeAttempts.filter((a) => !leaseNodes.has(a.node_id));
+
+  const activeSection =
+    activeLeases.length > 0 || unmatchedAttempts.length > 0
+      ? `<div class="surface">
+          <div class="section-header"><span>正在运行（活跃租约与执行中尝试）</span><span>${activeLeases.length + unmatchedAttempts.length}</span></div>
+          ${activeLeases
+            .map(
+              (lease) => `<div class="row" data-row-id="${escapeHtml(lease.lease_id)}">
+                <div class="row-main">
+                  <div class="row-title">
+                    <span class="pill" data-tone="running"><span class="dot" aria-hidden="true"></span><span>租约执行中</span></span>
+                    <strong>${escapeHtml(nodeNameById.get(lease.node_id) || lease.node_id)}</strong>
+                    <code class="inline-code">${escapeHtml(lease.node_id)}</code>
+                    <span class="pill">${escapeHtml(lease.workload_class || 'job')}</span>
+                    <span class="pill">${escapeHtml(lease.dispatch_adapter || 'ssh-session')}</span>
+                  </div>
+                  <div class="row-meta">${escapeHtml(`任务：${lease.owner_task || '—'} · 优先级 ${lease.priority ?? 300} · 剩余 TTL ${formatBalancedSeconds(lease.ttl_remaining_seconds)}`)}</div>
+                </div>
+              </div>`,
+            )
+            .join('')}
+          ${unmatchedAttempts
+            .map(
+              (att) => `<div class="row" data-row-id="${escapeHtml(att.attempt_id)}">
+                <div class="row-main">
+                  <div class="row-title">
+                    <span class="pill" data-tone="running"><span class="dot" aria-hidden="true"></span><span>${escapeHtml(att.state || 'running')}</span></span>
+                    <strong>${escapeHtml(nodeNameById.get(att.node_id) || att.node_id)}</strong>
+                    <code class="inline-code">${escapeHtml(att.objective_id || att.attempt_id)}</code>
+                    <span class="pill">${escapeHtml(att.adapter || '')}</span>
+                  </div>
+                  <div class="row-meta">${escapeHtml(`尝试 ${att.attempt_id} · 阶段 ${att.phase || 'executing'} · 更新 ${formatRelativeTime(att.updated_at)}`)}</div>
+                </div>
+              </div>`,
+            )
+            .join('')}
+        </div>`
+      : `<div class="surface"><div class="row"><div class="row-main"><div class="row-title"><span class="pill">空闲待命</span><strong>全部算力节点当前空闲，无活跃租约</strong></div></div></div></div>`;
+
+  const nodesSection = `<div class="surface fleet-section-gap">
+    <div class="section-header"><span>已注册 Runner 池（按优先级排序）</span><span>${visibleNodes.length} / ${allNodes.length}</span></div>
+    ${
+      visibleNodes.length === 0
+        ? '<div class="empty-state"><strong>当前筛选下无匹配节点</strong></div>'
+        : visibleNodes.map((node) => renderFleetNodeRow(node)).join('')
+    }
+  </div>`;
+
+  const runsSection = `<div class="surface fleet-section-gap">
+    <div class="section-header"><span>近期投递记录（opl-fleet run）</span><span>${recentRuns.length}</span></div>
+    ${
+      recentRuns.length === 0
+        ? '<div class="empty-state"><strong>暂无 opl-fleet run 投递记录</strong><p>通过 <code class="inline-code">opl-fleet run</code> 投递任务后，脱敏运行记录会显示在这里。</p></div>'
+        : recentRuns
+            .map((run) => {
+              const rBadge = fleetRunBadge(run.status);
+              const reqs = Array.isArray(run.requires) && run.requires.length ? `requires: ${run.requires.join(',')}` : '';
+              const prefs = Array.isArray(run.prefer) && run.prefer.length ? `prefer: ${run.prefer.join(',')}` : '';
+              const exitPart = run.exit_code !== null && run.exit_code !== undefined ? `退出码 ${run.exit_code}` : '';
+              const scorePart = run.score !== null && run.score !== undefined ? `评分 ${run.score}` : '';
+              const meta = [
+                formatRelativeTime(run.started_at),
+                `耗时 ${formatDurationMs(run.duration_ms)}`,
+                exitPart,
+                reqs,
+                prefs,
+                scorePart,
+              ]
+                .filter(Boolean)
+                .join(' · ');
+              return `<div class="row" data-row-id="${escapeHtml(run.run_id)}">
+                <div class="row-main">
+                  <div class="row-title">
+                    <span class="pill" ${rBadge.tone ? `data-tone="${rBadge.tone}"` : ''}><span class="dot" aria-hidden="true"></span><span>${escapeHtml(rBadge.text)}</span></span>
+                    <span class="pill">${escapeHtml(run.executed_on || '未调度')}</span>
+                    ${run.fallback ? '<span class="pill" data-tone="warn">回落本机</span>' : ''}
+                    ${run.cwd_label ? `<span class="pill">${escapeHtml(run.cwd_label)}</span>` : ''}
+                    <code class="inline-code">${escapeHtml(run.command_summary || run.run_id)}</code>
+                  </div>
+                  <div class="row-meta" title="${escapeHtml(run.started_at || '')}">${escapeHtml(meta)}</div>
+                </div>
+              </div>`;
+            })
+            .join('')
+    }
+  </div>`;
+
+  return `<div class="toolbar">
+      <div class="segmented" role="group" aria-label="节点筛选">
+        <button type="button" class="seg-button" data-fleet-scope="all" aria-pressed="${state.fleetScope === 'all' ? 'true' : 'false'}">全部 (${allNodes.length})</button>
+        <button type="button" class="seg-button" data-fleet-scope="running" aria-pressed="${state.fleetScope === 'running' ? 'true' : 'false'}">运行中 (${runningCount})</button>
+        <button type="button" class="seg-button" data-fleet-scope="lan" aria-pressed="${state.fleetScope === 'lan' ? 'true' : 'false'}">主网 LAN (${lanCount})</button>
+        <button type="button" class="seg-button" data-fleet-scope="standby" aria-pressed="${state.fleetScope === 'standby' ? 'true' : 'false'}">按需/弱网备用 (${standbyCount})</button>
+      </div>
+      <input type="search" class="dsh-input session-search" id="fleet-search-input" aria-label="搜索 Runner 节点、专长或能力" placeholder="搜索节点、专长、GPU 或能力…" value="${escapeHtml(state.fleetSearch)}">
+      <span class="pill">只读快照（不触发唤醒）</span>
+    </div>
+    ${activeSection}
+    ${nodesSection}
+    ${runsSection}`;
+}
+
+function renderPanelBody(activeTab, inbox, allSessions, visibleSessions, attentionCount, objectivesCount, runningPrimaryCount, primaryTotalCount, subagentCount, fleetData) {
   const needsActionList = listOf(inbox.needs_action);
   const archiveList = listOf(inbox.safe_to_archive);
   const activeObjectivesList = listOf(inbox.active_objectives);
@@ -570,6 +854,10 @@ function renderPanelBody(activeTab, inbox, allSessions, visibleSessions, attenti
             : visibleSessions.map((sess) => renderSessionRow(sess)).join('')
         }
       </div>`;
+  }
+
+  if (activeTab === 'fleet') {
+    return renderFleetPanel(fleetData);
   }
 
   return `<div class="surface">
@@ -669,11 +957,23 @@ function render() {
       ? `已安装未启动 · ${serviceBridge}`
       : '路由已停止';
 
+  const fleet = record(data.fleet);
+  const fleetCounts = record(fleet.counts);
+  const fleetTotalNodes = Number(fleetCounts.total_nodes ?? counts.fleet_nodes ?? 0);
+  const fleetActiveLeases = Number(fleetCounts.active_leases ?? counts.fleet_active_leases ?? 0);
+  const fleetRecentRuns = Number(fleetCounts.recent_runs ?? counts.fleet_recent_runs ?? 0);
+  const fleetSummaryHint = !fleet.available
+    ? '未配置'
+    : fleetActiveLeases > 0
+      ? `执行中 ${fleetActiveLeases} · 近期投递 ${fleetRecentRuns}`
+      : `空闲待命 · 近期投递 ${fleetRecentRuns}`;
+
   const isFullscreen = app.getHostContext?.()?.displayMode === 'fullscreen';
   const tabCountFor = (tabId) => {
     if (tabId === 'attention') return attentionCount;
     if (tabId === 'objectives') return objectivesCount;
     if (tabId === 'sessions') return runningPrimaryCount || primaryTotalCount;
+    if (tabId === 'fleet') return fleetActiveLeases > 0 ? `${fleetActiveLeases}/${fleetTotalNodes}` : fleetTotalNodes;
     return Number(counts.pending_events || 0);
   };
 
@@ -725,6 +1025,11 @@ function render() {
         <span class="summary-label">工作区防撞车</span>
         <span class="summary-value">${uniqueWsCount}</span>
         <span class="summary-hint">${escapeHtml(wsHint)}</span>
+      </button>
+      <button type="button" class="summary-tile" data-jump-tab="fleet">
+        <span class="summary-label">算力池</span>
+        <span class="summary-value">${escapeHtml(fleetActiveLeases > 0 ? `${fleetActiveLeases}/${fleetTotalNodes}` : String(fleetTotalNodes))}</span>
+        <span class="summary-hint">${escapeHtml(fleetSummaryHint)}</span>
       </button>
     </div>
 
@@ -786,7 +1091,7 @@ function render() {
     </div>
 
     <div role="tabpanel" aria-labelledby="tab-${activeTab}">
-      ${renderPanelBody(activeTab, inbox, allSessions, visibleSessions, attentionCount, objectivesCount, runningPrimaryCount, primaryTotalCount, subagentCount)}
+      ${renderPanelBody(activeTab, inbox, allSessions, visibleSessions, attentionCount, objectivesCount, runningPrimaryCount, primaryTotalCount, subagentCount, fleet)}
     </div>
     ${renderDialog()}`;
 
@@ -854,6 +1159,7 @@ function bindEvents(data, inbox, allSessions, activeTab) {
       state.activeTab = btn.dataset.tab;
       state.selectedId = '';
       render();
+      root.querySelector(`#tab-${btn.dataset.tab}`)?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     });
     btn.addEventListener('keydown', (e) => {
       let next = -1;
@@ -866,8 +1172,26 @@ function bindEvents(data, inbox, allSessions, activeTab) {
       state.activeTab = VIEW_TABS[next].id;
       state.selectedId = '';
       render();
-      root.querySelector(`#tab-${VIEW_TABS[next].id}`)?.focus();
+      const targetTab = root.querySelector(`#tab-${VIEW_TABS[next].id}`);
+      targetTab?.focus();
+      targetTab?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     });
+  });
+
+  root.querySelectorAll('[data-fleet-scope]').forEach((btn) =>
+    btn.addEventListener('click', () => {
+      state.fleetScope = btn.dataset.fleetScope;
+      render();
+    }),
+  );
+  root.querySelector('#fleet-search-input')?.addEventListener('input', (e) => {
+    state.fleetSearch = e.target.value;
+    render();
+    const el = root.querySelector('#fleet-search-input');
+    if (el) {
+      el.focus();
+      el.setSelectionRange(el.value.length, el.value.length);
+    }
   });
 
   root.querySelectorAll('[data-sess-scope]').forEach((btn) =>

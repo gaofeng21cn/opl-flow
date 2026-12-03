@@ -4424,6 +4424,21 @@ class WorkspaceProfileTests(unittest.TestCase):
                         self.assertTrue(res["lease_released"])
                         self.assertEqual(fleet.active_lease_map(state_root=Path(td)), {})
 
+                        secret_run = fleet.fleet_run_pool(
+                            argv=[
+                                "/Users/alice/.venv/bin/python",
+                                "-m",
+                                "pytest",
+                                "--token",
+                                "ghp_supersecret1234567890",
+                                "--flag=sk-secret9876543210",
+                            ],
+                            requires="wsl",
+                            cwd="/Users/alice/workspace/opl-studio",
+                            state_root=Path(td),
+                        )
+                        self.assertEqual(secret_run["status"], "completed")
+
                     with patch_fleet("probe_route_reachability", return_value={"reachable": False, "channel": "offline", "ssh_alias": "fictional-gpu-a-ssh"}):
                         fb = fleet.fleet_run_pool(
                             argv=[sys.executable, "-c", "print('local-ok')"],
@@ -4451,8 +4466,123 @@ class WorkspaceProfileTests(unittest.TestCase):
                         )
                         wake_mock.assert_called_once()
                         self.assertEqual(woken["executed_on"], "fictional-gpu-a")
+
+                    unavail = fleet.fleet_run_pool(
+                        argv=["echo", "nope"],
+                        requires="nonexistent-feature",
+                        state_root=Path(td),
+                    )
+                    self.assertEqual(unavail["status"], "unavailable")
+
+                from fleet import fleet_cli
+                cli_out = io.StringIO()
+                with (
+                    patch_fleet("controller_guard"),
+                    patch_fleet("configure_instance", return_value=fleet.CONTROL_ROOT.parent),
+                    contextlib.redirect_stdout(cli_out),
+                ):
+                    args = fleet.parse_args(["runs", "--limit", "5"])
+                    code = fleet_cli.fleet_runs_command(args)
+                self.assertEqual(code, 0)
+                history_payload = json.loads(cli_out.getvalue())
+                self.assertEqual(history_payload["schema"], "opl_fleet_run_history.v1")
+                # dry_run did NOT record, so 5 actual non-dry runs recorded (res, secret_run, fb, woken, unavail)
+                self.assertEqual(history_payload["count"], 5)
+                newest = history_payload["runs"][0]
+                self.assertEqual(newest["status"], "unavailable")
+                secret_rec = history_payload["runs"][3]
+                self.assertEqual(secret_rec["cwd_label"], "opl-studio")
+                self.assertIn("python -m pytest --token *** --flag=***", secret_rec["command_summary"])
+                self.assertNotIn("/Users/alice", json.dumps(history_payload))
+                self.assertNotIn("ghp_supersecret", json.dumps(history_payload))
+                self.assertNotIn("sk-secret", json.dumps(history_payload))
+                self.assertNotIn("remote-ok", json.dumps(history_payload))
             finally:
                 set_fleet("STATE_ROOT", previous_state)
+
+    def test_node_registry_and_routes_validate_network_tier_and_site(self) -> None:
+        reg = fictional_registry()
+        reg["nodes"]["fictional-gpu-a"]["scheduling"]["network_tier"] = "lan"
+        reg["nodes"]["fictional-gpu-a"]["scheduling"]["site"] = "home"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "nodes.json").write_text(json.dumps(reg), encoding="utf-8")
+            validated = fleet.node_registry(control_root=root)
+            self.assertEqual(validated["nodes"]["fictional-gpu-a"]["scheduling"]["network_tier"], "lan")
+            self.assertEqual(validated["nodes"]["fictional-gpu-a"]["scheduling"]["site"], "home")
+
+            reg["nodes"]["fictional-gpu-a"]["scheduling"]["network_tier"] = "cellular"
+            (root / "nodes.json").write_text(json.dumps(reg), encoding="utf-8")
+            with self.assertRaisesRegex(fleet.FleetError, "scheduling policy"):
+                fleet.node_registry(control_root=root)
+
+            reg["nodes"]["fictional-gpu-a"]["scheduling"]["network_tier"] = "remote_unreliable"
+            reg["nodes"]["fictional-gpu-a"]["scheduling"]["site"] = "Lab Site!"
+            (root / "nodes.json").write_text(json.dumps(reg), encoding="utf-8")
+            with self.assertRaisesRegex(fleet.FleetError, "scheduling policy"):
+                fleet.node_registry(control_root=root)
+
+            rp = root / "routes.json"
+            payload = {
+                "schema": "codex_fleet_routes.v1",
+                "routes": {"fictional-gpu-a": {"ssh": "gpu-a", "network_tier": "remote_unreliable"}},
+            }
+            rp.write_text(json.dumps(payload), encoding="utf-8")
+            rp.chmod(0o600)
+            prev = fleet.ROUTES_PATH
+            try:
+                set_fleet("ROUTES_PATH", rp)
+                self.assertEqual(fleet.read_routes()["routes"]["fictional-gpu-a"]["network_tier"], "remote_unreliable")
+                payload["routes"]["fictional-gpu-a"]["network_tier"] = "satellite"
+                rp.write_text(json.dumps(payload), encoding="utf-8")
+                with self.assertRaisesRegex(fleet.FleetError, "invalid"):
+                    fleet.read_routes()
+            finally:
+                set_fleet("ROUTES_PATH", prev)
+
+    def test_select_nodes_scores_network_locality_and_exposes_site(self) -> None:
+        def _mk(nid: str, *, site: str, net_tier: str):
+            inv = dispatchable_inventory(nid)
+            inv["scheduling"]["idle_seconds"] = 1800
+            pol = {
+                **fictional_node_policy(["macos"]),
+                "scheduling": {
+                    "requires_ac": False,
+                    "min_free_gb": 50,
+                    "occupancy_required": True,
+                    "idle_threshold_seconds": 900,
+                    "preferred_for": [],
+                    "work_volume_required": False,
+                    "priority": 500,
+                    "site": site,
+                    "network_tier": net_tier,
+                },
+            }
+            return {"node_id": nid, "policy": pol, "receipt": receipt(nid), "inventory": inv}
+
+        catalog = {
+            "nodes": [
+                _mk("node-lab", site="lab", net_tier="remote_unreliable"),
+                _mk("node-wan", site="portable", net_tier="wan"),
+                _mk("node-home", site="home", net_tier="lan"),
+            ]
+        }
+        ranked = fleet.select_nodes(catalog, required=set(), min_memory_gb=16, max_age_hours=36)
+        self.assertEqual([item["node_id"] for item in ranked], ["node-home", "node-wan", "node-lab"])
+        self.assertEqual([item["score_breakdown"]["network_locality"] for item in ranked], [120, 40, 0])
+        self.assertEqual(ranked[0]["site"], "home")
+        self.assertEqual(ranked[2]["network_tier"], "remote_unreliable")
+
+        # Private route network_tier overrides policy network_tier cleanly
+        re_ranked = fleet.select_nodes(
+            catalog,
+            required=set(),
+            min_memory_gb=16,
+            max_age_hours=36,
+            routes={"node-lab": {"network_tier": "lan"}, "node-home": {"network_tier": "wan"}},
+        )
+        self.assertEqual(re_ranked[0]["node_id"], "node-lab")
+        self.assertEqual(re_ranked[0]["network_tier"], "lan")
 
 
 class OplFleetFacadeTests(unittest.TestCase):

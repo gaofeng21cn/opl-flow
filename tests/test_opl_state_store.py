@@ -340,6 +340,36 @@ class OplStateStoreAndRuntimeTests(unittest.TestCase):
                 self.assertEqual(site_dir_2, site_dir)
                 self.assertEqual(run_mock.call_count, 1)
 
+    def test_run_history_sqlite_store_permissions_ordering_and_retention(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_root = Path(tmp) / "state"
+            db_path, _ = state_store.run_history_db_paths(state_root)
+            self.assertEqual(state_store.read_run_history_sqlite(state_root), [])
+            self.assertFalse(db_path.exists())
+
+            for idx in range(1, 6):
+                state_store.append_run_history_sqlite(
+                    state_root,
+                    {
+                        "schema": state_store.RUN_HISTORY_SCHEMA,
+                        "run_id": f"run-{idx}",
+                        "status": "completed",
+                        "executed_on": "fictional-ws",
+                        "fallback": False,
+                        "command_summary": f"pytest -k case_{idx}",
+                        "started_at": f"2026-12-03T00:0{idx}:00+00:00",
+                        "finished_at": f"2026-12-03T00:0{idx}:01+00:00",
+                        "duration_ms": 1000,
+                    },
+                    max_retained=3,
+                )
+
+            self.assertTrue(db_path.is_file())
+            self.assertEqual(db_path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(self._journal_mode(db_path), "wal")
+            rows = state_store.read_run_history_sqlite(state_root, limit=10)
+            self.assertEqual([row["run_id"] for row in rows], ["run-5", "run-4", "run-3"])
+
 
 if __name__ == "__main__":
     unittest.main()
