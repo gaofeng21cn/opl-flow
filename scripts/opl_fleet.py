@@ -148,9 +148,14 @@ def __getattr__(name: str) -> Any:
     raise AttributeError(name)
 
 
+def format_failure_message(exc: Exception, *, now: dt.datetime | None = None) -> str:
+    timestamp = (now or utc_now()).astimezone(dt.timezone.utc).replace(microsecond=0).isoformat()
+    return f"[{timestamp}] opl-fleet failed: {exc}"
+
+
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except Exception as exc:
-        print(f"opl-fleet failed: {exc}", file=sys.stderr)
+        print(format_failure_message(exc), file=sys.stderr)
         raise SystemExit(1)
