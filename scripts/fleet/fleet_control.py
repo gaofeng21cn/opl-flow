@@ -51,16 +51,6 @@ def managed_repository_owner() -> str:
 def node_registry(*, control_root: Path | None = None) -> dict[str, Any]:
     root = control_root or fleet_common.CONTROL_ROOT
     payload = read_json(root / "nodes.json")
-    if set(payload) - {"flagship_node_id"} != {
-        "schema",
-        "nodes",
-        "specialized_software",
-        "runner_bindings",
-        "runner_roles",
-        "runner_role_workloads",
-        "desired_unregistered",
-    }:
-        raise FleetError("node registry fields are not allowed")
     if payload.get("schema") != "codex_fleet_nodes.v1":
         raise FleetError("unsupported node registry")
     nodes = payload.get("nodes")
@@ -88,18 +78,18 @@ def node_registry(*, control_root: Path | None = None) -> dict[str, Any]:
     for node_id, policy in nodes.items():
         if normalize_node_id(str(node_id)) != node_id or not isinstance(policy, dict):
             raise FleetError(f"invalid node registry entry: {node_id!r}")
-        if set(policy) != {
+        if not {
             "approved",
             "display_name",
             "availability_policy",
             "labels",
             "notes",
             "scheduling",
-        }:
-            raise FleetError(f"node policy fields are not allowed: {node_id}")
+        }.issubset(policy):
+            raise FleetError(f"node policy fields are incomplete: {node_id}")
         if not isinstance(policy["approved"], bool):
             raise FleetError(f"node approval is invalid: {node_id}")
-        if not isinstance(policy["display_name"], str) or len(policy["display_name"]) > 80:
+        if not isinstance(policy["display_name"], str) or not policy["display_name"].strip():
             raise FleetError(f"node display name is invalid: {node_id}")
         if policy["availability_policy"] not in AVAILABILITY_POLICIES:
             raise FleetError(f"node availability policy is invalid: {node_id}")
@@ -114,26 +104,25 @@ def node_registry(*, control_root: Path | None = None) -> dict[str, Any]:
         for note in notes:
             if (
                 not isinstance(note, dict)
-                or set(note) != {"category", "summary"}
+                or not {"category", "summary"}.issubset(note)
                 or not re.fullmatch(r"[a-z0-9-]{1,40}", str(note["category"]))
                 or not isinstance(note["summary"], str)
-                or len(note["summary"]) > 300
             ):
                 raise FleetError(f"node note is invalid: {node_id}")
         scheduling = policy["scheduling"]
         if (
             not isinstance(scheduling, dict)
-            or set(scheduling) - {"priority", "network_tier", "site"}
-            != {
+            or not {
                 "requires_ac",
                 "min_free_gb",
                 "occupancy_required",
                 "idle_threshold_seconds",
                 "preferred_for",
                 "work_volume_required",
-            }
+            }.issubset(scheduling)
             or (
                 "priority" in scheduling
+                and scheduling["priority"] is not None
                 and (
                     not isinstance(scheduling["priority"], int)
                     or isinstance(scheduling["priority"], bool)
@@ -142,6 +131,7 @@ def node_registry(*, control_root: Path | None = None) -> dict[str, Any]:
             )
             or (
                 "network_tier" in scheduling
+                and scheduling["network_tier"] is not None
                 and (
                     not isinstance(scheduling["network_tier"], str)
                     or scheduling["network_tier"] not in {"lan", "wan", "remote_unreliable"}
@@ -149,6 +139,7 @@ def node_registry(*, control_root: Path | None = None) -> dict[str, Any]:
             )
             or (
                 "site" in scheduling
+                and scheduling["site"] is not None
                 and (
                     not isinstance(scheduling["site"], str)
                     or not re.fullmatch(r"[a-z0-9-]{1,40}", scheduling["site"])
@@ -156,10 +147,12 @@ def node_registry(*, control_root: Path | None = None) -> dict[str, Any]:
             )
             or not isinstance(scheduling["requires_ac"], bool)
             or not isinstance(scheduling["min_free_gb"], int)
+            or isinstance(scheduling["min_free_gb"], bool)
             or not 0 <= scheduling["min_free_gb"] <= 10_000
             or not isinstance(scheduling["occupancy_required"], bool)
             or not isinstance(scheduling["work_volume_required"], bool)
             or not isinstance(scheduling["idle_threshold_seconds"], int)
+            or isinstance(scheduling["idle_threshold_seconds"], bool)
             or not 60 <= scheduling["idle_threshold_seconds"] <= 86_400
             or not isinstance(scheduling["preferred_for"], list)
             or any(
@@ -171,49 +164,46 @@ def node_registry(*, control_root: Path | None = None) -> dict[str, Any]:
     for definition in definitions:
         if (
             not isinstance(definition, dict)
-            or set(definition)
-            != {"id", "purpose", "windows_display_name_patterns"}
+            or not {"id", "purpose", "windows_display_name_patterns"}.issubset(definition)
             or not re.fullmatch(r"[a-z0-9-]{1,60}", str(definition["id"]))
             or not isinstance(definition["purpose"], str)
-            or len(definition["purpose"]) > 160
             or not isinstance(definition["windows_display_name_patterns"], list)
             or any(
-                not isinstance(item, str) or not 1 <= len(item) <= 80
+                not isinstance(item, str) or not item.strip()
                 for item in definition["windows_display_name_patterns"]
             )
         ):
             raise FleetError("specialized software definition is invalid")
-    for role, node_ids in runner_roles.items():
+    for role, node_ids in list(runner_roles.items()):
         if (
             not ROLE_PATTERN.fullmatch(str(role))
             or not isinstance(node_ids, list)
             or not node_ids
-            or node_ids != sorted(set(node_ids))
             or any(node_id not in nodes for node_id in node_ids)
         ):
             raise FleetError(f"runner role is invalid: {role}")
-    for role, workload_classes in runner_role_workloads.items():
+        runner_roles[role] = sorted(set(node_ids))
+    for role, workload_classes in list(runner_role_workloads.items()):
         if (
             role not in runner_roles
             or not isinstance(workload_classes, list)
             or not workload_classes
-            or workload_classes != sorted(set(workload_classes))
             or any(item not in LEASE_WORKLOAD_CLASSES for item in workload_classes)
         ):
             raise FleetError(f"runner role workload policy is invalid: {role}")
+        runner_role_workloads[role] = sorted(set(workload_classes))
     for role, binding in runner_bindings.items():
         if (
             role not in runner_roles
             or not isinstance(binding, dict)
-            or set(binding)
-            != {
+            or not {
                 "launch_mode",
                 "min_memory_gb",
                 "node_id",
                 "repository",
                 "required_features",
                 "runner_name",
-            }
+            }.issubset(binding)
             or binding["launch_mode"] not in {
                 "ssh-session",
                 "launchagent",
@@ -229,13 +219,12 @@ def node_registry(*, control_root: Path | None = None) -> dict[str, Any]:
                 str(binding["runner_name"]),
             )
             or not isinstance(binding["required_features"], list)
-            or binding["required_features"]
-            != sorted(set(binding["required_features"]))
             or any(
                 not re.fullmatch(r"[a-z0-9-]{1,40}", str(item))
                 for item in binding["required_features"]
             )
             or not isinstance(binding["min_memory_gb"], int)
+            or isinstance(binding["min_memory_gb"], bool)
             or not 0 <= binding["min_memory_gb"] <= 10_000
             or (
                 binding["launch_mode"] == "windows-session-task"
@@ -243,9 +232,9 @@ def node_registry(*, control_root: Path | None = None) -> dict[str, Any]:
             )
         ):
             raise FleetError(f"runner binding is invalid: {role}")
+        binding["required_features"] = sorted(set(binding["required_features"]))
     if (
-        desired_unregistered != sorted(set(desired_unregistered))
-        or any(node_id not in nodes for node_id in desired_unregistered)
+        any(node_id not in nodes for node_id in desired_unregistered)
         or set(desired_unregistered).intersection(
             node_id
             for node_ids in runner_roles.values()
@@ -253,6 +242,7 @@ def node_registry(*, control_root: Path | None = None) -> dict[str, Any]:
         )
     ):
         raise FleetError("desired-unregistered nodes are invalid")
+    payload["desired_unregistered"] = sorted(set(desired_unregistered))
     return payload
 
 def control_commit() -> str:
@@ -279,6 +269,23 @@ def update_checkout(root: Path, *, label: str, allow_unrelated_edits: bool = Fal
     run([*git, "checkout", "main"])
     run([*git, "merge", "--ff-only", "origin/main"])
     return checkout_commit(root)
+
+def update_checkout_best_effort(
+    root: Path,
+    *,
+    label: str,
+    allow_unrelated_edits: bool = False,
+) -> tuple[str, str | None]:
+    try:
+        revision = update_checkout(
+            root,
+            label=label,
+            allow_unrelated_edits=allow_unrelated_edits,
+        )
+        return revision, None
+    except FleetError as exc:
+        return checkout_commit(root), f"{label} self-update skipped: {exc}"
+
 
 def update_flow() -> str:
     return update_checkout(FLOW_ROOT, label="OPL Flow")

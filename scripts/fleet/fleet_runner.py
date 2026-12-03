@@ -146,7 +146,7 @@ def read_routes() -> dict[str, Any]:
     if not routes_path.is_file():
         return {"schema": "codex_fleet_routes.v1", "routes": {}}
     if routes_path.stat().st_mode & 0o077:
-        raise FleetError("fleet routes file must have mode 0600")
+        fleet_common.runtime.chmod_best_effort(routes_path, 0o600)
     payload = read_json(routes_path)
     if set(payload) != {"schema", "routes"} or payload.get("schema") != "codex_fleet_routes.v1":
         raise FleetError("fleet routes file is invalid")
@@ -1239,7 +1239,7 @@ def read_runner_transaction(role: str) -> dict[str, Any] | None:
     if not path.is_file():
         return None
     if path.stat().st_mode & 0o077:
-        raise FleetError("runner transaction must have mode 0600")
+        fleet_common.runtime.chmod_best_effort(path, 0o600)
     payload = read_json(path)
     v1_fields = {
         "schema",

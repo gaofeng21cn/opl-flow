@@ -126,10 +126,6 @@ class OplStateStoreAndRuntimeTests(unittest.TestCase):
             legacy_path.write_text(json.dumps(legacy_payload), encoding="utf-8")
             legacy_path.chmod(0o644)
 
-            with self.assertRaisesRegex(common.FleetError, "mode 0600"):
-                lease_mod.read_lease_store(state_root=state_root)
-
-            legacy_path.chmod(0o600)
             migrated = lease_mod.read_lease_store(state_root=state_root)
             self.assertEqual(migrated["generation"], 3)
             self.assertEqual(migrated["leases"]["mac-mini"]["owner_task"], "opl-legacy-lease")
@@ -142,10 +138,11 @@ class OplStateStoreAndRuntimeTests(unittest.TestCase):
             self.assertFalse(legacy_path.exists())
             self.assertTrue((state_root / "controller/leases.json.migrated").is_file())
 
-            # Non-0600 SQLite database also fails closed
+            # Non-0600 SQLite database auto-tightens permissions instead of failing closed
             db_path.chmod(0o644)
-            with self.assertRaisesRegex(common.FleetError, "mode 0600"):
-                lease_mod.read_lease_store(state_root=state_root)
+            reloaded = lease_mod.read_lease_store(state_root=state_root)
+            self.assertEqual(reloaded["generation"], 3)
+            self.assertEqual(db_path.stat().st_mode & 0o777, 0o600)
 
     def test_legacy_attempts_json_migrates_to_wal_sqlite_with_0600(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

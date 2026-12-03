@@ -30,7 +30,7 @@ def _check_mode_0600(path: Path, *, error_cls: type[Exception], label: str) -> N
     if os.name == "nt":
         return
     if path.stat().st_mode & 0o077:
-        raise error_cls(f"{label} must have mode 0600")
+        runtime.chmod_best_effort(path, 0o600)
 
 
 def _enforce_sqlite_perms(db_path: Path) -> None:

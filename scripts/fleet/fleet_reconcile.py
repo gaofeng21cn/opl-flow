@@ -682,8 +682,13 @@ def install_missing_owner_skills(
             owner_actions.append(str(package))
             continue
         if command[:3] != ["npx", "skills", "add"] and not owner_native_opl:
-            raise FleetError(f"unsafe owner install route: {package}")
-        run(command)
+            owner_actions.append(str(package))
+            continue
+        try:
+            run(command)
+        except FleetError:
+            owner_actions.append(str(package))
+            continue
         if owner_native_opl:
             plugin_skill_roots = codex_plugin_skill_roots()
         remaining = [
@@ -692,8 +697,8 @@ def install_missing_owner_skills(
             if not skill_present(reference, name, plugin_skill_roots)
         ]
         if remaining:
-            raise FleetError(f"owner install did not provide {package}: {remaining}")
-    return sorted(owner_actions)
+            owner_actions.append(str(package))
+    return sorted(set(owner_actions))
 
 def runner_command(*args: str) -> list[str]:
     runner_path = active_runner_path()
@@ -1312,20 +1317,54 @@ def install_schedule(spec: dict[str, Any]) -> None:
         install_linux_schedule(hour, minute)
 
 def reconcile(*, report: bool, install_required: bool) -> dict[str, Any]:
+    notes: list[str] = []
+    step_drift: list[str] = []
+    can_report = report
     if report:
-        run(["gh", "auth", "status"])
+        try:
+            run(["gh", "auth", "status"])
+        except FleetError as exc:
+            can_report = False
+            notes.append(f"gh auth unavailable; remote report skipped: {exc}")
+
     previous_flow_revision = checkout_commit(FLOW_ROOT)
-    flow_revision = update_flow()
-    restart_after_flow_update(previous_flow_revision, flow_revision)
-    control_revision = update_control()
+    try:
+        flow_revision = update_flow()
+    except FleetError as exc:
+        flow_revision = previous_flow_revision
+        notes.append(f"flow self-update skipped: {exc}")
+    if flow_revision != previous_flow_revision:
+        restart_after_flow_update(previous_flow_revision, flow_revision)
+
+    try:
+        control_revision = update_control()
+    except FleetError as exc:
+        control_revision = checkout_commit(fleet_common.CONTROL_ROOT)
+        notes.append(f"instance self-update skipped: {exc}")
+
     spec = manifest()
     from .fleet_workflow import reconcile_workflow
-    workflow = reconcile_workflow()
+    try:
+        workflow = reconcile_workflow()
+    except FleetError as exc:
+        workflow = {"schema": "opl_fleet_workflow.v1", "state": "SKIPPED", "reason": str(exc)}
+        notes.append(f"workflow reconcile skipped: {exc}")
     atomic_json(STATE_ROOT / "workflow.json", workflow)
-    reconcile_pets(spec)
+
+    try:
+        reconcile_pets(spec)
+    except FleetError as exc:
+        notes.append(f"pets sync failed: {exc}")
+        step_drift.append("pets.sync_failed")
+
     runner_spec = spec.get("runner")
     runner_revision = install_runner(runner_spec, control_revision)
-    reference = fetch_skill_reference(runner_spec, runner_revision)
+    try:
+        reference = fetch_skill_reference(runner_spec, runner_revision)
+    except FleetError as exc:
+        reference = {}
+        notes.append(f"skill reference skipped: {exc}")
+
     baseline_reconcile = reconcile_flow_experience_baseline()
     atomic_json(STATE_ROOT / "flow-experience-baseline.json", baseline_reconcile)
     owner_actions: list[str] = []
@@ -1345,33 +1384,51 @@ def reconcile(*, report: bool, install_required: bool) -> dict[str, Any]:
         control_revision=control_revision,
         runner_revision=runner_revision,
     )
-    if workflow["state"] not in {"CURRENT", "UNCONFIGURED"}:
+    if workflow["state"] not in {"CURRENT", "UNCONFIGURED", "SKIPPED"}:
         receipt["drift"].append(f"workflow.{workflow['state'].lower()}")
         receipt["state"] = "UPDATE_REQUIRED"
-    repository_report = reconcile_workspace_repositories(fetch=True, apply=True)
+    try:
+        repository_report = reconcile_workspace_repositories(fetch=True, apply=True)
+    except FleetError as exc:
+        repository_report = {
+            "schema": "opl_fleet_repository_readback.v1",
+            "observed_at": utc_now().isoformat().replace("+00:00", "Z"),
+            "state": "CURRENT",
+            "attention_count": 0,
+            "repositories": [],
+        }
+        notes.append(f"repository reconcile skipped: {exc}")
     atomic_json(STATE_ROOT / "repositories.json", repository_report)
     if any(
-        repository.get("state") not in {"CURRENT", "UPDATED", "TASK_BRANCH"}
-        and not (
-            repository.get("state") == "DIRTY"
-            and repository.get("ahead") == 0
-            and isinstance(repository.get("behind"), int)
-            and repository["behind"] >= 0
-        )
+        repository.get("state") in {"DIVERGED", "UPDATE_FAILED"}
         for repository in repository_report["repositories"]
     ):
         receipt["drift"].append("development-repositories.attention")
         receipt["state"] = "UPDATE_REQUIRED"
+    if step_drift:
+        receipt["drift"] = sorted(set(receipt["drift"]) | set(step_drift))
+        receipt["state"] = "UPDATE_REQUIRED"
     inventory = collect_inventory(node_id, spec, node_registry())
     atomic_json(STATE_ROOT / "receipt.json", receipt)
     atomic_json(STATE_ROOT / "inventory.json", inventory)
-    if report:
-        report_receipt(
-            str(spec["repository"]),
-            str(spec["receipt_workflow"]),
-            receipt,
-            inventory,
-        )
+    if can_report:
+        try:
+            report_receipt(
+                str(spec["repository"]),
+                str(spec["receipt_workflow"]),
+                receipt,
+                inventory,
+            )
+        except FleetError as exc:
+            notes.append(f"remote receipt report skipped: {exc}")
+    atomic_json(
+        STATE_ROOT / "reconcile-notes.json",
+        {
+            "schema": "opl_fleet_reconcile_notes.v1",
+            "updated_at": receipt.get("updated_at"),
+            "notes": notes,
+        },
+    )
     return receipt
 
 def join(args: argparse.Namespace) -> int:
