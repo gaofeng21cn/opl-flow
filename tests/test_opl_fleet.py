@@ -3,10 +3,12 @@ from __future__ import annotations
 import base64
 import copy
 import contextlib
+import datetime as dt
 import hashlib
 import importlib.util
 import io
 import json
+import os
 import plistlib
 import subprocess
 import sys
@@ -4520,6 +4522,29 @@ class OplFleetFacadeTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as raised:
                 fleet.main(["--help"])
         self.assertEqual(raised.exception.code, 0)
+
+    def test_format_failure_message_prefixes_utc_timestamp(self) -> None:
+        rendered = fleet.format_failure_message(
+            RuntimeError("boom"),
+            now=dt.datetime(2026, 12, 3, 2, 35, 12, 500000, tzinfo=dt.timezone.utc),
+        )
+        self.assertEqual(rendered, "[2026-12-03T02:35:12+00:00] opl-fleet failed: boom")
+
+    def test_cli_failure_writes_timestamped_stderr(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            missing_instance = Path(tmpdir) / "missing-instance"
+            completed = subprocess.run(
+                [sys.executable, str(SCRIPT), "--instance", str(missing_instance), "status"],
+                capture_output=True,
+                text=True,
+                env={**os.environ, "HOME": tmpdir},
+                check=False,
+            )
+        self.assertEqual(completed.returncode, 1)
+        self.assertRegex(
+            completed.stderr.strip(),
+            r"^\[\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+00:00\] opl-fleet failed: OPL Instance has no Fleet configuration:",
+        )
 
 
 if __name__ == "__main__":
