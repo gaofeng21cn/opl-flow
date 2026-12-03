@@ -16,7 +16,7 @@ from .fleet_control import control_commit, manifest, node_registry
 from .fleet_reconcile import fetch_state_file, fleet_repositories, join, reconcile, record_receipt, remote_asset_catalog
 from .fleet_lease import acquire_lease_record, active_lease_map, lease_lock, public_lease, read_lease_store, reap_expired_leases, release_lease_record, renew_lease_record, score_node_candidate, select_nodes, write_lease_store
 from .fleet_runner import assert_lease_admission, assert_runner_role_node, assert_runner_role_workload, build_admission_receipt, controller_guard, doctor_result, fleet_runner_renew, fleet_runner_start, fleet_runner_status, fleet_runner_stop, power_sleep, power_status, power_wake, read_routes, verify_lease_record
-from .fleet_dispatch import dispatch_adapter_from_args, fleet_dispatch_acquire, fleet_dispatch_execute, fleet_dispatch_plan, fleet_dispatch_release, fleet_dispatch_verify, fleet_run_pool, run_data_job, validate_execution_argv
+from .fleet_dispatch import dispatch_adapter_from_args, fleet_dispatch_acquire, fleet_dispatch_execute, fleet_dispatch_plan, fleet_dispatch_release, fleet_dispatch_verify, fleet_run_pool, record_external_run_history, run_data_job, validate_execution_argv
 from .fleet_attempts import check_stale_attempts, get_attempt, heartbeat_attempt, list_attempts, observe_attempts, plan_preemption, suspend_attempt
 from .fleet_queue import plan_queue
 from .fleet_adapter import dispatch_complete, dispatch_group_plan, dispatch_group_run, dispatch_group_status, dispatch_run
@@ -210,6 +210,25 @@ def fleet_runs_command(args: argparse.Namespace) -> int:
             sort_keys=True,
         )
     )
+    return 0
+
+
+def fleet_run_record_command(args: argparse.Namespace) -> int:
+    record = record_external_run_history(
+        executed_on=args.executed_on,
+        status=args.status,
+        command_summary=args.command_summary,
+        run_id=getattr(args, "run_id", None),
+        source=getattr(args, "source", "external") or "external",
+        cwd_label=getattr(args, "cwd_label", None),
+        exit_code=getattr(args, "exit_code", None),
+        timed_out=bool(getattr(args, "timed_out", False)),
+        started_at=getattr(args, "started_at", None),
+        finished_at=getattr(args, "finished_at", None),
+        state_root=STATE_ROOT,
+    )
+    if getattr(args, "json", False):
+        print(json.dumps({"schema": "opl_fleet_run_record_receipt.v1", "record": record}, indent=2, sort_keys=True))
     return 0
 
 def fleet_doctor(node_id: str) -> int:
@@ -603,12 +622,33 @@ def _cmd_run_pool(
     return _ns(ctx, "run")
 
 
+RunStatusChoice = Literal["completed", "failed", "started", "unknown", "timed_out"]
+
+
 @cli_app.command("runs", help="inspect recent sanitized opl-fleet run execution history")
 def _cmd_runs(
     ctx: typer.Context,
     limit: int = 20,
 ) -> argparse.Namespace:
     return _ns(ctx, "runs")
+
+
+@cli_app.command("run-record", help="record one sanitized external execution entry into Fleet run history")
+def _cmd_run_record(
+    ctx: typer.Context,
+    executed_on: ReqStr,
+    status: Annotated[RunStatusChoice, typer.Option()],
+    command_summary: ReqStr,
+    run_id: str | None = None,
+    source: str = "external",
+    cwd_label: str | None = None,
+    exit_code: int | None = None,
+    timed_out: Annotated[bool, typer.Option("--timed-out")] = False,
+    started_at: str | None = None,
+    finished_at: str | None = None,
+    json_output: Annotated[bool, typer.Option("--json")] = False,
+) -> argparse.Namespace:
+    return _ns(ctx, "run-record")
 
 
 @power_app.command("status")
@@ -896,7 +936,7 @@ def writes_instance_state(args: argparse.Namespace) -> bool:
     }
     if args.action == "run":
         return not getattr(args, "dry_run", False)
-    if args.action in {"join", "reconcile", "record", "data-job"}:
+    if args.action in {"join", "reconcile", "record", "data-job", "run-record"}:
         return True
     field, actions = mutations.get(args.action, ("", set()))
     return getattr(args, field, None) in actions
@@ -961,6 +1001,8 @@ def main(argv: list[str] | None = None) -> int:
         return fleet_run_command(args)
     if args.action == "runs":
         return fleet_runs_command(args)
+    if args.action == "run-record":
+        return fleet_run_record_command(args)
     if args.action == "power":
         return fleet_power_command(args)
     if args.action == "dispatch":

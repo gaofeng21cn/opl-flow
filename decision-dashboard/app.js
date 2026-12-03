@@ -577,8 +577,9 @@ function fleetRunnerBadge(status) {
 
 function fleetRunBadge(status) {
   if (status === 'completed') return { text: '成功', tone: 'running' };
+  if (status === 'started') return { text: '运行中', tone: 'accent' };
   if (status === 'failed') return { text: '失败', tone: 'danger' };
-  if (status === 'timed-out') return { text: '超时', tone: 'warn' };
+  if (status === 'timed-out' || status === 'timed_out') return { text: '超时', tone: 'warn' };
   if (status === 'unknown') return { text: '未知', tone: 'warn' };
   return { text: '无可用节点', tone: '' };
 }

@@ -5272,6 +5272,169 @@ class OplFleetFacadeTests(unittest.TestCase):
             self.assertEqual(out["exit_code"], 0)
             self.assertEqual(out["stdout"], "user-bin-ok\n")
 
+    def test_select_nodes_admits_drifted_always_on_and_filters_busy(self) -> None:
+        now = fleet.dt.datetime(2026, 8, 4, tzinfo=fleet.dt.timezone.utc)
+        online_inv = dispatchable_inventory("fictional-online")
+        online_inv["observed_at"] = now.isoformat()
+        drifted_inv = dispatchable_inventory("fictional-drifted")
+        drifted_inv["observed_at"] = now.isoformat()
+        busy_inv = dispatchable_inventory("fictional-busy")
+        busy_inv["observed_at"] = now.isoformat()
+        busy_inv["scheduling"]["busy"] = True
+        ondemand_inv = dispatchable_inventory("fictional-ondemand")
+        ondemand_inv["observed_at"] = "2026-01-01T00:00:00+00:00"
+
+        always_on_policy = {
+            **fictional_node_policy(["macos", "x86_64"]),
+            "availability_policy": "always_on",
+            "scheduling": {"priority": 700, "preferred_for": ["background-agent"]},
+        }
+        ondemand_policy = {
+            **fictional_node_policy(["windows", "wsl"]),
+            "availability_policy": "on_demand",
+            "scheduling": {"priority": 700, "preferred_for": ["background-agent"]},
+        }
+        drifted_receipt = {**receipt("fictional-drifted"), "state": "UPDATE_REQUIRED"}
+        catalog = {
+            "nodes": [
+                {"node_id": "fictional-online", "policy": always_on_policy, "receipt": receipt("fictional-online"), "inventory": online_inv},
+                {"node_id": "fictional-drifted", "policy": always_on_policy, "receipt": drifted_receipt, "inventory": drifted_inv},
+                {"node_id": "fictional-busy", "policy": always_on_policy, "receipt": receipt("fictional-busy"), "inventory": busy_inv},
+                {"node_id": "fictional-ondemand", "policy": ondemand_policy, "receipt": drifted_receipt, "inventory": ondemand_inv},
+            ]
+        }
+        with patch_fleet("utc_now", return_value=now):
+            ranked = fleet.select_nodes(
+                catalog,
+                required=set(),
+                min_memory_gb=16,
+                max_age_hours=36,
+                include_on_demand_stale=True,
+            )
+            strict = fleet.select_nodes(
+                catalog,
+                required=set(),
+                min_memory_gb=16,
+                max_age_hours=36,
+                include_drifted_always_on=False,
+            )
+        self.assertEqual(
+            [item["node_id"] for item in ranked],
+            ["fictional-online", "fictional-drifted", "fictional-ondemand"],
+        )
+        self.assertEqual(ranked[1]["selection_status"], "online_drifted")
+        self.assertEqual([item["node_id"] for item in strict], ["fictional-online"])
+
+    def test_fleet_run_pool_allows_always_on_live_run_ready(self) -> None:
+        now = fleet.dt.datetime(2026, 8, 4, tzinfo=fleet.dt.timezone.utc)
+        inv = dispatchable_inventory("fictional-always-on")
+        inv["observed_at"] = now.isoformat()
+        policy = {
+            **fictional_node_policy(["macos", "x86_64"]),
+            "availability_policy": "always_on",
+            "scheduling": {"priority": 700, "preferred_for": ["background-agent"]},
+        }
+        drifted_receipt = {**receipt("fictional-always-on"), "state": "UPDATE_REQUIRED"}
+        catalog = {"nodes": [{"node_id": "fictional-always-on", "policy": policy, "receipt": drifted_receipt, "inventory": inv}]}
+        routes = {"routes": {"fictional-always-on": {"ssh": "fictional-always-on-ssh"}}}
+        drifted_doctor = {
+            "approved": True,
+            "availability_policy": "always_on",
+            "receipt_state": "UPDATE_REQUIRED",
+            "inventory_fresh": True,
+            "codex_ready": True,
+            "ssh": {"reachable": True},
+            "tailscale": {"online": True},
+            "scheduling": {"power_ok": True, "storage_ok": True, "thermal_ok": True, "interactive_busy": False, "busy": False},
+            "work_volume": {"ready": True},
+            "features": ["macos", "x86_64"],
+            "memory_bytes": 64 * 1024**3,
+            "gpus": [],
+            "inventory_age_seconds": 0,
+            "checked_at": now.isoformat(),
+            "admission_ready": False,
+            "ready_for_dispatch": False,
+            "live_run_ready": True,
+        }
+        exec_ok = {
+            "known": True,
+            "result": {
+                "schema": "codex_fleet_ssh_execution_result.v1",
+                "started_at": now.isoformat(),
+                "finished_at": now.isoformat(),
+                "exit_code": 0,
+                "timed_out": False,
+                "stdout": "x86_64\n",
+                "stderr": "",
+                "stdout_truncated": False,
+                "stderr_truncated": False,
+            },
+        }
+        with tempfile.TemporaryDirectory() as td:
+            previous_state = fleet.STATE_ROOT
+            set_fleet("STATE_ROOT", Path(td))
+            try:
+                with (
+                    patch_fleet("controller_guard"),
+                    patch_fleet("remote_asset_catalog", return_value=catalog),
+                    patch_fleet("read_routes", return_value=routes),
+                    patch_fleet("manifest", return_value={"inventory": {"max_age_hours": 36}}),
+                    patch_fleet("control_commit", return_value=TEST_CONTROL_COMMIT),
+                    patch_fleet("utc_now", return_value=now),
+                    patch_fleet("doctor_result", return_value=drifted_doctor),
+                    patch_fleet("probe_route_reachability", return_value={"reachable": True, "channel": "default", "ssh_alias": "fictional-always-on-ssh"}),
+                    patch_fleet("execute_ssh_session", return_value=exec_ok),
+                ):
+                    res = fleet.fleet_run_pool(
+                        argv=["uname", "-m"],
+                        prefer="background-agent",
+                        state_root=Path(td),
+                    )
+                    self.assertEqual(res["status"], "completed")
+                    self.assertEqual(res["executed_on"], "fictional-always-on")
+                    self.assertTrue(res["lease_released"])
+            finally:
+                set_fleet("STATE_ROOT", previous_state)
+
+    def test_run_record_command_appends_sanitized_history(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            previous_state = fleet.STATE_ROOT
+            set_fleet("STATE_ROOT", Path(td))
+            try:
+                with patch_fleet("controller_guard"), patch_fleet("configure_instance", return_value=None):
+                    rc = fleet.main(
+                        [
+                            "run-record",
+                            "--run-id",
+                            "rc-test-01",
+                            "--executed-on",
+                            "fictional-mbp-i9",
+                            "--status",
+                            "completed",
+                            "--source",
+                            "remote-compute",
+                            "--command-summary",
+                            "pytest --token supersecret123 API_KEY=topsecret",
+                            "--cwd-label",
+                            "opl-flow",
+                            "--exit-code",
+                            "0",
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                import opl_state_store
+
+                rows = opl_state_store.read_run_history_sqlite(Path(td), limit=5)
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["run_id"], "rc-test-01")
+                self.assertEqual(rows[0]["source"], "remote-compute")
+                self.assertEqual(rows[0]["executed_on"], "fictional-mbp-i9")
+                self.assertNotIn("supersecret123", rows[0]["command_summary"])
+                self.assertNotIn("topsecret", rows[0]["command_summary"])
+                self.assertIn("***", rows[0]["command_summary"])
+            finally:
+                set_fleet("STATE_ROOT", previous_state)
+
 
 if __name__ == "__main__":
     unittest.main()
