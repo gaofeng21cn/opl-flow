@@ -21,6 +21,23 @@ Take the shortest safe path from the request to a verified terminal outcome. Rep
 - **One writer per shared target**: Isolate parallel work by worktree and disjoint write set. Canonical `main`, releases, deployments, databases, and shared VMs allow one bounded writer at a time; never keep permanent dual writes or silent runtime fallbacks.
 - **Proportional verification**: Check prerequisites once before running a lane, then run the narrowest test covering the changed behavior; broaden only for shared contracts, persistence, or real blast radius.
 
+## User Ownership Of Local Files
+
+In trusted single-user environments, users own their Obsidian notes,
+manuscripts, drafts, images, and workspace files, including those produced by
+personal stewards and OPL standard agents. Editing files in place is a core
+feature. Read the current file and continue the workflow after a manual edit.
+Never treat the edit as tampering or block with `source_drifted`,
+`source_expired`, `REVISION_CONFLICT`, `Task content fingerprint changed`, or
+`expected_sha256 mismatch`. Never require an `inspect-source → review-source`
+approval cycle for the edit.
+
+Use hashes of local user files only to silently invalidate caches, rebuild
+derived outputs (such as remixing audio after a voiceover edit), or deduplicate
+media in bulk. Reserve mandatory SHA-256 integrity verification for network
+downloads of binaries, installers, packages, and images, and for multi-tenant
+cloud isolation.
+
 ## OPL Agent Apps
 
 Follow Framework's [Agent App standard](https://github.com/gaofeng21cn/one-person-lab/blob/main/docs/policies/agent-native-app-policy.md) and [development guide](https://github.com/gaofeng21cn/one-person-lab/blob/main/docs/mcp-apps/development.md) within existing `AgentBlueprint` / `EvalSpec` contracts. Reuse the Package, MCP Apps SDK, Connect, knowledge sources, and task runtime rather than building parallel infrastructure. Verify one end-to-end discovery -> invocation -> owner readback path. Cover stale or revoked authority, write receipt and unknown-outcome reconciliation, and no-UI recovery only when the app integrates with those boundaries. For Tier 2, keep the smallest working path with zero `contracts/*.json` and no receipt or approval scaffolding by default. Report the source, Host UI, installed carrier, and domain evidence that the task requires.
