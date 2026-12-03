@@ -80,7 +80,7 @@ CommitStr = Annotated[StrictStr, Field(pattern=r"^[0-9a-f]{40}$")]
 
 
 class _EnvelopeModel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
     allowed_write_paths: list[Any] | None = None
     allowed_tools: list[Any] | None = None
     allow_network: StrictBool | None = None
@@ -129,7 +129,7 @@ class _EnvelopeModel(BaseModel):
 
 
 class _ResumabilityModel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
     checkpointable: StrictBool
     heartbeat_interval_seconds: Annotated[StrictInt, Field(ge=10, le=3600)] | None = None
     max_stale_seconds: Annotated[StrictInt, Field(ge=30, le=86400)] | None = None
@@ -150,7 +150,7 @@ class _ResumabilityModel(BaseModel):
 
 
 class _HandoffModel(BaseModel):
-    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
     schema_version: Literal["opl_worker_handoff.v1"] = Field(alias="schema")
     attempt_id: StrictStr
     objective_id: StrictStr
@@ -186,14 +186,14 @@ class _HandoffModel(BaseModel):
 
 
 class _BudgetUsageModel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
     elapsed_seconds: Annotated[StrictNum, Field(ge=0)] | None = None
     tokens_used: Annotated[StrictInt, Field(ge=0)] | None = None
     estimated_cost_usd: Annotated[StrictNum, Field(ge=0)] | None = None
 
 
 class _WorkerResultModel(BaseModel):
-    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
     schema_version: Literal["opl_worker_result.v1"] = Field(alias="schema")
     binding: dict[str, Any]
     outcome: Literal["checkpoint", "completed", "blocked", "unknown"]

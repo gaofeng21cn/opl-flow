@@ -771,7 +771,7 @@ def build_receipt(
     }
 
 class _ReceiptModel(BaseModel):
-    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
     schema_version: Literal["codex_fleet_receipt.v1"] = Field(alias="schema")
     node_id: Any
     hostname_s: Any
@@ -797,7 +797,7 @@ class _ReceiptModel(BaseModel):
 
 
 def validate_receipt(payload: dict[str, Any]) -> dict[str, Any]:
-    if not isinstance(payload, dict) or set(payload) != RECEIPT_FIELDS:
+    if not isinstance(payload, dict) or not RECEIPT_FIELDS.issubset(payload):
         raise FleetError("receipt fields are not allowed")
     if payload.get("schema") != "codex_fleet_receipt.v1":
         raise FleetError("unsupported receipt")
@@ -1145,7 +1145,7 @@ def record_receipt(state_root: Path, encoded: str) -> Path:
         raise FleetError("receipt payload must be an object")
     inventory = None
     if payload.get("schema") == "codex_fleet_report.v1":
-        if set(payload) != REPORT_FIELDS:
+        if not REPORT_FIELDS.issubset(payload):
             raise FleetError("node report fields are not allowed")
         receipt = validate_receipt(payload["receipt"])
         inventory = validate_inventory(payload["inventory"])

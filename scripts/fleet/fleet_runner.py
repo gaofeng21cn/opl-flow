@@ -26,7 +26,7 @@ from .fleet_reconcile import remote_asset_catalog
 from .fleet_lease import acquire_lease_record, active_lease_map, public_lease, release_lease_record, renew_lease_record, validate_admission, validate_lease, validate_owner_id, validate_role, validate_ttl
 
 class _WorkVolumeRouteModel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
     volume_uuid: Any
     filesystem: StrictStr
     min_free_gb: Annotated[StrictInt, Field(ge=1, le=10_000)]
@@ -60,7 +60,7 @@ _RunnerCmdStr = Annotated[StrictStr, Field(min_length=1, max_length=4000, patter
 
 
 class _RunnerControlModel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
     shell: Literal["posix", "powershell"]
     start: _RunnerCmdStr
     stop: _RunnerCmdStr
@@ -68,7 +68,7 @@ class _RunnerControlModel(BaseModel):
 
 
 class _PowerControlModel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
     kind: Literal["wol"]
     mac: StrictStr
     broadcast: StrictStr
@@ -104,7 +104,7 @@ class _PowerControlModel(BaseModel):
 
 
 class _FleetRouteModel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
     local: StrictBool | None = None
     ssh: StrictStr | None = None
     lan_host: StrictStr | None = None
@@ -148,7 +148,7 @@ def read_routes() -> dict[str, Any]:
     if routes_path.stat().st_mode & 0o077:
         fleet_common.runtime.chmod_best_effort(routes_path, 0o600)
     payload = read_json(routes_path)
-    if set(payload) != {"schema", "routes"} or payload.get("schema") != "codex_fleet_routes.v1":
+    if not isinstance(payload, dict) or not {"schema", "routes"}.issubset(payload) or payload.get("schema") != "codex_fleet_routes.v1":
         raise FleetError("fleet routes file is invalid")
     routes = payload.get("routes")
     if not isinstance(routes, dict):
@@ -1155,10 +1155,11 @@ def runner_control_call(
         raise FleetError("runner status did not return JSON") from exc
     if (
         not isinstance(payload, dict)
-        or set(payload) != {"enabled", "online", "processes"}
+        or not {"enabled", "online", "processes"}.issubset(payload)
         or not isinstance(payload["enabled"], bool)
         or not isinstance(payload["online"], bool)
         or not isinstance(payload["processes"], int)
+        or isinstance(payload["processes"], bool)
         or payload["processes"] < 0
     ):
         raise FleetError("runner status payload is invalid")
@@ -1262,14 +1263,23 @@ def read_runner_transaction(role: str) -> dict[str, Any] | None:
         "renewed_at",
         "lease_expires_at",
     }
+    if not isinstance(payload, dict):
+        raise FleetError("runner transaction is invalid")
     schema = payload.get("schema")
     if (
         schema not in {
             "codex_fleet_runner_transaction.v1",
             "codex_fleet_runner_transaction.v2",
         }
-        or (schema == "codex_fleet_runner_transaction.v1" and set(payload) != v1_fields)
-        or (schema == "codex_fleet_runner_transaction.v2" and set(payload) != v2_fields)
+        or (schema == "codex_fleet_runner_transaction.v1" and not v1_fields.issubset(payload))
+        or (schema == "codex_fleet_runner_transaction.v2" and not v2_fields.issubset(payload))
+    ):
+        raise FleetError("runner transaction is invalid")
+    if (
+        not isinstance(payload["repository"], str)
+        or not payload["repository"].strip()
+        or not isinstance(payload["runner_name"], str)
+        or not payload["runner_name"].strip()
     ):
         raise FleetError("runner transaction is invalid")
     validate_role(payload["role"], required=True)
@@ -1317,7 +1327,10 @@ def read_runner_transaction(role: str) -> dict[str, Any] | None:
             ).isoformat(),
         }
     else:
-        validate_ttl(int(payload["ttl_seconds"]))
+        raw_ttl = payload["ttl_seconds"]
+        if not isinstance(raw_ttl, int) or isinstance(raw_ttl, bool):
+            raise FleetError("runner transaction is invalid")
+        validate_ttl(raw_ttl)
         parse_utc(payload["renewed_at"])
         parse_utc(payload["lease_expires_at"])
     return payload

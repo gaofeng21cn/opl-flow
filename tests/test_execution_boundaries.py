@@ -219,3 +219,45 @@ class ExecutionBoundaryTests(unittest.TestCase):
             execution.sanitize_check({'nested': {'prompt': 'raw user text'}})
         with self.assertRaisesRegex(execution.ExecutionError, 'secret'):
             execution.sanitize_check({'note': 'token=sk-1234567890abcdef'})
+
+    def test_forward_compatible_extra_fields_accepted_across_execution_and_bridge_models(self):
+        from scripts import opl_bridge_common as bridge_common
+
+        rich = handoff()
+        rich['future_handoff_field'] = {'v': 2}
+        rich['envelope'] = {'max_tokens': 1000, 'future_envelope_hint': 'ignored'}
+        rich['resumability'] = {'checkpointable': True, 'future_resume_hint': 42}
+        self.assertEqual(execution.validate_handoff(rich), rich)
+
+        bad_handoff = handoff()
+        bad_handoff['envelope'] = {'max_tokens': '1000'}
+        with self.assertRaises(execution.ExecutionError):
+            execution.validate_handoff(bad_handoff)
+
+        result = {
+            'schema': 'opl_worker_result.v1',
+            'binding': execution.handoff_binding(rich),
+            'outcome': 'completed',
+            'artifact_refs': ['git:example/project@def'],
+            'checkpoint_refs': [],
+            'remaining': [],
+            'next_action': 'Verify',
+            'budget_usage': {'tokens_used': 50, 'future_metric': 123},
+            'future_result_field': 'ok',
+        }
+        self.assertEqual(execution.validate_result(result, rich), result)
+
+        control_receipt = {
+            'schema': 'opl_control_turn_receipt.v1',
+            'root_objective_id': 'opl-1',
+            'status': 'completed',
+            'actions_taken': ['done'],
+            'dispatched_attempts': [],
+            'needs_human_action': False,
+            'summary': 'All done',
+            'next_step': 'None',
+            'future_control_note': 'ignored',
+        }
+        self.assertEqual(bridge_common.validate_control_receipt(control_receipt), control_receipt)
+        with self.assertRaises(bridge_common.BridgeError):
+            bridge_common.validate_control_receipt({**control_receipt, 'needs_human_action': 'false'})

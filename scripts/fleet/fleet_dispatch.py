@@ -30,7 +30,7 @@ except (ImportError, ValueError):  # Direct script execution.
     import opl_state_store as state_store
 
 class _ExecutionRequirementsModel(BaseModel):
-    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
     schema_version: Literal["opl_execution_requirements.v1"] = Field(alias="schema")
     adapter: StrictStr = "lease-only"
     requires: list[StrictStr] = Field(default_factory=list)
@@ -64,7 +64,7 @@ class _ExecutionRequirementsModel(BaseModel):
 
 
 class _ExecutionResultModel(BaseModel):
-    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
     schema_version: Literal["codex_fleet_ssh_execution_result.v1"] = Field(alias="schema")
     started_at: Any
     finished_at: Any

@@ -55,7 +55,7 @@ def _relative_path(value: Any, label: str) -> str:
 
 
 class _WorkspaceRepoModel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
     repository: Annotated[StrictStr, Field(pattern=REPOSITORY_PATTERN.pattern)]
     directory: Any
     branch: Annotated[StrictStr, Field(pattern=BRANCH_PATTERN.pattern)]
@@ -76,7 +76,7 @@ class _WorkspaceRepoModel(BaseModel):
 
 
 class _WorkspaceLedgerModel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
     repository_directory: Any
     role: Literal["maintainer"]
 
@@ -87,7 +87,7 @@ class _WorkspaceLedgerModel(BaseModel):
 
 
 class _AutomationPlacementModel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
     id: Annotated[StrictStr, Field(pattern=PROFILE_ID_PATTERN.pattern)]
     singleton_key: Annotated[StrictStr, Field(pattern=r"^[a-z0-9][a-z0-9:.-]{0,127}$")]
     role: Literal["ledger_supervisor", "github_patrol"]
@@ -96,7 +96,7 @@ class _AutomationPlacementModel(BaseModel):
 
 
 class _WorkspaceProfileModel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
     node_ids: Annotated[list[Annotated[StrictStr, Field(pattern=fleet_common.NODE_ID_PATTERN.pattern)]], Field(min_length=1)]
     workspace_root: StrictStr
     environment_contract: Any
@@ -151,7 +151,7 @@ class _WorkspaceProfileModel(BaseModel):
 def validate_workspace_profiles(payload: Any) -> dict[str, Any]:
     if (
         not isinstance(payload, dict)
-        or set(payload) != {"$schema", "schema", "profiles"}
+        or not {"$schema", "schema", "profiles"}.issubset(payload)
         or payload.get("$schema") != "https://one-person-lab.dev/schemas/opl-flow/fleet-workspace-profile.v1.json"
         or payload.get("schema") != PROFILE_SCHEMA
         or not isinstance(payload.get("profiles"), dict)
@@ -211,7 +211,8 @@ def profile_environment_contract(profile: dict[str, Any]) -> dict[str, Any]:
     requirements = payload.get("runtime_requirements")
     commands = requirements.get("commands") if isinstance(requirements, dict) else None
     if (
-        set(requirements or {}) != {"commands"}
+        not isinstance(requirements, dict)
+        or not {"commands"}.issubset(requirements)
         or not isinstance(commands, list)
         or not commands
         or commands != sorted(set(commands))

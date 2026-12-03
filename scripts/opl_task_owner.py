@@ -96,7 +96,7 @@ def _relative(value: Any, label: str) -> str:
 
 
 class _GitRecoveryEntryModel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
     repository: Annotated[StrictStr, Field(pattern=REPOSITORY.pattern)]
     ref: StrictStr
     commit: Annotated[StrictStr, Field(pattern=SHA40.pattern)]
@@ -112,7 +112,7 @@ class _GitRecoveryEntryModel(BaseModel):
 
 
 class _SourceCheckpointModel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
     write_set: Annotated[list[StrictStr], Field(min_length=1)]
     remaining: list[StrictStr]
     next_action: StrictStr
@@ -150,7 +150,7 @@ class _SourceCheckpointModel(BaseModel):
 
 
 def validate_checkpoint(value: Any) -> dict[str, Any]:
-    if not isinstance(value, dict) or set(value) != {"write_set", "remaining", "next_action", "git_recovery"}:
+    if not isinstance(value, dict) or not {"write_set", "remaining", "next_action", "git_recovery"}.issubset(value):
         raise TaskOwnerError("source checkpoint fields are invalid")
     parsed = runtime.validate_model(_SourceCheckpointModel, value, error_cls=TaskOwnerError)
     assert isinstance(parsed, _SourceCheckpointModel)
@@ -211,8 +211,9 @@ def current_claim(
         return {"generation": 0, **expected}
     if (
         not isinstance(existing, dict)
-        or set(existing) != {"generation", "owner_id", "node_id", "executor_handle"}
+        or not {"generation", "owner_id", "node_id", "executor_handle"}.issubset(existing)
         or not isinstance(existing.get("generation"), int)
+        or isinstance(existing.get("generation"), bool)
         or existing["generation"] < 0
     ):
         raise TaskOwnerError("current execution owner claim is invalid")

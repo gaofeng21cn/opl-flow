@@ -876,11 +876,42 @@ class CodexFleetTests(unittest.TestCase):
             fleet.restart_after_flow_update("a" * 40, "a" * 40)
         restart.assert_not_called()
 
-    def test_receipt_rejects_unapproved_fields(self) -> None:
+    def test_receipt_allows_extra_fields_and_rejects_missing_or_invalid_fields(self) -> None:
         payload = receipt()
-        payload["local_path"] = "should-not-be-accepted"
+        payload["future_receipt_field"] = "ignored-forward-compat"
+        validated = fleet.validate_receipt(payload)
+        self.assertEqual(validated["node_id"], "studio-primary")
+        self.assertEqual(validated["future_receipt_field"], "ignored-forward-compat")
+
+        missing = receipt()
+        missing.pop("node_id")
         with self.assertRaisesRegex(fleet.FleetError, "fields"):
-            fleet.validate_receipt(payload)
+            fleet.validate_receipt(missing)
+
+        bad_commit = receipt()
+        bad_commit["control_commit"] = "not-a-sha"
+        with self.assertRaises(fleet.FleetError):
+            fleet.validate_receipt(bad_commit)
+
+    def test_record_receipt_allows_extra_report_and_receipt_fields(self) -> None:
+        nested_receipt = receipt("fictional-render-node")
+        nested_receipt["future_receipt_flag"] = True
+        payload = {
+            "schema": "codex_fleet_report.v1",
+            "receipt": nested_receipt,
+            "inventory": inventory("fictional-render-node"),
+            "future_report_meta": {"v": 2},
+        }
+        encoded = base64.urlsafe_b64encode(
+            json.dumps(payload).encode("utf-8")
+        ).decode("ascii")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            with patch_fleet("node_registry", return_value=fictional_registry()):
+                destination = fleet.record_receipt(root, encoded)
+            stored_receipt = json.loads(destination.read_text(encoding="utf-8"))
+        self.assertEqual(stored_receipt["node_id"], "fictional-render-node")
+        self.assertTrue(stored_receipt["future_receipt_flag"])
 
     def test_record_receipt_generates_status_without_payload_bytes(self) -> None:
         payload = receipt()
@@ -3869,6 +3900,182 @@ class CodexFleetTests(unittest.TestCase):
         self.assertNotIn("should-not-leak", json.dumps(result))
         self.assertEqual(result["state"], "CURRENT")
 
+    def test_fleet_models_accept_forward_compatible_extra_fields(self) -> None:
+        now = fleet.dt.datetime(2026, 8, 1, tzinfo=fleet.dt.timezone.utc)
+        adm = admission(now)
+        adm["future_admission_flag"] = "ignored"
+        self.assertEqual(fleet.validate_admission(copy.deepcopy(adm))["future_admission_flag"], "ignored")
+        bad_adm = admission(now)
+        bad_adm["min_memory_gb"] = "16"
+        with self.assertRaises(fleet.FleetError):
+            fleet.validate_admission(bad_adm)
+
+        lease = fleet.build_lease(
+            node_id="fictional-workstation",
+            generation=1,
+            owner_task="opl-1",
+            owner_thread=None,
+            owner_run=None,
+            role="fictional-runner",
+            workload_class="background",
+            priority=300,
+            preemptible=False,
+            phase="interruptible",
+            ttl_seconds=600,
+            control_revision=TEST_CONTROL_COMMIT,
+            admission=adm,
+            now=now,
+            worker_binding={
+                "attempt_id": "att-1",
+                "objective_id": "opl-1",
+                "owner_id": "thread-1",
+                "handoff_sha256": "a" * 64,
+                "future_binding_hint": "v2",
+            },
+        )
+        lease["future_lease_field"] = True
+        self.assertTrue(fleet.validate_lease(copy.deepcopy(lease))["future_lease_field"])
+
+        store = {
+            "schema": "codex_fleet_leases.v2",
+            "generation": 1,
+            "leases": {"fictional-workstation": copy.deepcopy(lease)},
+            "audit": [
+                {
+                    "event": "acquire",
+                    "at": now.isoformat(),
+                    "node_id": "fictional-workstation",
+                    "lease_id": lease["lease_id"],
+                    "generation": 1,
+                    "reason": "test",
+                    "future_audit_tag": "ignored",
+                }
+            ],
+            "future_store_meta": {"version": 2},
+        }
+        self.assertEqual(fleet.validate_lease_store(store)["future_store_meta"], {"version": 2})
+
+        req = fleet.validate_execution_requirements(
+            {
+                "schema": "opl_execution_requirements.v1",
+                "requires": ["gpu"],
+                "future_req_hint": "ignored",
+            }
+        )
+        self.assertEqual(req["requires"], ["gpu"])
+        with self.assertRaises(fleet.FleetError):
+            fleet.validate_execution_requirements(
+                {"schema": "opl_execution_requirements.v1", "min_memory_gb": "64"}
+            )
+
+        exec_result = fleet.validate_execution_result(
+            {
+                "schema": "codex_fleet_ssh_execution_result.v1",
+                "started_at": now.isoformat(),
+                "finished_at": now.isoformat(),
+                "exit_code": 0,
+                "timed_out": False,
+                "stdout": "ok",
+                "stderr": "",
+                "stdout_truncated": False,
+                "stderr_truncated": False,
+                "future_exec_metric": 12,
+            }
+        )
+        self.assertEqual(exec_result["future_exec_metric"], 12)
+        with self.assertRaises(fleet.FleetError):
+            fleet.validate_execution_result(
+                {
+                    "schema": "codex_fleet_ssh_execution_result.v1",
+                    "started_at": now.isoformat(),
+                    "finished_at": now.isoformat(),
+                    "exit_code": "0",
+                    "timed_out": False,
+                    "stdout": "",
+                    "stderr": "",
+                    "stdout_truncated": False,
+                    "stderr_truncated": False,
+                }
+            )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            routes_path = root / "routes.json"
+            routes_payload = {
+                "schema": "codex_fleet_routes.v1",
+                "future_routes_meta": "ignored",
+                "routes": {
+                    "fictional-ws": {
+                        "ssh": "fictional-ws",
+                        "future_route_note": "ignored",
+                        "work_volume": {
+                            "volume_uuid": "12345678-1234-4234-8234-123456789abc",
+                            "filesystem": "apfs",
+                            "min_free_gb": 10,
+                            "probe_subpath": "work",
+                            "future_vol_tag": True,
+                        },
+                        "runner_control": {
+                            "shell": "posix",
+                            "start": "echo start",
+                            "stop": "echo stop",
+                            "status": "echo status",
+                            "future_ctrl_tag": True,
+                        },
+                        "power_control": {
+                            "kind": "wol",
+                            "mac": "00:11:22:33:44:55",
+                            "broadcast": "192.168.1.255",
+                            "future_power_tag": True,
+                        },
+                    }
+                },
+            }
+            routes_path.write_text(json.dumps(routes_payload), encoding="utf-8")
+            routes_path.chmod(0o600)
+            with patch_fleet("ROUTES_PATH", routes_path):
+                loaded_routes = fleet.read_routes()
+            self.assertEqual(loaded_routes["future_routes_meta"], "ignored")
+
+            tx_payload = {
+                "schema": "codex_fleet_runner_transaction.v2",
+                "role": "fictional-runner",
+                "node_id": "fictional-workstation",
+                "repository": "example/fleet-fixture",
+                "runner_name": "runner-1",
+                "lease_id": lease["lease_id"],
+                "generation": 1,
+                "nonce": "a" * 32,
+                "owner_task": "runner-task",
+                "owner_thread": "runner-thread",
+                "owner_run": "runner-run",
+                "workload_class": "background",
+                "phase": "interruptible",
+                "started_at": now.isoformat(),
+                "ttl_seconds": 600,
+                "renewed_at": now.isoformat(),
+                "lease_expires_at": (now + fleet.dt.timedelta(seconds=600)).isoformat(),
+                "future_tx_note": "ignored",
+            }
+            with (
+                patch_fleet("STATE_ROOT", root),
+                patch_fleet("control_commit", return_value=TEST_CONTROL_COMMIT),
+            ):
+                tx_path = fleet.runner_transaction_path("fictional-runner")
+                tx_path.parent.mkdir(parents=True, exist_ok=True)
+                tx_path.write_text(json.dumps(tx_payload), encoding="utf-8")
+                tx_path.chmod(0o600)
+                loaded_tx = fleet.read_runner_transaction("fictional-runner")
+                self.assertIsNotNone(loaded_tx)
+                self.assertEqual(loaded_tx["future_tx_note"], "ignored")
+
+                tx_path.write_text(
+                    json.dumps({**tx_payload, "ttl_seconds": "600"}),
+                    encoding="utf-8",
+                )
+                with self.assertRaises(fleet.FleetError):
+                    fleet.read_runner_transaction("fictional-runner")
+
 
 class WorkspaceProfileTests(unittest.TestCase):
     def profile_catalog(self) -> dict[str, object]:
@@ -4102,6 +4309,52 @@ class WorkspaceProfileTests(unittest.TestCase):
         self.assertEqual(result["state"], "ATTENTION")
         self.assertEqual(result["missing_commands"], ["bd"])
         self.assertEqual(result["attention_count"], 1)
+
+    def test_workspace_profiles_and_environment_allow_extra_fields(self) -> None:
+        payload = self.profile_catalog()
+        payload["future_catalog_note"] = "ignored"
+        profile = payload["profiles"]["test-profile"]
+        profile["future_profile_note"] = "ignored"
+        profile["repositories"][0]["future_repo_tag"] = "ignored"
+        profile["ledger"]["future_ledger_tag"] = "ignored"
+        profile["automation_placements"].append(
+            {
+                "id": "patrol",
+                "singleton_key": "patrol:main",
+                "role": "github_patrol",
+                "migration_order": 1,
+                "desired_state": "active",
+                "future_placement_tag": "ignored",
+            }
+        )
+        validated = fleet.validate_workspace_profiles(payload)
+        self.assertEqual(validated["future_catalog_note"], "ignored")
+
+        bad_payload = self.profile_catalog()
+        bad_payload["profiles"]["test-profile"]["repositories"][0]["required"] = "yes"
+        with self.assertRaises(fleet.FleetError):
+            fleet.validate_workspace_profiles(bad_payload)
+
+        previous = fleet.CONTROL_ROOT
+        try:
+            with tempfile.TemporaryDirectory() as temp_dir:
+                control_root = Path(temp_dir)
+                (control_root / "environment.json").write_text(
+                    json.dumps(
+                        {
+                            "runtime_requirements": {
+                                "commands": ["bd", "git"],
+                                "future_runtime_hint": "ignored",
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                set_fleet("CONTROL_ROOT", control_root)
+                env = sys.modules["fleet"].fleet_workspace.profile_environment_contract(profile)
+                self.assertEqual(env["runtime_requirements"]["commands"], ["bd", "git"])
+        finally:
+            set_fleet("CONTROL_ROOT", previous)
 
     def test_doctor_rejects_receipt_from_old_instance_revision(self) -> None:
         node_id = "fictional-node"

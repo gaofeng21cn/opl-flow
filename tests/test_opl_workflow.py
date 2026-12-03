@@ -148,16 +148,62 @@ else:
             self.assertEqual(result["counts"], {"scheduled_assets": 1, "created": 2, "unchanged": 0})
             self.assertEqual(refs, {PROGRAM_REF, "opl://operations/domain/example-org/review/2026-08-10"})
 
-    def test_reconcile_rejects_non_string_review_dates(self) -> None:
+    def test_reconcile_isolates_malformed_entries_with_warnings(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             instance, bd, log = self.fixture(root)
             registry = json.loads((instance / "operations" / "registry.json").read_text(encoding="utf-8"))
             registry["services"][0]["maintenance"]["next_review_on"] = 20260901
+            registry["services"].append({"id": "bad-maint", "maintenance": "invalid"})
+            registry["services"].append({"name": "missing-id", "maintenance": {"next_review_on": "2026-09-02"}})
+            registry["platform_accounts"] = "not-a-list"
             (instance / "operations" / "registry.json").write_text(json.dumps(registry), encoding="utf-8")
-            with self.env(root), self.assertRaisesRegex(WorkflowError, "invalid next_review_on"):
-                reconcile_operations(instance, str(bd))
+            with self.env(root):
+                result = reconcile_operations(instance, str(bd))
+            refs = {
+                call[call.index("--external-ref") + 1]
+                for call in self.calls(log)
+                if call[:1] == ["create"]
+            }
+            self.assertEqual(result["counts"], {"scheduled_assets": 1, "created": 2, "unchanged": 0})
+            self.assertEqual(refs, {PROGRAM_REF, "opl://operations/domain/example-org/review/2026-08-10"})
+            self.assertEqual(len(result["warnings"]), 4)
+            self.assertTrue(any("next_review_on" in warning for warning in result["warnings"]))
+            self.assertTrue(any("maintenance" in warning for warning in result["warnings"]))
+            self.assertTrue(any("lacks string id" in warning for warning in result["warnings"]))
+            self.assertTrue(any("platform_accounts" in warning for warning in result["warnings"]))
+
+    def test_reconcile_all_malformed_entries_returns_warnings_and_clean_registry_omits_key(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            instance, bd, log = self.fixture(root)
+            with self.env(root):
+                clean = reconcile_operations(instance, str(bd), dry_run=True)
+            self.assertNotIn("warnings", clean)
+            if log.exists():
+                log.unlink()
+            (instance / "operations" / "registry.json").write_text(
+                json.dumps(
+                    {
+                        "schema": "opl_operations_registry.v1",
+                        "services": [{"id": "bad-date", "maintenance": {"next_review_on": 20260901}}],
+                        "domains": [],
+                        "platform_accounts": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.env(root):
+                empty_result = reconcile_operations(instance, str(bd))
             self.assertFalse(log.exists())
+            self.assertEqual(empty_result["counts"], {"scheduled_assets": 0, "created": 0, "unchanged": 0})
+            self.assertEqual(len(empty_result["warnings"]), 1)
+            (instance / "operations" / "registry.json").write_text(
+                json.dumps({"schema": "wrong.v0", "services": []}),
+                encoding="utf-8",
+            )
+            with self.env(root), self.assertRaisesRegex(WorkflowError, "opl_operations_registry.v1"):
+                reconcile_operations(instance, str(bd))
 
     def test_supervisor_snapshot_compacts_owner_fields_and_ready_graph(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
