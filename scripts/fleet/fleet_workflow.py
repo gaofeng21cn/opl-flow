@@ -25,7 +25,7 @@ PROJECTION_FIELDS = {"flagship_node_id", "source_agents_sha256", "flow_commit"}
 
 
 class _WorkflowProjectionModel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
     flagship_node_id: Annotated[StrictStr, Field(pattern=common.NODE_ID_PATTERN.pattern)]
     source_agents_sha256: Annotated[StrictStr, Field(pattern=r"^[0-9a-f]{64}$")]
     flow_commit: Annotated[StrictStr, Field(pattern=r"^[0-9a-f]{40}$")]

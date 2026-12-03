@@ -248,6 +248,18 @@ class FleetWorkflowTests(unittest.TestCase):
         self.assertEqual(workflow.reconcile_workflow()["state"], "APPLY_FAILED")
         self.assertEqual(self.agents.read_text(), self.old)
 
+    def test_workflow_projection_allows_extra_fields_and_rejects_invalid_commit(self):
+        self.spec["workflow_projection"]["future_projection_note"] = "ignored"
+        self.publish_control()
+        projection = workflow.workflow_projection()
+        self.assertIsNotNone(projection)
+        self.assertEqual(projection["flow_commit"], self.revision)
+
+        self.spec["workflow_projection"]["flow_commit"] = "not-a-commit"
+        self.publish_control()
+        with self.assertRaises(fleet.FleetError):
+            workflow.workflow_projection()
+
     def test_unconfigured_legacy_instance_does_not_resume_overwrite(self):
         self.registry.pop("flagship_node_id")
         self.spec.pop("workflow_projection")

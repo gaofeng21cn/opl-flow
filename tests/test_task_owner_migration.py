@@ -312,6 +312,35 @@ class TaskOwnerMigrationTests(unittest.TestCase):
         with self.assertRaisesRegex(owner.TaskOwnerError, "cannot roll back"):
             owner.rollback(issue, migration_id=migration_id, actor="coordinator")
 
+    def test_forward_compatible_extra_fields_on_checkpoint_and_claim(self) -> None:
+        cp = self.checkpoint()
+        cp["future_checkpoint_note"] = "ignored"
+        cp["git_recovery"][0]["future_recovery_tag"] = "v2"
+        validated = owner.validate_checkpoint(cp)
+        self.assertEqual(validated["write_set"], ["scripts/tool.py"])
+        self.assertEqual(validated["git_recovery"][0]["repository"], "example/project")
+
+        bad_cp = self.checkpoint()
+        bad_cp["git_recovery"][0]["commit"] = "short"
+        with self.assertRaises(owner.TaskOwnerError):
+            owner.validate_checkpoint(bad_cp)
+
+        claim = owner.current_claim(
+            {
+                "opl_owner_claim": {
+                    "generation": 1,
+                    "owner_id": "thread-source",
+                    "node_id": "source-node",
+                    "executor_handle": "thread-source",
+                    "future_claim_hint": "ignored",
+                }
+            },
+            source_owner_id="thread-source",
+            source_node_id="source-node",
+            source_executor_handle="thread-source",
+        )
+        self.assertEqual(claim["generation"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

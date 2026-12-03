@@ -124,7 +124,7 @@ def build_worker_output_schema() -> dict[str, Any]:
 
 
 class _ControlTurnReceiptModel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
     schema_version: Literal["opl_control_turn_receipt.v1"] = ...
     root_objective_id: StrictStr | None
     status: Literal["completed", "dispatched", "waiting_user", "blocked", "noop"]

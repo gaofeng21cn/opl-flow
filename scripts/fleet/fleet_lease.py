@@ -53,7 +53,7 @@ def validate_role(value: Any, *, required: bool = False) -> str | None:
     return normalized
 
 class _AdmissionModel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
     checked_at: Any
     inventory_age_seconds: Annotated[StrictInt, Field(ge=0)]
     requirements: list[Annotated[StrictStr, Field(pattern=r"^[a-z0-9-]{1,40}$")]]
@@ -83,7 +83,7 @@ class _AdmissionModel(BaseModel):
 
 
 class _WorkerBindingModel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
     attempt_id: StrictStr
     objective_id: StrictStr
     owner_id: StrictStr
@@ -98,7 +98,7 @@ class _WorkerBindingModel(BaseModel):
 
 
 class _LeaseAuditEventModel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
     event: Literal["acquire", "renew", "release", "reap", "preempt"]
     at: Any
     node_id: StrictStr
@@ -121,7 +121,7 @@ class _LeaseAuditEventModel(BaseModel):
 
 
 class _LeaseModel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
     lease_id: Any
     generation: Annotated[StrictInt, Field(ge=1)]
     nonce: Annotated[StrictStr, Field(pattern=r"^[0-9a-f]{32}$")]
@@ -174,7 +174,7 @@ class _LeaseModel(BaseModel):
 
 
 def validate_admission(payload: Any) -> dict[str, Any]:
-    if not isinstance(payload, dict) or not ADMISSION_FIELDS.issubset(payload) or set(payload) - ADMISSION_FIELDS - ADMISSION_OPTIONAL_FIELDS:
+    if not isinstance(payload, dict) or not ADMISSION_FIELDS.issubset(payload):
         raise FleetError("lease admission fields are invalid")
     payload.setdefault("gpu_api", "any")
     payload.setdefault("min_gpu_memory_gb", 0)
@@ -184,7 +184,7 @@ def validate_admission(payload: Any) -> dict[str, Any]:
 
 
 def validate_lease(payload: dict[str, Any]) -> dict[str, Any]:
-    if not isinstance(payload, dict) or not LEASE_REQUIRED_FIELDS.issubset(payload) or set(payload) - LEASE_REQUIRED_FIELDS - LEASE_OPTIONAL_FIELDS:
+    if not isinstance(payload, dict) or not LEASE_REQUIRED_FIELDS.issubset(payload):
         raise FleetError("lease fields are invalid")
     payload.setdefault("dispatch_adapter", "lease-only")
     if "worker_binding" in payload and payload["worker_binding"] is None:
@@ -197,7 +197,7 @@ def validate_lease(payload: dict[str, Any]) -> dict[str, Any]:
 def validate_lease_store(payload: dict[str, Any]) -> dict[str, Any]:
     if (
         not isinstance(payload, dict)
-        or set(payload) != {"schema", "generation", "leases", "audit"}
+        or not {"schema", "generation", "leases", "audit"}.issubset(payload)
         or payload.get("schema") != "codex_fleet_leases.v2"
         or not isinstance(payload.get("generation"), int)
         or isinstance(payload.get("generation"), bool)

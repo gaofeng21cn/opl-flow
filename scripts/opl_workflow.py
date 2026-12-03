@@ -425,7 +425,11 @@ def init_ledger(root: Path, bd: str, prefix: str) -> dict[str, str]:
         raise WorkflowError(str(exc)) from exc
 
 
-def registry_items(registry_path: Path) -> Iterable[dict[str, str]]:
+def registry_items(
+    registry_path: Path,
+    *,
+    warnings: list[str] | None = None,
+) -> Iterable[dict[str, str]]:
     try:
         registry = json.loads(registry_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
@@ -435,21 +439,33 @@ def registry_items(registry_path: Path) -> Iterable[dict[str, str]]:
     for section, kind in REGISTRY_SECTIONS:
         entries = registry.get(section, [])
         if not isinstance(entries, list):
-            raise WorkflowError(f"Operations Registry {section} must be an array")
-        for entry in entries:
-            if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
-                raise WorkflowError(f"Operations Registry {section} entry lacks id")
+            if warnings is not None:
+                warnings.append(f"Operations Registry {section} must be an array; skipping section")
+            continue
+        for index, entry in enumerate(entries):
+            if not isinstance(entry, dict) or not isinstance(entry.get("id"), str) or not entry["id"].strip():
+                if warnings is not None:
+                    warnings.append(f"Operations Registry {section}[{index}] entry lacks string id; skipping")
+                continue
+            asset_id = entry["id"]
             maintenance = entry.get("maintenance")
             if maintenance is None:
                 continue
             if not isinstance(maintenance, dict):
-                raise WorkflowError(f"Operations Registry {section} entry has invalid maintenance")
+                if warnings is not None:
+                    warnings.append(
+                        f"Operations Registry {section} entry {asset_id!r} has invalid maintenance; skipping"
+                    )
+                continue
             review_on = maintenance.get("next_review_on")
             if review_on is None:
                 continue
             if not isinstance(review_on, str):
-                raise WorkflowError(f"Operations Registry {section} entry has invalid next_review_on")
-            asset_id = entry["id"]
+                if warnings is not None:
+                    warnings.append(
+                        f"Operations Registry {section} entry {asset_id!r} has invalid next_review_on; skipping"
+                    )
+                continue
             yield {
                 "asset_id": asset_id,
                 "kind": kind,
@@ -490,9 +506,10 @@ def reconcile_operations(
     dry_run: bool = False,
 ) -> dict[str, Any]:
     registry = (registry_path or root / "operations" / "registry.json").expanduser().resolve()
-    items = list(registry_items(registry))
+    warnings: list[str] = []
+    items = list(registry_items(registry, warnings=warnings))
     if not items:
-        return {
+        result: dict[str, Any] = {
             "schema": "opl_flow_operations_reconcile.v1",
             "instance": str(root),
             "registry": str(registry),
@@ -505,6 +522,9 @@ def reconcile_operations(
                 "unchanged": 0,
             },
         }
+        if warnings:
+            result["warnings"] = warnings
+        return result
     try:
         listed = opl_ledger.list_issues(root, bd, runner=run)
     except opl_ledger.LedgerError as exc:
@@ -565,7 +585,7 @@ def reconcile_operations(
                 due=item["review_on"],
                 parent=program_id,
             )
-    return {
+    result: dict[str, Any] = {
         "schema": "opl_flow_operations_reconcile.v1",
         "instance": str(root),
         "registry": str(registry),
@@ -578,6 +598,9 @@ def reconcile_operations(
             "unchanged": len(unchanged),
         },
     }
+    if warnings:
+        result["warnings"] = warnings
+    return result
 
 
 def supervisor_snapshot(root: Path, bd: str, git_arg: str | None = None) -> dict[str, Any]:
