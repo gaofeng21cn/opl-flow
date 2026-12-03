@@ -275,6 +275,7 @@ def dispatch_candidates(
         min_gpu_memory_gb=int(request.get("min_gpu_memory_gb", 0)),
         gpu_model=request.get("gpu_model"),
         leases=active_lease_map(),
+        include_drifted_always_on=False,
     )
     role = request.get("role")
     if role:
@@ -969,7 +970,7 @@ def _doctor_matches_run_requirements(
     )
     eligible = bool(
         (doctor.get("admission_ready") and doctor.get("ready_for_dispatch"))
-        or (policy_avail == "on_demand" and doctor.get("live_run_ready"))
+        or bool(doctor.get("live_run_ready"))
         or (allow_interactive and (doctor.get("live_run_ready_interactive") or interactive_fallback))
     )
     if not eligible:
@@ -1044,6 +1045,20 @@ def _summarize_run_argv(argv: list[str]) -> str:
     return joined if len(joined) <= 160 else joined[:159] + "…"
 
 
+def _sanitize_command_summary(summary: str) -> str:
+    """Redact credentials/secrets from an external command summary and bound length."""
+    cleaned = str(summary or "").strip()
+    if not cleaned:
+        return ""
+    try:
+        tokens = shlex.split(cleaned)
+    except ValueError:
+        tokens = cleaned.split()
+    if not tokens:
+        return ""
+    return _summarize_run_argv(tokens)
+
+
 def _duration_ms(started_at: str, finished_at: str) -> int:
     try:
         delta = parse_utc(finished_at) - parse_utc(started_at)
@@ -1099,6 +1114,62 @@ def _record_fleet_run_history(
     except (OSError, FleetError):
         # History recording must not mask a completed dispatch outcome.
         pass
+
+
+EXTERNAL_RUN_STATUSES = frozenset({"completed", "failed", "started", "unknown", "timed_out"})
+
+
+def record_external_run_history(
+    *,
+    executed_on: str,
+    status: str,
+    command_summary: str,
+    run_id: str | None = None,
+    source: str = "external",
+    cwd_label: str | None = None,
+    exit_code: int | None = None,
+    timed_out: bool = False,
+    started_at: str | None = None,
+    finished_at: str | None = None,
+    state_root: Path | None = None,
+) -> dict[str, Any]:
+    """Append a sanitized external execution record (e.g. Remote Compute MCP) to run history."""
+    controller_guard()
+    normalized_node = normalize_node_id(executed_on)
+    normalized_status = str(status or "").strip()
+    if normalized_status not in EXTERNAL_RUN_STATUSES:
+        raise FleetError(f"unsupported run-record status: {normalized_status}")
+    now_iso = utc_now().astimezone(dt.timezone.utc).isoformat()
+    resolved_started = str(started_at or now_iso)
+    resolved_finished = str(finished_at or resolved_started)
+    cleaned_source = re.sub(r"[^A-Za-z0-9._-]", "-", str(source or "external").strip())[:40] or "external"
+    cleaned_cwd = Path(os.path.expanduser(str(cwd_label))).name[:80] if cwd_label else None
+    record = {
+        "schema": "opl_fleet_run_record.v1",
+        "run_id": str(run_id or f"ext-{uuid.uuid4().hex[:8]}")[:64],
+        "dispatch_id": None,
+        "source": cleaned_source,
+        "status": normalized_status,
+        "executed_on": normalized_node,
+        "fallback": False,
+        "command_summary": _sanitize_command_summary(command_summary),
+        "cwd_label": cleaned_cwd or None,
+        "requires": [],
+        "prefer": [],
+        "score": None,
+        "started_at": resolved_started,
+        "finished_at": resolved_finished,
+        "duration_ms": _duration_ms(resolved_started, resolved_finished),
+        "exit_code": exit_code,
+        "timed_out": bool(timed_out or normalized_status == "timed_out"),
+        "skipped": [],
+    }
+    state_store.append_run_history_sqlite(
+        state_root or fleet_common.STATE_ROOT,
+        record,
+        error_cls=FleetError,
+    )
+    return record
 
 
 def fleet_run_pool(

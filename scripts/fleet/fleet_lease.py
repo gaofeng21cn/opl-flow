@@ -638,6 +638,7 @@ def score_node_candidate(
 
     availability_tier = {
         "online": 300,
+        "online_drifted": 240,
         "on_demand_stale": 180,
         "wakeable": 50,
     }.get(selection_status, 0)
@@ -707,6 +708,8 @@ def select_nodes(
     prefer: set[str] | None = None,
     include_wakeable: bool = False,
     include_on_demand_stale: bool = False,
+    include_drifted_always_on: bool = True,
+    allow_busy: bool = False,
     routes: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     selected = []
@@ -727,6 +730,13 @@ def select_nodes(
             and inventory_is_fresh(inventory, max_age_hours)
         ):
             selection_status = "online"
+        elif (
+            availability_policy == "always_on"
+            and include_drifted_always_on
+            and isinstance(inventory, dict)
+            and inventory_is_fresh(inventory, max_age_hours)
+        ):
+            selection_status = "online_drifted"
         elif availability_policy == "on_demand" and isinstance(inventory, dict):
             has_power = bool((route_map.get(entry["node_id"]) or {}).get("power_control"))
             if include_on_demand_stale:
@@ -736,6 +746,15 @@ def select_nodes(
             else:
                 continue
         else:
+            continue
+
+        inv_sched_gate = inventory.get("scheduling") or {}
+        if not allow_busy and (
+            inv_sched_gate.get("busy") is True
+            or inv_sched_gate.get("power_ok") is False
+            or inv_sched_gate.get("storage_ok") is False
+            or inv_sched_gate.get("thermal_ok") is False
+        ):
             continue
 
         if (

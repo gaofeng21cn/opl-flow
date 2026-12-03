@@ -116,6 +116,7 @@ from fleet.fleet_runner import (
 from fleet.fleet_dispatch import (
     validate_execution_requirements, read_execution_requirements, request_value, dispatch_adapter_from_args, dispatch_request, dispatch_candidates, dispatch_plan_payload, dispatch_lease,
     fleet_dispatch_plan, fleet_dispatch_acquire, fleet_dispatch_verify, validate_execution_argv, validate_execution_result, execute_ssh_session, validate_data_job_artifact_path, fetch_data_job_artifact, run_data_job, fleet_dispatch_execute, fleet_dispatch_release, fleet_run_pool,
+    record_external_run_history,
 )
 
 from fleet.fleet_attempts import (
@@ -136,7 +137,7 @@ from fleet.fleet_adapter import (
 
 from fleet.fleet_cli import (
     fleet_status, fleet_assets, fleet_nodes, fleet_select, fleet_doctor, fleet_data_job_run, fleet_lease_show, fleet_lease_acquire, fleet_lease_verify,
-    fleet_lease_renew, fleet_lease_release, fleet_lease_reap, fleet_power_command, fleet_run_command, fleet_runs_command, parse_args, main,
+    fleet_lease_renew, fleet_lease_release, fleet_lease_reap, fleet_power_command, fleet_run_command, fleet_run_record_command, fleet_runs_command, parse_args, main,
 )
 
 
