@@ -9,8 +9,8 @@
   - OPL App（`one-person-lab-app`）持有 Auto 默认模型唯一权威与桌面产品真值，仅在 Full 离线包构建期消费经 Framework 编译的 `opl_flow_capability_build_lock.v1`；
   - `app/opl-fleet-agent` 只做本机只读遥测与体检探针，不持有节点准入、租约或调度权；通用全家族包发布基础设施逐步归属 `opl-release` 与 `opl pack`；
   - OPL Flow 不拥有 consumer repo 的 `AGENTS.md`、项目事实或 Standard Agents 的领域 truth。
-- 目标架构、双层分工、迁移状态和安装说明留在 `README.md` 与 `docs/`，不得用根规则替代 contracts、source、tests 或 fresh readback。
-- 默认验证运行 `scripts/verify.sh`；涉及完整 payload 或插件 contract 时运行 `scripts/verify.sh full`。
+- `README.md` 与 `docs/` 持有架构和安装说明。以实际代码、调用方和验证结果为准。
+- 默认运行 `scripts/verify.sh core`，完整 Package 验证使用 `scripts/verify.sh full`。
 - 采用 Framework 的[工程限制必要性与作用范围政策](https://github.com/gaofeng21cn/one-person-lab/blob/main/docs/policies/engineering-boundary-policy.md)。保留或新增限制须证明具体可达故障，优先局部处理；旧代码、合同与测试不能单独证明收紧合理，不能以固定措辞、额外审批或发布门禁阻断普通开发和可逆操作。
 
 - GitHub 上自己新建的对外文本用英文书写：commit subject/body、PR 标题与正文、Issue、comment、Release 正文与 Release Notes。产品名、代码标识、路径、命令与原始引用除外。他人写的 Issue、PR 或 comment，无论对方用什么语言，回复沿用对方的语言；历史中已有的非英文 commit 保持原样。

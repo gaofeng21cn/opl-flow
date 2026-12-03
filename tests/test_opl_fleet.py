@@ -1614,7 +1614,7 @@ class CodexFleetTests(unittest.TestCase):
         payload = dispatchable_inventory("fictional-node")
         self.assertIs(fleet.validate_inventory(payload), payload)
         payload["remote_control"]["environment_id"] = "must-not-be-stored"
-        with self.assertRaisesRegex(Exception, "remote control status"):
+        with self.assertRaisesRegex(Exception, "forbidden identity field"):
             fleet.validate_inventory(payload)
 
     def test_wsl_remote_control_probe_validates_the_app_login_task(self) -> None:

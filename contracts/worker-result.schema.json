@@ -1,7 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "additionalProperties": false,
   "title": "Worker slice result for owner acceptance",
   "required": [
     "schema",
@@ -18,7 +17,6 @@
     },
     "binding": {
       "type": "object",
-      "additionalProperties": false,
       "required": [
         "attempt_id",
         "objective_id",
@@ -93,7 +91,6 @@
     },
     "budget_usage": {
       "type": "object",
-      "additionalProperties": false,
       "properties": {
         "elapsed_seconds": {
           "type": "number",

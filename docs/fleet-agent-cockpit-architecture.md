@@ -33,7 +33,8 @@ The Fleet Agent remains a native process. Its Capability Package contributes a
 discoverable, typed, read-only provider to the Framework Host; it does not move
 process startup, shutdown, updates, local state, or collection into Cordis. The
 provider ABI is `opl-fleet-agent.capabilities@1.0.0`, and its response shape is
-owned by `contracts/fleet-agent-provider.schema.json`.
+owned by `contracts/fleet-agent-provider.schema.json`. Core fields are validated
+and readers can ignore additive fields.
 
 | Provider read | Stable ref | Projection status |
 | --- | --- | --- |

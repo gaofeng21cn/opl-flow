@@ -261,6 +261,10 @@ class FleetInventoryTests(unittest.TestCase):
             "thermal_ok": True,
             "eligible": True,
         }
+        enriched["future_diagnostic"] = {"sample_count": 4}
+        enriched["remote_control"] = {
+            "startup_configured": True, "running": False, "future_state": "idle",
+        }
         self.assertEqual(inventory.validate_inventory(enriched), enriched)
 
     def test_versions_are_allowlisted_and_missing_tools_are_explicit(self) -> None:

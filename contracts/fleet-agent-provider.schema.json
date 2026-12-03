@@ -3,7 +3,6 @@
   "$id": "https://example.invalid/fleet-agent-provider.schema.json",
   "title": "OPL Fleet Agent read-only provider response",
   "type": "object",
-  "additionalProperties": false,
   "required": [
     "schema",
     "capability_abi",
@@ -21,7 +20,6 @@
     "schema": { "const": "opl_fleet_agent_provider.v1" },
     "capability_abi": {
       "type": "object",
-      "additionalProperties": false,
       "required": ["id", "version"],
       "properties": {
         "id": { "const": "opl-fleet-agent.capabilities" },
@@ -188,7 +186,6 @@
   "$defs": {
     "nativeCarrier": {
       "type": "object",
-      "additionalProperties": false,
       "required": ["kind", "availability", "status"],
       "properties": {
         "kind": { "const": "opl_fleet_agent_process" },
@@ -218,7 +215,6 @@
     },
     "freshness": {
       "type": "object",
-      "additionalProperties": false,
       "required": ["state", "last_observed_at", "last_known"],
       "properties": {
         "state": { "enum": ["fresh", "stale", "unavailable"] },
@@ -287,7 +283,6 @@
     },
     "nodeIdentity": {
       "type": "object",
-      "additionalProperties": false,
       "required": ["stable_node_id", "display_name", "platform", "agent_version"],
       "properties": {
         "stable_node_id": {
@@ -313,7 +308,6 @@
     },
     "telemetryPayload": {
       "type": "object",
-      "additionalProperties": false,
       "required": [
         "collection_status",
         "windows",
@@ -327,7 +321,6 @@
         "collection_status": { "enum": ["available", "degraded", "unavailable"] },
         "windows": {
           "type": "object",
-          "additionalProperties": false,
           "required": ["one_minute", "five_minutes"],
           "properties": {
             "one_minute": { "$ref": "#/$defs/oneMinuteRateWindow" },
@@ -357,7 +350,6 @@
     },
     "oneMinuteRateWindow": {
       "type": "object",
-      "additionalProperties": false,
       "required": ["window_seconds", "token_rate_per_second", "request_rate_per_minute"],
       "properties": {
         "window_seconds": { "const": 60 },
@@ -367,7 +359,6 @@
     },
     "fiveMinuteRateWindow": {
       "type": "object",
-      "additionalProperties": false,
       "required": ["window_seconds", "token_rate_per_second", "request_rate_per_minute"],
       "properties": {
         "window_seconds": { "const": 300 },
@@ -408,7 +399,6 @@
     },
     "doctorPayload": {
       "type": "object",
-      "additionalProperties": false,
       "required": ["doctor_state", "capability_currentness", "checks"],
       "properties": {
         "doctor_state": { "enum": ["healthy", "degraded", "failing", "unavailable", "unknown"] },
@@ -417,7 +407,6 @@
           "type": "array",
           "items": {
             "type": "object",
-            "additionalProperties": false,
             "required": ["check_id", "state"],
             "properties": {
               "check_id": {
