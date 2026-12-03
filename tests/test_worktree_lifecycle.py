@@ -3,7 +3,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import sqlite3
 import subprocess
 import tempfile
 import unittest
@@ -58,7 +57,7 @@ class WorktreeLifecycleTests(unittest.TestCase):
             owner="owner-1",
             execution_owner="owner-1",
             next_action="continue",
-            write_set=write_set or ["lane.txt"],
+            write_set=["lane.txt"] if write_set is None else write_set,
         )
 
     def commit_lane(self) -> None:
@@ -139,116 +138,6 @@ class WorktreeLifecycleTests(unittest.TestCase):
         self.assertEqual(arguments.expected_objective_id, "objective-1")
         self.assertEqual(arguments.new_owner, "owner-2")
 
-    def absorb_lane(self) -> None:
-        self.commit_lane()
-        worktree_lifecycle.checkpoint(self.ledger, worktree=self.lane, remote="origin")
-        git(self.repo, "merge", "--ff-only", "lane")
-        git(self.repo, "push", "origin", "main")
-
-    def shared_codegraph_holder(self) -> tuple[dict[str, object], Path]:
-        index_dir = self.lane / ".codegraph"
-        index_dir.mkdir(exist_ok=True)
-        database = index_dir / "codegraph.db"
-        connection = sqlite3.connect(database)
-        connection.execute("PRAGMA journal_mode = WAL")
-        connection.execute("CREATE TABLE symbols (name TEXT)")
-        connection.execute("INSERT INTO symbols VALUES ('safe')")
-        connection.commit()
-        connection.close()
-        shared_root = Path(self.temp.name) / "shared"
-        external_database = shared_root / ".codegraph" / "codegraph.db"
-        holder: dict[str, object] = {
-            "pid": os.getpid(),
-            "command": "node",
-            "process_command": (
-                "/opt/codegraph/node /opt/codegraph/lib/dist/bin/codegraph.js serve --mcp"
-            ),
-            "started_at": "Thu Jul 30 07:28:00 2026",
-            "files": [
-                {
-                    "fd": "15",
-                    "type": "REG",
-                    "device": hex(database.stat().st_dev),
-                    "inode": database.stat().st_ino,
-                    "path": str(database),
-                    "deleted": False,
-                }
-            ],
-            "codegraph_indexes": [
-                {
-                    "path": str(database),
-                    "device": hex(database.stat().st_dev),
-                    "inode": database.stat().st_ino,
-                },
-                {
-                    "path": str(external_database),
-                    "device": "0x1",
-                    "inode": 88,
-                },
-            ],
-        }
-        return holder, shared_root
-
-    def shared_holder_scans(
-        self,
-        holder: dict[str, object],
-        shared_root: Path,
-        *,
-        final_available: bool = True,
-        restarted: bool = False,
-        changed_inode: bool = False,
-    ) -> list[tuple[dict[str, list[dict[str, object]]], bool]]:
-        lane_holders = {str(self.lane.resolve()): [holder]}
-        external_holder = {
-            **holder,
-            "started_at": holder["started_at"],
-            "files": [
-                {
-                    "fd": "18",
-                    "type": "REG",
-                    "device": "0x1",
-                    "inode": 88,
-                    "path": str(shared_root / ".codegraph" / "codegraph.db"),
-                    "deleted": False,
-                }
-            ],
-            "codegraph_indexes": [
-                {
-                    **holder["codegraph_indexes"][1],
-                    "inode": 88,
-                }
-            ],
-        }
-        external_holders = {str(shared_root.resolve()): [external_holder]}
-        final_holder = {
-            **external_holder,
-            "started_at": (
-                "Thu Jul 30 07:29:00 2026"
-                if restarted
-                else holder["started_at"]
-            ),
-            "files": [
-                {
-                    **external_holder["files"][0],
-                    "inode": 89 if changed_inode else 88,
-                }
-            ],
-            "codegraph_indexes": [
-                {
-                    **holder["codegraph_indexes"][1],
-                    "inode": 89 if changed_inode else 88,
-                }
-            ],
-        }
-        final_holders = {str(shared_root.resolve()): [final_holder]}
-        return [
-            (lane_holders, True),
-            (lane_holders, True),
-            (external_holders, True),
-            (external_holders, True),
-            (final_holders if final_available else {}, final_available),
-        ]
-
     def test_register_allows_overlap_and_records_integration_evidence(self) -> None:
         first = self.register()
         git(
@@ -278,6 +167,153 @@ class WorktreeLifecycleTests(unittest.TestCase):
         self.assertEqual(second["integration_overlaps"][0]["paths"], ["lane.txt"])
         entries = json.loads(self.ledger.read_text())["entries"]
         self.assertEqual(len(entries), 2)
+
+    def test_register_allows_empty_write_set_and_cli_omitted_write_set(self) -> None:
+        receipt = self.register(write_set=[])
+        self.assertEqual(receipt["write_set"], [])
+
+        git(
+            self.repo,
+            "worktree",
+            "add",
+            "-b",
+            "other-lane",
+            str(self.other_lane),
+            "main",
+        )
+        completed = subprocess.run(
+            [
+                "python3",
+                "-B",
+                str(Path(worktree_lifecycle.__file__).resolve()),
+                "--ledger",
+                str(self.ledger),
+                "register",
+                "--repo-root",
+                str(self.repo),
+                "--worktree",
+                str(self.other_lane),
+                "--thread-id",
+                "thread-2",
+                "--objective-id",
+                "objective-2",
+                "--owner",
+                "owner-2",
+                "--next-action",
+                "continue",
+            ],
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        cli_receipt = json.loads(completed.stdout)
+        self.assertEqual(cli_receipt["write_set"], [])
+
+        for invalid in ("../escape", "/abs/path"):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(
+                worktree_lifecycle.LifecycleError,
+                "repository-relative",
+            ):
+                self.register(write_set=[invalid])
+
+    def test_register_force_reclaims_existing_lane_while_default_guards(self) -> None:
+        self.register()
+        git(
+            self.repo,
+            "worktree",
+            "add",
+            "-b",
+            "other-lane",
+            str(self.other_lane),
+            "main",
+        )
+        worktree_lifecycle.register(
+            self.ledger,
+            repo_root=self.repo,
+            worktree=self.other_lane,
+            thread_id="thread-2",
+            objective_id="objective-2",
+            owner="owner-2",
+            execution_owner="owner-2",
+            next_action="continue",
+            write_set=["lane.txt"],
+        )
+        before = self.ledger.read_bytes()
+
+        with self.assertRaisesRegex(
+            worktree_lifecycle.LifecycleError,
+            "already belongs to another receipt",
+        ):
+            worktree_lifecycle.register(
+                self.ledger,
+                repo_root=self.repo,
+                worktree=self.lane,
+                thread_id="thread-new",
+                objective_id="objective-new",
+                owner="owner-new",
+                execution_owner="owner-new",
+                next_action="take over lane",
+                write_set=["new.txt"],
+            )
+        self.assertEqual(self.ledger.read_bytes(), before)
+
+        reclaimed = worktree_lifecycle.register(
+            self.ledger,
+            repo_root=self.repo,
+            worktree=self.lane,
+            thread_id="thread-new",
+            objective_id="objective-new",
+            owner="owner-new",
+            execution_owner="executor-new",
+            next_action="take over lane",
+            write_set=["new.txt"],
+            force=True,
+        )
+        self.assertEqual(reclaimed["custody_thread_id"], "thread-new")
+        self.assertEqual(reclaimed["objective_ref"], "objective-new")
+        self.assertEqual(reclaimed["custody_owner"], "owner-new")
+        self.assertEqual(reclaimed["custody_executor"], "executor-new")
+        self.assertEqual(reclaimed["write_set"], ["new.txt"])
+
+        entries = json.loads(self.ledger.read_text())["entries"]
+        other = next(
+            item for item in entries if item["worktree"] == str(self.other_lane.resolve())
+        )
+        self.assertEqual(other["integration_overlaps"], [])
+
+        completed = subprocess.run(
+            [
+                "python3",
+                "-B",
+                str(Path(worktree_lifecycle.__file__).resolve()),
+                "--ledger",
+                str(self.ledger),
+                "register",
+                "--repo-root",
+                str(self.repo),
+                "--worktree",
+                str(self.lane),
+                "--thread-id",
+                "thread-cli",
+                "--objective-id",
+                "objective-cli",
+                "--owner",
+                "owner-cli",
+                "--next-action",
+                "reclaim via cli",
+                "--force",
+            ],
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        cli_reclaimed = json.loads(completed.stdout)
+        self.assertEqual(cli_reclaimed["custody_owner"], "owner-cli")
+        self.assertEqual(cli_reclaimed["write_set"], [])
 
     def test_checkpoint_pushes_exact_commit_and_tree(self) -> None:
         self.register()
@@ -374,6 +410,94 @@ class WorktreeLifecycleTests(unittest.TestCase):
             )
 
         self.assertEqual(self.ledger.read_bytes(), before)
+
+    def test_transfer_owner_allows_empty_reason_and_idempotent_noop(self) -> None:
+        self.register()
+        before = self.ledger.read_bytes()
+
+        unchanged = worktree_lifecycle.transfer_owner(
+            self.ledger,
+            repo_root=self.repo,
+            worktree=self.lane,
+            expected_thread_id="thread-1",
+            expected_objective_id="objective-1",
+            expected_owner="owner-1",
+            expected_execution_owner="owner-1",
+            new_thread_id="thread-1",
+            new_owner="owner-1",
+            new_execution_owner="owner-1",
+            next_action="continue",
+        )
+        self.assertNotIn("custody_transfers", unchanged)
+        self.assertEqual(self.ledger.read_bytes(), before)
+
+        updated = worktree_lifecycle.transfer_owner(
+            self.ledger,
+            repo_root=self.repo,
+            worktree=self.lane,
+            expected_thread_id="thread-1",
+            expected_objective_id="objective-1",
+            expected_owner="owner-1",
+            expected_execution_owner="owner-1",
+            new_thread_id="thread-1",
+            new_owner="owner-1",
+            new_execution_owner="owner-1",
+            next_action="updated next action",
+        )
+        self.assertEqual(updated["custody_next_action"], "updated next action")
+        self.assertNotIn("custody_transfers", updated)
+
+        with self.assertRaisesRegex(worktree_lifecycle.LifecycleError, "identity changed"):
+            worktree_lifecycle.transfer_owner(
+                self.ledger,
+                repo_root=self.repo,
+                worktree=self.lane,
+                expected_thread_id="thread-1",
+                expected_objective_id="objective-1",
+                expected_owner="stale-owner",
+                expected_execution_owner="owner-1",
+                new_thread_id="thread-1",
+                new_owner="stale-owner",
+                new_execution_owner="owner-1",
+                next_action="should fail",
+            )
+
+        completed = subprocess.run(
+            [
+                "python3",
+                "-B",
+                str(Path(worktree_lifecycle.__file__).resolve()),
+                "--ledger",
+                str(self.ledger),
+                "transfer-owner",
+                "--repo-root",
+                str(self.repo),
+                "--worktree",
+                str(self.lane),
+                "--expected-thread-id",
+                "thread-1",
+                "--expected-objective-id",
+                "objective-1",
+                "--expected-owner",
+                "owner-1",
+                "--expected-execution-owner",
+                "owner-1",
+                "--new-thread-id",
+                "thread-2",
+                "--new-owner",
+                "owner-2",
+                "--next-action",
+                "continue after optional reason",
+            ],
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        transferred = json.loads(completed.stdout)
+        self.assertEqual(transferred["custody_owner"], "owner-2")
+        self.assertEqual(transferred["custody_transfers"][0]["reason"], "")
 
     def test_amend_objective_preserves_source_custody_and_recovery(self) -> None:
         self.register()
@@ -571,45 +695,105 @@ class WorktreeLifecycleTests(unittest.TestCase):
                     )
                 self.assertEqual(self.ledger.read_bytes(), before)
 
-    def test_amend_objective_rejects_empty_reason_without_mutation(self) -> None:
+    def test_amend_objective_allows_empty_or_omitted_reason(self) -> None:
+        self.register()
+
+        receipt = worktree_lifecycle.amend_objective(
+            self.ledger,
+            repo_root=self.repo,
+            worktree=self.lane,
+            expected_thread_id="thread-1",
+            expected_objective_id="objective-1",
+            expected_owner="owner-1",
+            expected_execution_owner="owner-1",
+            new_objective_id="objective-current",
+            next_action="continue under current objective",
+            reason=" \t ",
+        )
+
+        self.assertEqual(receipt["objective_ref"], "objective-current")
+        self.assertEqual(receipt["objective_rebindings"][0]["reason"], "")
+
+        completed = subprocess.run(
+            [
+                "python3",
+                "-B",
+                str(Path(worktree_lifecycle.__file__).resolve()),
+                "--ledger",
+                str(self.ledger),
+                "amend-objective",
+                "--repo-root",
+                str(self.repo),
+                "--worktree",
+                str(self.lane),
+                "--expected-thread-id",
+                "thread-1",
+                "--expected-objective-id",
+                "objective-current",
+                "--expected-owner",
+                "owner-1",
+                "--expected-execution-owner",
+                "owner-1",
+                "--new-objective-id",
+                "objective-next",
+                "--next-action",
+                "continue objective next",
+            ],
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        cli_receipt = json.loads(completed.stdout)
+        self.assertEqual(cli_receipt["objective_ref"], "objective-next")
+        self.assertEqual(cli_receipt["objective_rebindings"][1]["reason"], "")
+
+    def test_amend_objective_idempotent_noop_updates_next_action(self) -> None:
         self.register()
         before = self.ledger.read_bytes()
 
-        with self.assertRaisesRegex(worktree_lifecycle.LifecycleError, "reason"):
-            worktree_lifecycle.amend_objective(
-                self.ledger,
-                repo_root=self.repo,
-                worktree=self.lane,
-                expected_thread_id="thread-1",
-                expected_objective_id="objective-1",
-                expected_owner="owner-1",
-                expected_execution_owner="owner-1",
-                new_objective_id="objective-current",
-                next_action="continue under current objective",
-                reason=" \t ",
-            )
-
+        unchanged = worktree_lifecycle.amend_objective(
+            self.ledger,
+            repo_root=self.repo,
+            worktree=self.lane,
+            expected_thread_id="thread-1",
+            expected_objective_id="objective-1",
+            expected_owner="owner-1",
+            expected_execution_owner="owner-1",
+            new_objective_id="objective-1",
+            next_action="continue",
+        )
+        self.assertNotIn("objective_rebindings", unchanged)
         self.assertEqual(self.ledger.read_bytes(), before)
 
-    def test_amend_objective_rejects_same_objective_without_mutation(self) -> None:
-        self.register()
-        before = self.ledger.read_bytes()
+        updated = worktree_lifecycle.amend_objective(
+            self.ledger,
+            repo_root=self.repo,
+            worktree=self.lane,
+            expected_thread_id="thread-1",
+            expected_objective_id="objective-1",
+            expected_owner="owner-1",
+            expected_execution_owner="owner-1",
+            new_objective_id="objective-1",
+            next_action="continue under updated next action",
+        )
+        self.assertEqual(updated["objective_ref"], "objective-1")
+        self.assertEqual(updated["custody_next_action"], "continue under updated next action")
+        self.assertNotIn("objective_rebindings", updated)
 
-        with self.assertRaisesRegex(worktree_lifecycle.LifecycleError, "must change"):
+        with self.assertRaisesRegex(worktree_lifecycle.LifecycleError, "identity changed"):
             worktree_lifecycle.amend_objective(
                 self.ledger,
                 repo_root=self.repo,
                 worktree=self.lane,
                 expected_thread_id="thread-1",
                 expected_objective_id="objective-1",
-                expected_owner="owner-1",
+                expected_owner="stale-owner",
                 expected_execution_owner="owner-1",
                 new_objective_id="objective-1",
-                next_action="continue under current objective",
-                reason="user replaced the objective",
+                next_action="should fail",
             )
-
-        self.assertEqual(self.ledger.read_bytes(), before)
 
     def test_amend_objective_rejects_invalid_history_without_mutation(self) -> None:
         self.register()
@@ -977,153 +1161,30 @@ class WorktreeLifecycleTests(unittest.TestCase):
         self.assertEqual(entries[0]["worktree"], str(self.other_lane.resolve()))
         self.assertEqual(entries[0]["integration_overlaps"], [])
 
-    def test_close_detaches_shared_codegraph_index_and_preserves_service(self) -> None:
+    def test_close_refuses_active_holder(self) -> None:
         self.register()
-        self.absorb_lane()
-        holder, shared_root = self.shared_codegraph_holder()
-        scans = self.shared_holder_scans(holder, shared_root)
+        self.commit_lane()
+        worktree_lifecycle.checkpoint(self.ledger, worktree=self.lane, remote="origin")
+        git(self.repo, "merge", "--ff-only", "lane")
+        git(self.repo, "push", "origin", "main")
 
-        with patch.object(
-            worktree_lifecycle.worktree_fleet_audit,
-            "scan_holders",
-            side_effect=scans,
-        ) as scan_mock:
-            result = worktree_lifecycle.close(
-                self.ledger,
-                worktree=self.lane,
-            )
-
-        self.assertTrue(result["closed"])
-        self.assertEqual(scan_mock.call_count, 5)
-        self.assertFalse(self.lane.exists())
-        self.assertEqual(
-            result["index_detach"]["protocol"],
-            "atomic_migrate_wal_checkpoint_unlink",
-        )
-        self.assertEqual(result["index_detach"]["wal_checkpoint"][0], 0)
-        self.assertTrue(result["index_detach"]["target_holders_absent"])
-        self.assertTrue(result["index_detach"]["external_indexes_preserved"])
-        common_dir = Path(
-            git(self.repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
-        )
-        self.assertEqual(
-            list(common_dir.glob("opl-flow-codegraph-detach-*")),
-            [],
-        )
-
-    def test_close_restores_index_when_quiescence_cannot_be_proven(self) -> None:
-        self.register()
-        self.absorb_lane()
-        holder, shared_root = self.shared_codegraph_holder()
-        scans = self.shared_holder_scans(holder, shared_root)[:2]
-
-        with (
-            patch.object(
-                worktree_lifecycle.worktree_fleet_audit,
-                "scan_holders",
-                side_effect=scans,
-            ),
-            patch.object(
-                worktree_lifecycle,
-                "checkpoint_codegraph_index",
-                side_effect=worktree_lifecycle.LifecycleError("checkpoint busy"),
-            ),
-            self.assertRaisesRegex(worktree_lifecycle.LifecycleError, "checkpoint busy"),
+        with self.assertRaisesRegex(
+            worktree_lifecycle.LifecycleError,
+            "holder_exit_required",
         ):
             worktree_lifecycle.close(
                 self.ledger,
                 worktree=self.lane,
+                holders={
+                    str(self.lane.resolve()): [
+                        {"pid": 123, "command": "node"},
+                    ]
+                },
+                holder_scan_available=True,
             )
 
-        self.assertTrue((self.lane / ".codegraph" / "codegraph.db").is_file())
         self.assertTrue(self.lane.exists())
         self.assertEqual(json.loads(self.ledger.read_text())["entries"][0]["status"], "ACTIVE")
-        common_dir = Path(
-            git(self.repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
-        )
-        self.assertEqual(
-            list(common_dir.glob("opl-flow-codegraph-detach-*")),
-            [],
-        )
-
-    def test_close_restores_index_when_final_lsof_proof_is_unavailable(self) -> None:
-        self.register()
-        self.absorb_lane()
-        holder, shared_root = self.shared_codegraph_holder()
-        scans = self.shared_holder_scans(
-            holder,
-            shared_root,
-            final_available=False,
-        )
-
-        with (
-            patch.object(
-                worktree_lifecycle.worktree_fleet_audit,
-                "scan_holders",
-                side_effect=scans,
-            ),
-            self.assertRaisesRegex(
-                worktree_lifecycle.LifecycleError,
-                "backup is preserved",
-            ),
-        ):
-            worktree_lifecycle.close(self.ledger, worktree=self.lane)
-
-        self.assertTrue((self.lane / ".codegraph" / "codegraph.db").is_file())
-        self.assertTrue(self.lane.exists())
-        self.assertEqual(json.loads(self.ledger.read_text())["entries"][0]["status"], "ACTIVE")
-
-    def test_close_restores_index_when_codegraph_pid_identity_restarts(self) -> None:
-        self.register()
-        self.absorb_lane()
-        holder, shared_root = self.shared_codegraph_holder()
-        scans = self.shared_holder_scans(
-            holder,
-            shared_root,
-            restarted=True,
-        )
-
-        with (
-            patch.object(
-                worktree_lifecycle.worktree_fleet_audit,
-                "scan_holders",
-                side_effect=scans,
-            ),
-            self.assertRaisesRegex(
-                worktree_lifecycle.LifecycleError,
-                "service or non-target index identity changed",
-            ),
-        ):
-            worktree_lifecycle.close(self.ledger, worktree=self.lane)
-
-        self.assertTrue((self.lane / ".codegraph" / "codegraph.db").is_file())
-        self.assertTrue(self.lane.exists())
-
-    def test_close_restores_index_when_shared_db_inode_changes(self) -> None:
-        self.register()
-        self.absorb_lane()
-        holder, shared_root = self.shared_codegraph_holder()
-        scans = self.shared_holder_scans(
-            holder,
-            shared_root,
-            changed_inode=True,
-        )
-
-        with (
-            patch.object(
-                worktree_lifecycle.worktree_fleet_audit,
-                "scan_holders",
-                side_effect=scans,
-            ),
-            self.assertRaisesRegex(
-                worktree_lifecycle.LifecycleError,
-                "service or non-target index identity changed",
-            ),
-        ):
-            worktree_lifecycle.close(self.ledger, worktree=self.lane)
-
-        self.assertTrue((self.lane / ".codegraph" / "codegraph.db").is_file())
-        self.assertTrue(self.lane.exists())
 
     def test_close_preserves_unrelated_dirty_and_behind_canonical_checkout(self) -> None:
         self.register()

@@ -7,7 +7,6 @@ import argparse
 from copy import deepcopy
 import json
 import os
-import shlex
 import subprocess
 import time
 from pathlib import Path
@@ -52,11 +51,6 @@ TRANSIENT_REMOTE_PROBE_ERRORS = (
     "the remote end hung up unexpectedly",
     "tls handshake timeout",
 )
-CODEGRAPH_INDEX_FILENAMES = {
-    "codegraph.db",
-    "codegraph.db-wal",
-    "codegraph.db-shm",
-}
 
 
 class FleetAuditError(RuntimeError):
@@ -131,9 +125,12 @@ def normalize_custody_record(value: Any, *, legacy: bool) -> dict[str, Any]:
     for old, new in CUSTODY_FIELDS.items():
         if old not in result:
             continue
-        if not legacy or new in result:
-            raise FleetAuditError(f"ambiguous custody field: {old}/{new}")
-        result[new] = result.pop(old)
+        if new in result:
+            result.pop(old)
+        elif legacy:
+            result[new] = result.pop(old)
+        else:
+            raise FleetAuditError(f"legacy custody field is not allowed in v2 record: {old}")
     for collection in ("integration_overlaps", "custody_transfers", "objective_rebindings"):
         if collection not in result:
             continue
@@ -289,38 +286,6 @@ def probe_path_exists(path: Path) -> tuple[bool | None, str | None]:
         return None, f"{type(exc).__name__}: {exc}"
 
 
-def codegraph_index_identities(files: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    identities: dict[tuple[str, str | None, int | None], dict[str, Any]] = {}
-    for item in files:
-        path = Path(str(item.get("path", "")))
-        if (
-            item.get("type") != "REG"
-            or item.get("deleted") is not False
-            or item.get("path_resolution_error")
-            or item.get("path_probe_error")
-            or item.get("path_exists") is False
-            or path.name != "codegraph.db"
-            or path.parent.name != ".codegraph"
-        ):
-            continue
-        identity = {
-            "path": str(path),
-            "device": item.get("device"),
-            "inode": item.get("inode"),
-        }
-        identities[(identity["path"], identity["device"], identity["inode"])] = identity
-    return sorted(identities.values(), key=lambda item: item["path"])
-
-
-def same_device(raw_device: object, device: int) -> bool:
-    if not isinstance(raw_device, str):
-        return False
-    try:
-        return int(raw_device, 0) == device
-    except ValueError:
-        return False
-
-
 def scan_holders(
     worktree_paths: list[Path],
 ) -> tuple[dict[str, list[dict[str, Any]]], bool]:
@@ -410,7 +375,6 @@ def scan_holders(
         if not matched:
             continue
         started_at, full_command = process_identity(pid)
-        indexes = codegraph_index_identities(item["files"])
         for worktree_key, files in matched.items():
             holders.setdefault(worktree_key, []).append(
                 {
@@ -419,50 +383,11 @@ def scan_holders(
                     "process_command": full_command,
                     "started_at": started_at,
                     "files": files,
-                    "codegraph_indexes": indexes,
                 }
             )
     for items in holders.values():
         items.sort(key=lambda item: item["pid"])
     return holders, True
-
-
-def is_codegraph_mcp_command(command: object) -> bool:
-    if not isinstance(command, str) or not command.strip():
-        return False
-    try:
-        tokens = shlex.split(command)
-    except ValueError:
-        return False
-    for index, token in enumerate(tokens):
-        if Path(token).name != "codegraph.js":
-            continue
-        arguments = tokens[index + 1 :]
-        if arguments[:2] != ["serve", "--mcp"]:
-            return False
-
-        seen: set[str] = set()
-        cursor = 2
-        while cursor < len(arguments):
-            option = arguments[cursor]
-            if option == "--no-watch":
-                if option in seen:
-                    return False
-                seen.add(option)
-                cursor += 1
-                continue
-            if option == "--path":
-                if option in seen or cursor + 1 >= len(arguments):
-                    return False
-                path_value = arguments[cursor + 1]
-                if not path_value.strip() or path_value.startswith("--"):
-                    return False
-                seen.add(option)
-                cursor += 2
-                continue
-            return False
-        return True
-    return False
 
 
 def classify_cleanup_holders(
@@ -473,8 +398,6 @@ def classify_cleanup_holders(
         return {"kind": "none", "pids": [], "issues": []}
 
     lane = worktree.resolve()
-    target_index = (lane / ".codegraph" / "codegraph.db").resolve(strict=False)
-    target_stat = target_index.stat() if target_index.is_file() else None
     issues: list[str] = []
     pids: list[int] = []
     for holder in holders:
@@ -483,14 +406,10 @@ def classify_cleanup_holders(
             issues.append("holder PID is unavailable")
             continue
         pids.append(pid)
-        if not holder.get("started_at") or not is_codegraph_mcp_command(
-            holder.get("process_command")
-        ):
-            issues.append(f"PID {pid} is not a proven CodeGraph MCP process")
 
         files = holder.get("files")
         if not isinstance(files, list) or not files:
-            issues.append(f"PID {pid} has no exact target FD evidence")
+            issues.append(f"PID {pid} holds active worktree")
             continue
         for opened_file in files:
             resolution_error = opened_file.get("path_resolution_error")
@@ -518,43 +437,12 @@ def classify_cleanup_holders(
                     f"PID {pid} holds vanished target FD {relative.as_posix()}"
                 )
                 continue
-            if (
-                len(relative.parts) != 2
-                or relative.parts[0] != ".codegraph"
-                or relative.parts[1] not in CODEGRAPH_INDEX_FILENAMES
-                or opened_file.get("type") != "REG"
-                or opened_file.get("deleted") is not False
-            ):
-                issues.append(
-                    f"PID {pid} holds non-detachable target FD {relative.as_posix()}"
-                )
-
-        indexes = holder.get("codegraph_indexes")
-        if not isinstance(indexes, list):
-            indexes = []
-        matching_target = [
-            item
-            for item in indexes
-            if Path(str(item.get("path", ""))).resolve(strict=False) == target_index
-            and target_stat is not None
-            and same_device(item.get("device"), target_stat.st_dev)
-            and item.get("inode") == target_stat.st_ino
-        ]
-        if not matching_target:
-            issues.append(f"PID {pid} target index inode is not proven")
-        external_indexes = [
-            item
-            for item in indexes
-            if Path(str(item.get("path", ""))).resolve(strict=False) != target_index
-            and not str(Path(str(item.get("path", ""))).resolve(strict=False)).startswith(
-                f"{lane}{os.sep}"
+            issues.append(
+                f"PID {pid} holds active target FD {relative.as_posix()}"
             )
-        ]
-        if not external_indexes:
-            issues.append(f"PID {pid} is not proven to serve another CodeGraph index")
 
     return {
-        "kind": "shared_codegraph_index_only" if not issues else "blocking",
+        "kind": "blocking",
         "pids": sorted(set(pids)),
         "issues": sorted(set(issues)),
     }
@@ -735,9 +623,7 @@ def audit_repo(
         if active:
             action = "retain_active"
         elif absorption.get("cleanup_allowed"):
-            if holder_classification["kind"] == "shared_codegraph_index_only":
-                action = "index_detach_ready"
-            elif path_holders:
+            if path_holders:
                 action = "holder_exit_required"
             elif not holder_scan_available:
                 action = "holder_proof_required"
@@ -850,9 +736,6 @@ def audit_repo(
             "worktree_count": len(lanes),
             "active_owned": sum(lane["action"] == "retain_active" for lane in lanes),
             "cleanup_ready": sum(lane["action"] == "cleanup_ready" for lane in lanes),
-            "index_detach_ready": sum(
-                lane["action"] == "index_detach_ready" for lane in lanes
-            ),
             "recovery_owner_required": sum(
                 lane["action"] == "recovery_owner_required" for lane in lanes
             ),

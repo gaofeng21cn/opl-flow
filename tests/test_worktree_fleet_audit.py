@@ -75,64 +75,6 @@ class WorktreeFleetAuditTests(unittest.TestCase):
             holder_scan_available=True,
         )
 
-    def shared_codegraph_holder(
-        self,
-        *,
-        source_fd: bool = False,
-        exclusive: bool = False,
-        deleted: bool = False,
-    ) -> dict[str, object]:
-        index_dir = self.lane / ".codegraph"
-        index_dir.mkdir(exist_ok=True)
-        database = index_dir / "codegraph.db"
-        database.write_bytes(b"index")
-        files: list[dict[str, object]] = [
-            {
-                "fd": "15",
-                "type": "REG",
-                "device": hex(database.stat().st_dev),
-                "inode": database.stat().st_ino,
-                "path": str(database),
-                "deleted": deleted,
-            }
-        ]
-        if source_fd:
-            files.append(
-                {
-                    "fd": "18",
-                    "type": "REG",
-                    "device": "0x1",
-                    "inode": 77,
-                    "path": str(self.lane / "base.txt"),
-                    "deleted": False,
-                }
-            )
-        indexes: list[dict[str, object]] = [
-            {
-                "path": str(database),
-                "device": hex(database.stat().st_dev),
-                "inode": database.stat().st_ino,
-            }
-        ]
-        if not exclusive:
-            indexes.append(
-                {
-                    "path": str(Path(self.temp.name) / "shared/.codegraph/codegraph.db"),
-                    "device": "0x1",
-                    "inode": 88,
-                }
-            )
-        return {
-            "pid": 123,
-            "command": "node",
-            "process_command": (
-                "/opt/codegraph/node /opt/codegraph/lib/dist/bin/codegraph.js serve --mcp"
-            ),
-            "started_at": "Thu Jul 30 07:28:00 2026",
-            "files": files,
-            "codegraph_indexes": indexes,
-        }
-
     def scan_lsof(
         self,
         stdout: str,
@@ -317,71 +259,28 @@ class WorktreeFleetAuditTests(unittest.TestCase):
 
         self.assertEqual(lane["action"], "holder_exit_required")
 
-    def test_shared_codegraph_index_only_holder_is_detach_ready(self) -> None:
+    def test_any_active_fd_holder_blocks_cleanup_without_special_case(self) -> None:
         self.commit_lane()
         git(self.repo, "merge", "--ff-only", "lane")
         git(self.repo, "push", "origin", "main")
-        holders = {
-            str(self.lane.resolve()): [self.shared_codegraph_holder()]
-        }
-
-        result = self.audit(holders=holders)
-        lane = result["repos"][0]["worktrees"][0]
-
-        self.assertEqual(lane["action"], "index_detach_ready")
-        self.assertEqual(
-            lane["holder_classification"]["kind"],
-            "shared_codegraph_index_only",
-        )
-
-    def test_codegraph_mcp_command_accepts_supported_path_grammar(self) -> None:
-        prefix = "/opt/codegraph/node /opt/codegraph/lib/dist/bin/codegraph.js serve --mcp"
-        supported = (
-            prefix,
-            f"{prefix} --path {self.lane}",
-            f"{prefix} --no-watch --path {self.lane}",
-            f"{prefix} --path {self.lane} --no-watch",
-        )
-
-        for command in supported:
-            with self.subTest(command=command):
-                self.assertTrue(worktree_fleet_audit.is_codegraph_mcp_command(command))
-
-    def test_codegraph_mcp_command_rejects_ambiguous_or_extra_arguments(self) -> None:
-        prefix = "/opt/codegraph/node /opt/codegraph/lib/dist/bin/codegraph.js serve --mcp"
-        unsupported = (
-            f"{prefix} --path",
-            f"{prefix} --path ''",
-            f"{prefix} --path --no-watch",
-            f"{prefix} --path {self.lane} --path {self.repo}",
-            f"{prefix} --no-watch --no-watch",
-            f"{prefix} --watch",
-            f"{prefix} {self.lane}",
-        )
-
-        for command in unsupported:
-            with self.subTest(command=command):
-                self.assertFalse(worktree_fleet_audit.is_codegraph_mcp_command(command))
-
-    def test_shared_codegraph_holder_with_path_is_detach_ready(self) -> None:
-        holder = self.shared_codegraph_holder()
-        holder["process_command"] = f"{holder['process_command']} --path {self.lane}"
-
-        classification = worktree_fleet_audit.classify_cleanup_holders(
-            self.lane,
-            [holder],
-        )
-
-        self.assertEqual(classification["kind"], "shared_codegraph_index_only")
-        self.assertEqual(classification["issues"], [])
-
-    def test_codegraph_process_with_source_fd_still_blocks_cleanup(self) -> None:
-        self.commit_lane()
-        git(self.repo, "merge", "--ff-only", "lane")
-        git(self.repo, "push", "origin", "main")
+        target_file = self.lane / "base.txt"
         holders = {
             str(self.lane.resolve()): [
-                self.shared_codegraph_holder(source_fd=True)
+                {
+                    "pid": 123,
+                    "command": "node",
+                    "process_command": "/usr/local/bin/node worker.js",
+                    "started_at": "Thu Jul 30 07:28:00 2026",
+                    "files": [
+                        {
+                            "fd": "15",
+                            "type": "REG",
+                            "path": str(target_file),
+                            "path_exists": True,
+                            "deleted": False,
+                        }
+                    ],
+                }
             ]
         }
 
@@ -391,46 +290,8 @@ class WorktreeFleetAuditTests(unittest.TestCase):
         self.assertEqual(lane["action"], "holder_exit_required")
         self.assertEqual(lane["holder_classification"]["kind"], "blocking")
         self.assertIn(
-            "PID 123 holds non-detachable target FD base.txt",
+            "PID 123 holds active target FD base.txt",
             lane["holder_classification"]["issues"],
-        )
-
-    def test_exclusive_codegraph_holder_is_not_treated_as_shared(self) -> None:
-        classification = worktree_fleet_audit.classify_cleanup_holders(
-            self.lane,
-            [self.shared_codegraph_holder(exclusive=True)],
-        )
-
-        self.assertEqual(classification["kind"], "blocking")
-        self.assertIn(
-            "PID 123 is not proven to serve another CodeGraph index",
-            classification["issues"],
-        )
-
-    def test_deleted_codegraph_inode_is_not_detachable(self) -> None:
-        classification = worktree_fleet_audit.classify_cleanup_holders(
-            self.lane,
-            [self.shared_codegraph_holder(deleted=True)],
-        )
-
-        self.assertEqual(classification["kind"], "blocking")
-        self.assertIn(
-            "PID 123 holds non-detachable target FD .codegraph/codegraph.db",
-            classification["issues"],
-        )
-
-    def test_codegraph_inode_without_link_count_proof_is_not_detachable(self) -> None:
-        holder = self.shared_codegraph_holder()
-        holder["files"][0]["deleted"] = None
-        classification = worktree_fleet_audit.classify_cleanup_holders(
-            self.lane,
-            [holder],
-        )
-
-        self.assertEqual(classification["kind"], "blocking")
-        self.assertIn(
-            "PID 123 holds non-detachable target FD .codegraph/codegraph.db",
-            classification["issues"],
         )
 
     def test_scan_holders_fails_closed_when_lsof_is_unavailable(self) -> None:
@@ -728,6 +589,7 @@ class WorktreeFleetAuditTests(unittest.TestCase):
         self.assertEqual([item["pid"] for item in lane_holders], [101, 102, 103, 104])
         deleted_holder = lane_holders[0]
         self.assertEqual(deleted_holder["command"], "codegraph")
+        self.assertNotIn("codegraph_indexes", deleted_holder)
         self.assertTrue(deleted_holder["files"][0]["deleted"])
         self.assertEqual(deleted_holder["files"][0]["link_count"], 0)
         self.assertFalse(deleted_holder["files"][0]["path_exists"])
@@ -797,11 +659,36 @@ class WorktreeFleetAuditTests(unittest.TestCase):
         self.assertEqual(result["objective_ref"], "objective-1")
         self.assertNotIn("ownership_transfers", result)
 
-    def test_custody_reader_rejects_ambiguous_or_task_authority_fields(self) -> None:
+    def test_custody_reader_prefers_canonical_fields_and_rejects_task_authority(self) -> None:
         entry = next(iter(self.active_receipt().values()))
+        entry_with_legacy = {
+            **entry,
+            "owner": "conflicting-owner",
+            "objective_id": "conflicting-objective",
+            "custody_transfers": [
+                {
+                    "recorded_at": "2026-07-30T00:00:00Z",
+                    "reason": "handoff",
+                    "from": {"custody_owner": "old-custodian", "owner": "stale-alias"},
+                    "to": {"custody_owner": "owner-1", "owner": "stale-alias"},
+                }
+            ],
+        }
         for legacy in (False, True):
-            with self.subTest(legacy=legacy), self.assertRaisesRegex(worktree_fleet_audit.FleetAuditError, "ambiguous custody"):
-                worktree_fleet_audit.normalize_custody_record({**entry, "owner": "conflicting-owner"}, legacy=legacy)
+            with self.subTest(legacy=legacy):
+                normalized = worktree_fleet_audit.normalize_custody_record(
+                    entry_with_legacy,
+                    legacy=legacy,
+                )
+                self.assertEqual(normalized["custody_owner"], "owner-1")
+                self.assertEqual(normalized["objective_ref"], "objective-1")
+                self.assertNotIn("owner", normalized)
+                self.assertNotIn("objective_id", normalized)
+                self.assertEqual(
+                    normalized["custody_transfers"][0]["from"]["custody_owner"],
+                    "old-custodian",
+                )
+                self.assertNotIn("owner", normalized["custody_transfers"][0]["from"])
         payload = {
             "schema": worktree_fleet_audit.LEDGER_SCHEMA,
             "authority": "task_ledger", "machine": "test",
