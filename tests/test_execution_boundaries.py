@@ -236,7 +236,7 @@ class ExecutionBoundaryTests(unittest.TestCase):
 
         result = {
             'schema': 'opl_worker_result.v1',
-            'binding': execution.handoff_binding(rich),
+            'binding': {**execution.handoff_binding(rich), 'future_binding_field': 1},
             'outcome': 'completed',
             'artifact_refs': ['git:example/project@def'],
             'checkpoint_refs': [],

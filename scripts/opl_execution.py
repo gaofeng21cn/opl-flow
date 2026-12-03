@@ -274,7 +274,8 @@ def validate_result(value: Any, handoff: Any) -> dict[str, Any]:
     expected = handoff_binding(handoff)
     if not isinstance(value, dict):
         raise ExecutionError("worker result schema or fields are invalid")
-    if value.get("binding") != expected:
+    binding = value.get("binding")
+    if not isinstance(binding, dict) or any(binding.get(key) != item for key, item in expected.items()):
         raise ExecutionError("worker result does not match the handoff")
     runtime.validate_model(_WorkerResultModel, value, error_cls=ExecutionError)
     return deepcopy(value)

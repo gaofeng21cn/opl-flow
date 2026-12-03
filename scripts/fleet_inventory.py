@@ -27,7 +27,6 @@ INVENTORY_REQUIRED_FIELDS = {
     "software",
     "specialized_software",
 }
-INVENTORY_OPTIONAL_FIELDS = {"capabilities", "scheduling", "remote_control"}
 NODE_ID_PATTERN = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 SENSITIVE_TEXT = (
     re.compile(r"/Users/[^/\s]+"),
@@ -821,12 +820,8 @@ def collect_inventory(
 
 
 def validate_inventory(payload: dict[str, Any]) -> dict[str, Any]:
-    fields = set(payload)
-    if (
-        not INVENTORY_REQUIRED_FIELDS.issubset(fields)
-        or fields - INVENTORY_REQUIRED_FIELDS - INVENTORY_OPTIONAL_FIELDS
-    ):
-        raise InventoryError("inventory fields are not allowed")
+    if not isinstance(payload, dict) or not INVENTORY_REQUIRED_FIELDS.issubset(payload):
+        raise InventoryError("inventory is missing required fields")
     if payload.get("schema") != "codex_fleet_inventory.v1":
         raise InventoryError("unsupported inventory")
     node_id = str(payload.get("node_id", ""))
@@ -841,11 +836,11 @@ def validate_inventory(payload: dict[str, Any]) -> dict[str, Any]:
     remote_control = payload.get("remote_control")
     if remote_control is not None and (
         not isinstance(remote_control, dict)
-        or set(remote_control) != {"startup_configured", "running"}
-        or any(not isinstance(value, bool) for value in remote_control.values())
+        or not {"startup_configured", "running"}.issubset(remote_control)
+        or any(not isinstance(remote_control[key], bool) for key in ("startup_configured", "running"))
     ):
         raise InventoryError("inventory remote control status is invalid")
-    forbidden_keys = {"serial", "serial_number", "ip", "ip_address", "mac_address"}
+    forbidden_keys = {"serial", "serial_number", "ip", "ip_address", "mac_address", "environment_id"}
 
     def inspect(value: Any, depth: int = 0) -> None:
         if depth > 8:
