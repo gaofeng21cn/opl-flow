@@ -16,10 +16,10 @@
   <img src="assets/branding/opl-flow-coordination.png" alt="OPL Flow 由 Router 接收目标与事件，交给 Worker 形成成果；Ledger 保存持续工作的进展，Fleet 按需提供执行支持" width="100%" />
 </p>
 
-OPL Flow 帮助 **Codex、AntiGravity 与 OPL DSH** 协同工作——既能在单机共享工作区里防止多个对话同时改动同一份代码而互相撞车，也能让跨天、跨工具、跨机器的长周期目标始终不丢上下文。它采用**单仓双层**架构交付（详见[架构愿景与跨仓边界](docs/architecture-vision.md)），你可以先轻量上手，再按需开启完整能力：
+OPL Flow 帮助 **Codex 与 AntiGravity** 协同工作——既能在单机共享工作区里防止多个对话同时改动同一份代码而互相撞车，也能让跨天、跨工具、跨机器的长周期目标始终不丢上下文。它采用**单仓双层**架构交付（详见[架构愿景与跨仓边界](docs/architecture-vision.md)），你可以先轻量上手，再按需开启完整能力：
 
 - **Layer 1 · 轻量基线层（零后台进程）**：可跨工具携带的个人偏好指令（`AGENTS.md` / `TASTE.md`）、三枚按需展开的工作流 Skill（`$opl-flow`、`$software-development`、`$manage-codex-tasks`）、能力守则与可选 AntiGravity 基线模板——无需启动常驻服务或建立私有账本即可开箱使用。
-- **Layer 2 · 持久追踪与多机协同层（按需开启，能力零降级）**：当任务跨天、跨工具或跨设备推进时，可开启跨会话的耐久目标追踪（由私有 Beads/Dolt 总账、可读的 Obsidian + Bases 档案与可选 Linear 门户支撑）、面向 **Codex / AntiGravity / OPL DSH** 的零 Token 后台事件路由（自动感知本机活跃对话并以 git worktree 隔离避免并发冲突）、跨机接力与算力调度（Fleet），以及统一可视化决策看板（`decision-dashboard` MCP App）。
+- **Layer 2 · 持久追踪与多机协同层（按需开启，能力零降级）**：当任务跨天、跨工具或跨设备推进时，可开启跨会话的耐久目标追踪（由私有 Beads/Dolt 总账、可读的 Obsidian + Bases 档案与可选 Linear 门户支撑）、面向 **Codex / AntiGravity** 的零 Token 后台事件路由（自动感知本机活跃对话并以 git worktree 隔离避免并发冲突）、跨机接力与算力调度（Fleet），以及统一可视化决策看板（`decision-dashboard` MCP App）。
 
 Flow 是可选组件。缺少 Flow 不阻断 Codex、OPL Base、App、其他 Package 或领域工作。
 推荐能力缺失时，体验状态降级并提供修复入口，Flow 仍可使用。
@@ -79,7 +79,7 @@ python3 scripts/opl_workflow.py antigravity apply --dry-run --json
 python3 scripts/opl_workflow.py antigravity apply --json
 ```
 
-如需在单机上协同多个工具的实时对话，可启动统一零 Token 后台事件路由器（`opl-flow up`，默认 `--bridge auto`）：Codex、AntiGravity 与 OPL DSH 对话将共用同一份耐久任务总账（Beads/Dolt），并通过 `opl-flow sessions` 与 `opl-flow ps` 自动感知本机活跃对话及触发工作区防撞车保护。
+如需在单机上协同多个工具的实时对话，可启动统一零 Token 后台事件路由器（`opl-flow up`，默认 `--bridge auto`）：Codex 与 AntiGravity 对话将共用同一份耐久任务总账（Beads/Dolt），并通过 `opl-flow sessions` 与 `opl-flow ps` 自动感知本机活跃对话及触发工作区防撞车保护。
 
 Setup 部署能力。显式执行 `$opl-flow start` 才创建或复用总账 Dashboard、Bead、
 Linear 投影和唯一每小时 `OPL Flow Supervisor`。基础使用不要求 Linear 或 Fleet。
@@ -97,7 +97,7 @@ OPL Flow 只聚焦于你的个人跨载体控制面与工作流基线——应�
 
 | 组件 | 职责 |
 | --- | --- |
-| Codex / AntiGravity / OPL DSH | 平权执行载体，负责推理、工具执行、原生会话与 Worktree 隔离开发 |
+| Codex / AntiGravity | 平权执行载体，负责推理、工具执行、原生会话与 Worktree 隔离开发 |
 | OPL Flow | 单仓双层个人控制面：Profile/Skill 基线、零 Token 多载体事件路由、Beads/Dolt 总账适配、Fleet 引擎、Worktree 托管与吸收审计、单一 `decision-dashboard` MCP App |
 | OPL Framework (`one-person-lab`) | 通用 `opl pack` 生命周期、`opld` / `Runway` / 应用级 refs-only `packages/ledger`、Profile 模板回读与 Full 构建期能力锁编译 |
 | OPL App (`one-person-lab-app`) 与 Studio / DSH 宿主 | 桌面产品真值、Auto 默认模型权威、Full 离线组装，以及挂载 Flow MCP App 的薄宿主槽位 |

@@ -16,7 +16,7 @@
   <img src="assets/branding/opl-flow-coordination.png" alt="OPL Flow routes goals and events through Router and Worker to outcomes, with Ledger preserving ongoing work and Fleet providing execution support when needed" width="100%" />
 </p>
 
-OPL Flow helps **Codex, AntiGravity, and OPL DSH** work together without losing
+OPL Flow helps **Codex and AntiGravity** work together without losing
 long-running goals or colliding in shared workspaces. Delivered as a
 **single-repo, two-layer package** (see
 [architecture vision](docs/architecture-vision.md)), it lets you start lightweight
@@ -31,8 +31,8 @@ and scale up only when your work demands it:
   When tasks span days, tools, or machines, turn on durable goal tracking across
   sessions (backed by a private Beads/Dolt Ledger, readable Obsidian + Bases
   archives, and optional Linear cards), a zero-token background router that spots
-  live chats and prevents concurrent workspace edits across **Codex, AntiGravity,
-  and OPL DSH** (git worktree isolation), cross-machine handoff and capacity
+  live chats and prevents concurrent workspace edits across **Codex and
+  AntiGravity** (git worktree isolation), cross-machine handoff and capacity
   management (Fleet), and a shared visual cockpit (`decision-dashboard` MCP App).
 
 Flow is optional. Its absence does not block Codex, OPL Base, the App, another
@@ -105,8 +105,8 @@ python3 scripts/opl_workflow.py antigravity apply --json
 ```
 
 To coordinate live chats on one machine, start the unified background event
-router (`opl-flow up`, defaulting to `--bridge auto`): Codex, AntiGravity, and
-OPL DSH conversations share one durable task ledger (Beads/Dolt) with
+router (`opl-flow up`, defaulting to `--bridge auto`): Codex and AntiGravity
+conversations share one durable task ledger (Beads/Dolt) with
 zero-token local session discovery (`opl-flow sessions`, `opl-flow ps`) and
 automatic workspace collision protection.
 
@@ -132,7 +132,7 @@ packages.
 
 | Component | Responsibility |
 | --- | --- |
-| Codex / AntiGravity / OPL DSH | Peer execution carriers for reasoning, tools, native sessions, and worktree execution |
+| Codex / AntiGravity | Peer execution carriers for reasoning, tools, native sessions, and worktree execution |
 | OPL Flow | Two-layer personal control plane: Profile/Skills baseline, zero-token multi-carrier Router, Beads/Dolt Ledger adapter, Fleet engine, Worktree custody/absorption audit, and canonical `decision-dashboard` MCP App |
 | OPL Framework (`one-person-lab`) | Generic `opl pack` lifecycle, `opld` / `Runway` / application-scoped refs-only `packages/ledger`, Profile template readback, and build-time Full capability lock compiler |
 | OPL App (`one-person-lab-app`) & Studio / DSH Hosts | Desktop product truth, Auto default model authority, Full bundle assembly, and thin host shell integration for the Flow MCP App |
