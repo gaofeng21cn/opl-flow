@@ -101,9 +101,9 @@ from fleet.fleet_features import (
 )
 
 from fleet.fleet_lease import (
-    lease_paths, empty_lease_store, validate_owner_id, validate_role, validate_admission, validate_lease, validate_lease_store, lease_lock,
+    NETWORK_TIER_SCORES, lease_paths, empty_lease_store, validate_owner_id, validate_role, validate_admission, validate_lease, validate_lease_store, lease_lock,
     read_lease_store, write_lease_store, lease_is_expired, audit_lease, reap_expired_leases, public_lease, active_lease_map, validate_ttl,
-    build_lease, acquire_lease_record, assert_lease_cas, renew_lease_record, release_lease_record, score_node_candidate, select_nodes,
+    build_lease, acquire_lease_record, assert_lease_cas, renew_lease_record, release_lease_record, effective_network_tier, score_node_candidate, select_nodes,
 )
 
 from fleet.fleet_runner import (
@@ -136,7 +136,7 @@ from fleet.fleet_adapter import (
 
 from fleet.fleet_cli import (
     fleet_status, fleet_assets, fleet_nodes, fleet_select, fleet_doctor, fleet_data_job_run, fleet_lease_show, fleet_lease_acquire, fleet_lease_verify,
-    fleet_lease_renew, fleet_lease_release, fleet_lease_reap, fleet_power_command, fleet_run_command, parse_args, main,
+    fleet_lease_renew, fleet_lease_release, fleet_lease_reap, fleet_power_command, fleet_run_command, fleet_runs_command, parse_args, main,
 )
 
 

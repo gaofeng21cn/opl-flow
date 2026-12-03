@@ -79,8 +79,9 @@ Choose the narrow command family:
 - `flagship status|set`: inspect or explicitly change the workflow authoring node.
 - `workflow status|sync|record-projection`: inspect, receive, or record a reviewed
   Profile projection. See the authoring and delivery boundary below.
-- `select`: choose and rank candidate nodes from capabilities, `preferred_for` specialty tags (`--prefer`), live idle headroom, and `scheduling.priority` (with optional `--include-on-demand` / `--include-wakeable`).
-- `run`: one-step runner-pool dispatch (`run --requires ... --prefer ... [--allow-wake] [--fallback-local]`), acquiring a lease around live execution and falling back locally with zero blocking when no remote node is online.
+- `select`: choose and rank candidate nodes from capabilities, `preferred_for` specialty tags (`--prefer`), network locality (`scheduling.network_tier` / route `network_tier`), live idle headroom, and `scheduling.priority` (with optional `--include-on-demand` / `--include-wakeable`).
+- `run`: one-step runner-pool dispatch (`run --requires ... --prefer ... [--allow-wake] [--fallback-local]`), acquiring a lease around live execution, recording sanitized run history (`run_history.sqlite3`), and falling back locally with zero blocking when no remote node is online.
+- `runs`: read recent sanitized `opl-fleet run` execution history (`runs --limit N`, also projected read-only in the `算力池` tab of the OPL Flow `decision-dashboard` MiniApp).
 - `power`: inspect or manage `on_demand` node power transitions (`power status|wake|sleep <node_id>`) using private `routes.json` `power_control`.
 - `lease`: acquire, verify, renew, release, or reconcile protected capacity.
 - `dispatch`: plan, acquire, verify, execute, run (single-transaction adapter, supporting `--use-codex-bridge`, `--use-antigravity-bridge`, `--use-dsh-bridge`), complete, group (`plan|run|status`), or release one adapter-bound execution transaction.

@@ -148,6 +148,43 @@ h2 {
   color: var(--danger);
   border-color: color-mix(in srgb, var(--danger) 40%, var(--line));
 }
+.pill[data-tone="accent"] {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--line));
+}
+.tag-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 2px;
+}
+.tag-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.tag-pill[data-kind="prefer"] {
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+  background: color-mix(in srgb, var(--accent-soft) 60%, var(--surface));
+}
+code.inline-code {
+  font-family: var(--ds-font-family-code);
+  font-size: 11px;
+  padding: 1px 5px;
+  border-radius: var(--dsw-radius-sm, 4px);
+  background: var(--surface-raised, var(--hover-bg));
+  overflow-wrap: anywhere;
+}
+.fleet-section-gap {
+  margin-top: 12px;
+}
 .dot {
   width: 6px;
   height: 6px;
@@ -178,7 +215,7 @@ h2 {
 
 .summary-strip {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(112px, 1fr));
   gap: 8px;
 }
 @media (max-width: 680px) {

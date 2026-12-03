@@ -4,8 +4,12 @@
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import hashlib
 import json
+import os
+import re
+import subprocess
 import sys
 import uuid
 from pathlib import Path
@@ -13,7 +17,7 @@ from typing import Any
 
 if __package__:
     from . import opl_runtime as runtime
-    from . import opl_events, opl_ledger, opl_service, opl_session_discovery, opl_workflow
+    from . import opl_events, opl_ledger, opl_service, opl_session_discovery, opl_state_store, opl_workflow
 else:
     SCRIPT_DIR = Path(__file__).resolve().parent
     if str(SCRIPT_DIR) not in sys.path:
@@ -23,6 +27,7 @@ else:
     import opl_ledger
     import opl_service
     import opl_session_discovery
+    import opl_state_store
     import opl_workflow
 
 
@@ -253,6 +258,576 @@ def _category_label(category: str) -> str:
     return labels.get(category, category)
 
 
+SCHEMA_FLEET_OVERVIEW = "opl_flow_fleet_overview.v1"
+_VALID_NETWORK_TIERS = ("lan", "wan", "remote_unreliable")
+
+
+def _parse_ts_utc(value: Any) -> dt.datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.astimezone(dt.timezone.utc)
+
+
+def _newer_ts(candidate: Any, current: Any) -> bool:
+    cand_dt = _parse_ts_utc(candidate)
+    if cand_dt is None:
+        return False
+    curr_dt = _parse_ts_utc(current)
+    return curr_dt is None or cand_dt > curr_dt
+
+
+def _read_json_dict(path: Path) -> dict[str, Any] | None:
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return loaded if isinstance(loaded, dict) else None
+
+
+def _load_git_state_snapshots(root: Path) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Read cached node receipts and inventories from local git state refs without network calls."""
+    receipts: dict[str, dict[str, Any]] = {}
+    inventories: dict[str, dict[str, Any]] = {}
+    git = ["git", "-C", str(root)]
+    active_ref: str | None = None
+    for candidate_ref in ("refs/remotes/origin/state", "refs/heads/state"):
+        try:
+            probe = subprocess.run(
+                [*git, "rev-parse", "--verify", "--quiet", candidate_ref],
+                capture_output=True,
+                timeout=3,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return receipts, inventories
+        if probe.returncode == 0:
+            active_ref = candidate_ref
+            break
+    if not active_ref:
+        return receipts, inventories
+
+    try:
+        ls_proc = subprocess.run(
+            [*git, "ls-tree", "-r", "--name-only", active_ref, "nodes"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=3,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return receipts, inventories
+    if ls_proc.returncode != 0 or not ls_proc.stdout.strip():
+        return receipts, inventories
+
+    targets: list[tuple[str, str, str]] = []
+    for raw_path in ls_proc.stdout.splitlines():
+        rel = raw_path.strip()
+        parts = rel.split("/")
+        if len(parts) == 3 and parts[0] == "nodes" and parts[2] in ("receipt.json", "inventory.json"):
+            targets.append((rel, parts[1], parts[2]))
+    if not targets:
+        return receipts, inventories
+
+    batch_input = "".join(f"{active_ref}:{rel}\n" for rel, _, _ in targets).encode("utf-8")
+    try:
+        cat_proc = subprocess.run(
+            [*git, "cat-file", "--batch"],
+            input=batch_input,
+            capture_output=True,
+            timeout=3,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return receipts, inventories
+    if cat_proc.returncode != 0:
+        return receipts, inventories
+
+    raw = cat_proc.stdout
+    pos = 0
+    for _, node_id, filename in targets:
+        nl = raw.find(b"\n", pos)
+        if nl == -1:
+            break
+        header = raw[pos:nl].decode("utf-8", errors="replace").strip()
+        pos = nl + 1
+        header_parts = header.split()
+        if len(header_parts) == 3 and header_parts[1] == "blob":
+            size = int(header_parts[2])
+            blob_bytes = raw[pos : pos + size]
+            pos += size
+            if pos < len(raw) and raw[pos : pos + 1] == b"\n":
+                pos += 1
+            try:
+                parsed = json.loads(blob_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                parsed = None
+            if isinstance(parsed, dict):
+                if filename == "receipt.json":
+                    receipts[node_id] = parsed
+                else:
+                    inventories[node_id] = parsed
+        else:
+            # Missing entry outputs "<spec> missing" with no body.
+            continue
+    return receipts, inventories
+
+
+def _resolve_fleet_state_root(explicit: Any) -> Path:
+    if isinstance(explicit, Path):
+        return explicit.expanduser()
+    if isinstance(explicit, str) and explicit.strip():
+        return Path(explicit.strip()).expanduser()
+    env_dir = os.environ.get("OPL_FLEET_STATE_ROOT")
+    if env_dir and env_dir.strip():
+        return Path(env_dir.strip()).expanduser()
+    canonical = Path.home() / ".local/state/opl-flow/fleet"
+    legacy = Path.home() / ".local/state/codex-fleet"
+    if not canonical.exists() and legacy.exists():
+        return legacy
+    return canonical
+
+
+def _resolve_fleet_routes_path(explicit: Any) -> Path:
+    if isinstance(explicit, Path):
+        return explicit.expanduser()
+    if isinstance(explicit, str) and explicit.strip():
+        return Path(explicit.strip()).expanduser()
+    env_path = os.environ.get("OPL_FLEET_ROUTES")
+    if env_path and env_path.strip():
+        return Path(env_path.strip()).expanduser()
+    canonical = Path.home() / ".config/opl-flow/fleet/routes.json"
+    legacy = Path.home() / ".config/codex-fleet/routes.json"
+    if not canonical.is_file() and legacy.is_file():
+        return legacy
+    return canonical
+
+
+def _extract_route_flags(routes_path: Path) -> dict[str, dict[str, Any]]:
+    payload = _read_json_dict(routes_path)
+    if not payload or not isinstance(payload.get("routes"), dict):
+        return {}
+    flags: dict[str, dict[str, Any]] = {}
+    for node_id, route in payload["routes"].items():
+        if not isinstance(route, dict):
+            continue
+        raw_tier = route.get("network_tier")
+        flags[str(node_id)] = {
+            "is_local": route.get("local") is True,
+            "has_lan_route": bool(route.get("lan_host") or route.get("lan_ssh")),
+            "wake_capable": bool(route.get("power_control")),
+            "route_network_tier": str(raw_tier) if raw_tier in _VALID_NETWORK_TIERS else None,
+        }
+    return flags
+
+
+def _short_cpu_label(raw_cpu: str) -> str:
+    text = re.sub(r"Intel\(R\)\s*Core\(TM\)\s*", "", raw_cpu)
+    text = re.sub(r"\d+(?:th|st|nd|rd)\s+Gen\s+", "", text)
+    text = text.replace(" CPU", "").split(" @")[0].strip()
+    return _clean_text(text, max_len=40)
+
+
+def _short_gpu_label(raw_gpu: str) -> str:
+    text = raw_gpu.replace("NVIDIA GeForce ", "").replace("AMD Radeon ", "Radeon ").strip()
+    return _clean_text(text, max_len=36)
+
+
+def _format_hardware_summary(inventory: dict[str, Any] | None) -> str:
+    if not isinstance(inventory, dict):
+        return ""
+    hardware = inventory.get("hardware") if isinstance(inventory.get("hardware"), dict) else {}
+    parts: list[str] = []
+    cpu_raw = str(hardware.get("cpu_model") or "").strip()
+    if cpu_raw:
+        parts.append(_short_cpu_label(cpu_raw))
+    mem_bytes = hardware.get("memory_bytes")
+    if isinstance(mem_bytes, (int, float)) and mem_bytes > 0:
+        parts.append(f"{round(float(mem_bytes) / (1024**3))} GiB")
+    gpu_names: list[str] = []
+    for raw_gpu in hardware.get("gpus") or []:
+        if not isinstance(raw_gpu, dict):
+            continue
+        gname = str(raw_gpu.get("name") or raw_gpu.get("model") or "").strip()
+        if not gname or "UHD Graphics" in gname:
+            continue
+        short_g = _short_gpu_label(gname)
+        if short_g and short_g not in gpu_names and (not cpu_raw or short_g.casefold() != cpu_raw.casefold()):
+            gpu_names.append(short_g)
+    if gpu_names:
+        parts.append(", ".join(gpu_names[:2]))
+    return " · ".join(parts)
+
+
+def _extract_capabilities(policy: dict[str, Any], inventory: dict[str, Any] | None) -> list[str]:
+    caps: set[str] = set()
+    for lbl in policy.get("labels") or []:
+        if isinstance(lbl, str) and lbl.strip() and lbl not in ("controller", "development"):
+            caps.add(lbl.strip())
+    if isinstance(inventory, dict):
+        execution = inventory.get("execution") if isinstance(inventory.get("execution"), dict) else {}
+        for key in ("kind", "architecture"):
+            if execution.get(key):
+                caps.add(str(execution[key]))
+        host = inventory.get("host") if isinstance(inventory.get("host"), dict) else {}
+        system = str(host.get("system") or "").lower()
+        hardware = inventory.get("hardware") if isinstance(inventory.get("hardware"), dict) else {}
+        gpus = hardware.get("gpus") or []
+        if isinstance(gpus, list) and gpus:
+            caps.add("gpu")
+            for raw_gpu in gpus:
+                if not isinstance(raw_gpu, dict):
+                    continue
+                gname = str(raw_gpu.get("name") or raw_gpu.get("model") or "").casefold()
+                if any(tok in gname for tok in ("nvidia", "rtx", "quadro")):
+                    caps.add("cuda")
+            if system == "darwin" or execution.get("kind") == "macos":
+                caps.add("metal")
+        baseline = inventory.get("baseline") if isinstance(inventory.get("baseline"), dict) else {}
+        if isinstance(baseline.get("codex"), dict) and baseline["codex"].get("ready"):
+            caps.add("codex")
+        if isinstance(baseline.get("tailscale"), dict) and baseline["tailscale"].get("online"):
+            caps.add("tailscale")
+        software = inventory.get("software") if isinstance(inventory.get("software"), dict) else {}
+        for tool in ("docker", "gh", "git", "node", "python", "uv"):
+            detail = software.get(tool)
+            if isinstance(detail, dict) and detail.get("present"):
+                caps.add(tool)
+        inv_caps = inventory.get("capabilities") if isinstance(inventory.get("capabilities"), dict) else {}
+        android_emu = inv_caps.get("android_emulator") if isinstance(inv_caps.get("android_emulator"), dict) else {}
+        if android_emu.get("present") is True:
+            caps.add("android-emulator")
+        virt = inv_caps.get("virtualization") if isinstance(inv_caps.get("virtualization"), dict) else {}
+        for vkey in ("tart", "vmware", "wsl"):
+            vdetail = virt.get(vkey)
+            if isinstance(vdetail, dict) and vdetail.get("present") is True:
+                caps.add(vkey)
+        hv = virt.get("hyper_v")
+        if isinstance(hv, dict) and hv.get("present") is True:
+            caps.add("hyperv")
+    return sorted(caps)[:16]
+
+
+def _sanitize_run_record(raw: dict[str, Any]) -> dict[str, Any]:
+    requires = [
+        _clean_text(str(item), max_len=40)
+        for item in (raw.get("requires") or [])
+        if str(item).strip()
+    ][:10]
+    prefer = [
+        _clean_text(str(item), max_len=40)
+        for item in (raw.get("prefer") or [])
+        if str(item).strip()
+    ][:10]
+    skipped = [
+        _clean_text(str(item), max_len=80)
+        for item in (raw.get("skipped") or [])
+        if str(item).strip()
+    ][:8]
+    raw_exit = raw.get("exit_code")
+    exit_code = int(raw_exit) if isinstance(raw_exit, int) and not isinstance(raw_exit, bool) else None
+    raw_score = raw.get("score")
+    score = int(raw_score) if isinstance(raw_score, int) and not isinstance(raw_score, bool) else None
+    raw_dur = raw.get("duration_ms")
+    duration_ms = max(0, int(raw_dur)) if isinstance(raw_dur, (int, float)) and not isinstance(raw_dur, bool) else 0
+    return {
+        "run_id": _clean_text(str(raw.get("run_id") or ""), max_len=64),
+        "dispatch_id": _clean_text(str(raw.get("dispatch_id") or ""), max_len=64) or None,
+        "status": _clean_text(str(raw.get("status") or ""), max_len=32),
+        "executed_on": _clean_text(str(raw.get("executed_on") or ""), max_len=64) or None,
+        "fallback": bool(raw.get("fallback", False)),
+        "command_summary": _clean_text(str(raw.get("command_summary") or ""), max_len=160),
+        "cwd_label": _clean_text(str(raw.get("cwd_label") or ""), max_len=80) or None,
+        "requires": requires,
+        "prefer": prefer,
+        "score": score,
+        "started_at": _clean_text(str(raw.get("started_at") or ""), max_len=64),
+        "finished_at": _clean_text(str(raw.get("finished_at") or ""), max_len=64),
+        "duration_ms": duration_ms,
+        "exit_code": exit_code,
+        "timed_out": bool(raw.get("timed_out", False)),
+        "skipped": skipped,
+    }
+
+
+def _build_fleet_overview(
+    root: Path,
+    *,
+    fleet_state_root: Any = None,
+    fleet_routes_path: Any = None,
+) -> dict[str, Any]:
+    empty_counts = {
+        "total_nodes": 0,
+        "ready": 0,
+        "running": 0,
+        "on_demand": 0,
+        "drift": 0,
+        "offline": 0,
+        "wakeable": 0,
+        "active_leases": 0,
+        "active_attempts": 0,
+        "recent_runs": 0,
+    }
+    nodes_path = root / "fleet" / "nodes.json"
+    nodes_doc = _read_json_dict(nodes_path) if nodes_path.is_file() else None
+    registered = nodes_doc.get("nodes") if isinstance(nodes_doc, dict) else None
+    if not isinstance(registered, dict):
+        return {
+            "schema": SCHEMA_FLEET_OVERVIEW,
+            "available": False,
+            "reason": "当前实例未配置 Fleet 节点注册表（fleet/nodes.json）。",
+            "observed_at": _utc_now_iso(),
+            "counts": empty_counts,
+            "nodes": [],
+            "active_leases": [],
+            "active_attempts": [],
+            "recent_runs": [],
+        }
+
+    fleet_doc = _read_json_dict(root / "fleet" / "fleet.json") or {}
+    inv_cfg = fleet_doc.get("inventory") if isinstance(fleet_doc.get("inventory"), dict) else {}
+    try:
+        max_age_hours = max(1, int(inv_cfg.get("max_age_hours", 36)))
+    except (TypeError, ValueError):
+        max_age_hours = 36
+
+    flagship_node_id = _clean_text(str(nodes_doc.get("flagship_node_id") or ""), max_len=64) or None
+    raw_roles = nodes_doc.get("runner_roles") if isinstance(nodes_doc.get("runner_roles"), dict) else {}
+    roles_by_node: dict[str, list[str]] = {}
+    for role_name, role_nodes in raw_roles.items():
+        if not isinstance(role_nodes, list):
+            continue
+        for nid in role_nodes:
+            roles_by_node.setdefault(str(nid), []).append(_clean_text(str(role_name), max_len=64))
+
+    now_dt = runtime.utc_now()
+    receipts, inventories = _load_git_state_snapshots(root)
+
+    state_root = _resolve_fleet_state_root(fleet_state_root)
+    local_receipt = _read_json_dict(state_root / "receipt.json")
+    if isinstance(local_receipt, dict) and isinstance(local_receipt.get("node_id"), str):
+        lnid = local_receipt["node_id"]
+        if lnid in registered and _newer_ts(local_receipt.get("updated_at"), (receipts.get(lnid) or {}).get("updated_at")):
+            receipts[lnid] = local_receipt
+    local_inv = _read_json_dict(state_root / "inventory.json")
+    if isinstance(local_inv, dict) and isinstance(local_inv.get("node_id"), str):
+        lnid = local_inv["node_id"]
+        if lnid in registered and _newer_ts(local_inv.get("observed_at"), (inventories.get(lnid) or {}).get("observed_at")):
+            inventories[lnid] = local_inv
+
+    routes_path = _resolve_fleet_routes_path(fleet_routes_path)
+    route_flags = _extract_route_flags(routes_path) if routes_path.is_file() else {}
+
+    active_leases: list[dict[str, Any]] = []
+    leases_by_node: dict[str, dict[str, Any]] = {}
+    try:
+        lease_store = opl_state_store.read_lease_sqlite_store(
+            state_root,
+            empty_factory=lambda: {"schema": "codex_fleet_leases.v2", "generation": 0, "leases": {}, "audit": []},
+            validator=lambda payload: payload,
+            error_cls=RuntimeError,
+        )
+    except Exception:
+        lease_store = {"leases": {}}
+    for nid, lease in sorted((lease_store.get("leases") or {}).items()):
+        if not isinstance(lease, dict):
+            continue
+        expires_dt = _parse_ts_utc(lease.get("expires_at"))
+        if expires_dt is None or expires_dt <= now_dt:
+            continue
+        node_key = _clean_text(str(lease.get("node_id") or nid), max_len=64)
+        ttl_remaining = max(0, int((expires_dt - now_dt).total_seconds()))
+        sanitized_lease = {
+            "node_id": node_key,
+            "lease_id": _clean_text(str(lease.get("lease_id") or ""), max_len=64),
+            "workload_class": _clean_text(str(lease.get("workload_class") or ""), max_len=32),
+            "priority": int(lease.get("priority") or 0),
+            "owner_task": _clean_text(str(lease.get("owner_task") or ""), max_len=128),
+            "role": _clean_text(str(lease.get("role") or ""), max_len=64) or None,
+            "dispatch_adapter": _clean_text(str(lease.get("dispatch_adapter") or "lease-only"), max_len=32),
+            "phase": _clean_text(str(lease.get("phase") or ""), max_len=32),
+            "acquired_at": _clean_text(str(lease.get("acquired_at") or ""), max_len=64),
+            "expires_at": _clean_text(str(lease.get("expires_at") or ""), max_len=64),
+            "ttl_remaining_seconds": ttl_remaining,
+        }
+        leases_by_node[node_key] = sanitized_lease
+        active_leases.append(sanitized_lease)
+
+    active_attempts: list[dict[str, Any]] = []
+    attempts_by_node: dict[str, dict[str, Any]] = {}
+    try:
+        attempt_store = opl_state_store.read_attempt_sqlite_store(state_root, error_cls=RuntimeError)
+    except Exception:
+        attempt_store = {"attempts": {}}
+    for att in (attempt_store.get("attempts") or {}).values():
+        if not isinstance(att, dict) or att.get("state") not in {"admitted", "running", "checkpointed"}:
+            continue
+        node_key = _clean_text(str(att.get("node_id") or ""), max_len=64)
+        sanitized_att = {
+            "attempt_id": _clean_text(str(att.get("attempt_id") or ""), max_len=64),
+            "node_id": node_key,
+            "objective_id": _clean_text(str(att.get("objective_id") or ""), max_len=128),
+            "adapter": _clean_text(str(att.get("adapter") or ""), max_len=32),
+            "state": _clean_text(str(att.get("state") or ""), max_len=32),
+            "phase": _clean_text(str(att.get("phase") or ""), max_len=32),
+            "started_at": _clean_text(str(att.get("started_at") or ""), max_len=64),
+            "updated_at": _clean_text(str(att.get("updated_at") or ""), max_len=64),
+        }
+        active_attempts.append(sanitized_att)
+        if node_key and node_key not in attempts_by_node:
+            attempts_by_node[node_key] = sanitized_att
+    active_attempts.sort(key=lambda item: item.get("updated_at") or "", reverse=True)
+
+    try:
+        raw_runs = opl_state_store.read_run_history_sqlite(state_root, limit=20, error_cls=RuntimeError)
+    except Exception:
+        raw_runs = []
+    recent_runs = [_sanitize_run_record(item) for item in raw_runs if isinstance(item, dict)]
+
+    nodes_out: list[dict[str, Any]] = []
+    status_counts = {"ready": 0, "running": 0, "on_demand": 0, "drift": 0, "offline": 0}
+    wakeable_count = 0
+    for node_id, policy in registered.items():
+        if not isinstance(policy, dict):
+            continue
+        sched = policy.get("scheduling") if isinstance(policy.get("scheduling"), dict) else {}
+        labels = [
+            _clean_text(str(item), max_len=40)
+            for item in (policy.get("labels") or [])
+            if str(item).strip()
+        ]
+        preferred_for = sorted(
+            {
+                _clean_text(str(item), max_len=40)
+                for item in (sched.get("preferred_for") or [])
+                if str(item).strip()
+            }
+        )
+        raw_prio = sched.get("priority")
+        priority = int(raw_prio) if isinstance(raw_prio, int) and not isinstance(raw_prio, bool) else 500
+        availability = str(policy.get("availability_policy") or "always_on")
+        if availability not in ("always_on", "on_demand"):
+            availability = "always_on"
+
+        rflags = route_flags.get(node_id) or {}
+        is_local = bool(rflags.get("is_local", False))
+        has_lan_route = bool(rflags.get("has_lan_route", False))
+        wake_capable = bool(rflags.get("wake_capable", False))
+        if wake_capable:
+            wakeable_count += 1
+
+        policy_tier = sched.get("network_tier")
+        route_tier = rflags.get("route_network_tier")
+        if route_tier in _VALID_NETWORK_TIERS:
+            network_tier = route_tier
+        elif policy_tier in _VALID_NETWORK_TIERS:
+            network_tier = str(policy_tier)
+        elif is_local or has_lan_route:
+            network_tier = "lan"
+        else:
+            network_tier = "wan"
+        site = _clean_text(str(sched.get("site") or ""), max_len=40) or None
+
+        rec = receipts.get(node_id)
+        inv = inventories.get(node_id)
+        receipt_state = str((rec or {}).get("state") or "NO_RECEIPT")
+        drift_items: list[str] = []
+        if isinstance(rec, dict):
+            for field in ("drift", "owner_actions"):
+                for entry in rec.get(field) or []:
+                    cleaned = _clean_text(str(entry), max_len=120)
+                    if cleaned and cleaned not in drift_items:
+                        drift_items.append(cleaned)
+        drift_items = drift_items[:6]
+
+        rec_ts = (rec or {}).get("updated_at")
+        inv_ts = (inv or {}).get("observed_at")
+        last_seen_at = rec_ts if _newer_ts(rec_ts, inv_ts) else (inv_ts or rec_ts)
+        inv_dt = _parse_ts_utc(inv_ts)
+        inventory_fresh = bool(inv_dt is not None and 0 <= (now_dt - inv_dt).total_seconds() <= max_age_hours * 3600)
+
+        platform_str = ""
+        if isinstance(rec, dict) and rec.get("platform"):
+            arch = str(rec.get("architecture") or "").strip()
+            platform_str = f"{rec['platform']}/{arch}" if arch else str(rec["platform"])
+        elif isinstance(inv, dict) and isinstance(inv.get("execution"), dict):
+            ex = inv["execution"]
+            kind = str(ex.get("kind") or "").strip()
+            arch = str(ex.get("architecture") or "").strip()
+            platform_str = f"{kind}/{arch}" if (kind and arch) else (kind or arch)
+
+        active_lease = leases_by_node.get(node_id)
+        active_attempt = attempts_by_node.get(node_id)
+        if active_lease is not None or active_attempt is not None:
+            runner_status = "running"
+        elif receipt_state == "CURRENT" and inventory_fresh:
+            runner_status = "ready"
+        elif availability == "on_demand" and receipt_state != "NO_RECEIPT":
+            runner_status = "on_demand"
+        elif receipt_state in ("UPDATE_REQUIRED", "EXTERNAL_BLOCKER"):
+            runner_status = "drift"
+        else:
+            runner_status = "offline"
+        status_counts[runner_status] += 1
+
+        nodes_out.append(
+            {
+                "node_id": node_id,
+                "display_name": _clean_text(str(policy.get("display_name") or node_id), max_len=80),
+                "approved": bool(policy.get("approved", False)),
+                "is_flagship": node_id == flagship_node_id,
+                "is_controller": "controller" in labels,
+                "is_local": is_local,
+                "availability_policy": availability,
+                "site": site,
+                "network_tier": network_tier,
+                "priority": priority,
+                "preferred_for": preferred_for,
+                "labels": labels,
+                "runner_roles": sorted(roles_by_node.get(node_id) or []),
+                "capabilities": _extract_capabilities(policy, inv),
+                "hardware_summary": _format_hardware_summary(inv),
+                "platform": _clean_text(platform_str, max_len=40),
+                "receipt_state": receipt_state,
+                "drift": drift_items,
+                "last_seen_at": _clean_text(str(last_seen_at or ""), max_len=64) or None,
+                "inventory_fresh": inventory_fresh,
+                "wake_capable": wake_capable,
+                "has_lan_route": has_lan_route,
+                "active_lease": active_lease,
+                "active_attempt": active_attempt,
+                "runner_status": runner_status,
+            }
+        )
+
+    nodes_out.sort(key=lambda item: (-int(item["priority"]), str(item["node_id"])))
+    counts = {
+        "total_nodes": len(nodes_out),
+        **status_counts,
+        "wakeable": wakeable_count,
+        "active_leases": len(active_leases),
+        "active_attempts": len(active_attempts),
+        "recent_runs": len(recent_runs),
+    }
+    return {
+        "schema": SCHEMA_FLEET_OVERVIEW,
+        "available": True,
+        "observed_at": _utc_now_iso(),
+        "counts": counts,
+        "nodes": nodes_out,
+        "active_leases": active_leases,
+        "active_attempts": active_attempts,
+        "recent_runs": recent_runs,
+    }
+
+
 def _extract_issue_hints(snap: dict[str, Any]) -> tuple[dict[str, str], dict[str, str]]:
     issue_titles: dict[str, str] = {}
     issue_workspaces: dict[str, str] = {}
@@ -372,6 +947,13 @@ def build_dashboard(input_data: dict[str, Any]) -> dict[str, Any]:
     active_session_list = list(sanitized_sessions.get("sessions") or [])
     sanitized_inbox["active_sessions"] = active_session_list
 
+    fleet_overview = _build_fleet_overview(
+        root,
+        fleet_state_root=input_data.get("fleet_state_root"),
+        fleet_routes_path=input_data.get("fleet_routes_path"),
+    )
+    fleet_counts = fleet_overview.get("counts") if isinstance(fleet_overview.get("counts"), dict) else {}
+
     sess_counts = sanitized_sessions.get("counts") if isinstance(sanitized_sessions.get("counts"), dict) else {}
     counts = {
         "needs_action": len(sanitized_inbox["needs_action"]),
@@ -387,6 +969,10 @@ def build_dashboard(input_data: dict[str, Any]) -> dict[str, Any]:
         "backlog": len(sanitized_inbox["backlog"]),
         "pending_events": len(pending_events),
         "total_objectives": sum(len(sanitized_inbox[cat]) for cat in categories),
+        "fleet_nodes": int(fleet_counts.get("total_nodes") or 0),
+        "fleet_active_leases": int(fleet_counts.get("active_leases") or 0),
+        "fleet_recent_runs": int(fleet_counts.get("recent_runs") or 0),
+        "fleet_wakeable": int(fleet_counts.get("wakeable") or 0),
     }
 
     return {
@@ -400,6 +986,7 @@ def build_dashboard(input_data: dict[str, Any]) -> dict[str, Any]:
             "counts": counts,
             "inbox": sanitized_inbox,
             "active_sessions": sanitized_sessions,
+            "fleet": fleet_overview,
             "items": board_items,
             "validation_errors": list(snap.get("validation_errors") or [])[:10],
         },

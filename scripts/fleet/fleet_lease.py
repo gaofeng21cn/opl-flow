@@ -592,11 +592,35 @@ def release_lease_record(
         write_lease_store(store, state_root=state_root)
     return current
 
+NETWORK_TIER_SCORES = {
+    "lan": 120,
+    "wan": 40,
+    "remote_unreliable": 0,
+}
+
+
+def effective_network_tier(
+    entry: dict[str, Any],
+    route: dict[str, Any] | None = None,
+) -> str:
+    """Resolve effective network locality tier: explicit route > node policy > route heuristic."""
+    route_tier = (route or {}).get("network_tier")
+    if route_tier in NETWORK_TIER_SCORES:
+        return str(route_tier)
+    policy_tier = ((entry.get("policy") or {}).get("scheduling") or {}).get("network_tier")
+    if policy_tier in NETWORK_TIER_SCORES:
+        return str(policy_tier)
+    if route and (route.get("local") is True or route.get("lan_host") or route.get("lan_ssh")):
+        return "lan"
+    return "wan"
+
+
 def score_node_candidate(
     entry: dict[str, Any],
     *,
     prefer: set[str] | None = None,
     selection_status: str = "online",
+    route: dict[str, Any] | None = None,
 ) -> tuple[int, dict[str, int]]:
     """Compute transparent Fleet runner-pool score (larger = preferred)."""
     policy = entry.get("policy") or {}
@@ -617,6 +641,9 @@ def score_node_candidate(
         "on_demand_stale": 180,
         "wakeable": 50,
     }.get(selection_status, 0)
+
+    network_tier = effective_network_tier(entry, route)
+    network_locality = NETWORK_TIER_SCORES[network_tier]
 
     idle_headroom = 0
     if inv_sched.get("busy") is False:
@@ -651,6 +678,7 @@ def score_node_candidate(
     total = (
         preferred_match
         + availability_tier
+        + network_locality
         + idle_headroom
         + node_priority
         + resource_headroom
@@ -658,6 +686,7 @@ def score_node_candidate(
     breakdown = {
         "preferred_match": preferred_match,
         "availability_tier": availability_tier,
+        "network_locality": network_locality,
         "idle_headroom": idle_headroom,
         "node_priority": node_priority,
         "resource_headroom": resource_headroom,
@@ -724,10 +753,13 @@ def select_nodes(
         ):
             continue
 
+        node_route = route_map.get(entry["node_id"])
+        network_tier = effective_network_tier(entry, node_route)
         score, score_breakdown = score_node_candidate(
             entry,
             prefer=prefer,
             selection_status=selection_status,
+            route=node_route,
         )
         policy_sched = policy.get("scheduling") or {}
         inv_sched = inventory.get("scheduling") or {}
@@ -758,6 +790,8 @@ def select_nodes(
                 "availability_policy": availability_policy,
                 "preferred_for": preferred_for,
                 "node_priority": node_priority,
+                "network_tier": network_tier,
+                "site": policy_sched.get("site"),
                 "selection_status": selection_status,
             }
         )

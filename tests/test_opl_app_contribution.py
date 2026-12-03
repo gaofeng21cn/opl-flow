@@ -498,14 +498,17 @@ class OplAppContributionTests(unittest.TestCase):
         self.assertIn("MIT License", html)
         self.assertIn('role="tablist"', html)
         self.assertIn("summary-strip", html)
+        self.assertIn("算力池", html)
 
     def test_mcp_server_requests_local_navigation_titles_for_antigravity(self) -> None:
         server_src = (REPO_ROOT / "decision-dashboard/server.mjs").read_text(encoding="utf-8")
         self.assertIn("include_local_navigation: true", server_src)
         self.assertIn("host_carrier: focus.host_carrier || 'antigravity'", server_src)
+        self.assertIn("'fleet'", server_src)
         app_src = (REPO_ROOT / "decision-dashboard/app.js").read_text(encoding="utf-8")
         self.assertIn("opl_flow_host_navigation_intent.v1", app_src)
         self.assertIn('value="dsh"', app_src)
+        self.assertIn("renderFleetPanel", app_src)
 
     def test_bundled_mcp_server_stdio_jsonrpc_handshake_and_tools(self) -> None:
         node = shutil.which("node")
@@ -591,7 +594,7 @@ class OplAppContributionTests(unittest.TestCase):
                     "method": "tools/call",
                     "params": {
                         "name": "open_opl_flow_dashboard",
-                        "arguments": {"instance_path": "/nonexistent-opl-flow-test-instance"},
+                        "arguments": {"tab": "fleet", "instance_path": "/nonexistent-opl-flow-test-instance"},
                     },
                 }
             )
@@ -770,6 +773,244 @@ class OplAppContributionTests(unittest.TestCase):
         cli_payload = json.loads(cli_run.stdout)
         self.assertTrue(cli_payload["ok"])
         self.assertEqual(cli_payload["data"]["uri"], adapter.UI_RESOURCE_URI)
+
+    def test_dashboard_projects_sanitized_fleet_pool_leases_and_recent_runs(self) -> None:
+        import datetime as dt
+        from scripts import opl_state_store
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            instance = root / "opl-instance-demo"
+            (instance / "fleet").mkdir(parents=True)
+            (instance / "fleet/fleet.json").write_text(
+                json.dumps({"schema": "codex_fleet_control.v1", "inventory": {"max_age_hours": 36}}),
+                encoding="utf-8",
+            )
+            (instance / "fleet/nodes.json").write_text(
+                json.dumps(
+                    {
+                        "schema": "codex_fleet_nodes.v1",
+                        "flagship_node_id": "node-home",
+                        "nodes": {
+                            "node-home": {
+                                "approved": True,
+                                "display_name": "家用主力机",
+                                "availability_policy": "always_on",
+                                "labels": ["controller", "development", "macos"],
+                                "notes": [],
+                                "scheduling": {
+                                    "requires_ac": False,
+                                    "min_free_gb": 100,
+                                    "occupancy_required": True,
+                                    "idle_threshold_seconds": 900,
+                                    "work_volume_required": False,
+                                    "priority": 400,
+                                    "site": "home",
+                                    "network_tier": "lan",
+                                    "preferred_for": ["mac-gui", "tart"],
+                                },
+                            },
+                            "node-ws": {
+                                "approved": True,
+                                "display_name": "4090 工作站",
+                                "availability_policy": "on_demand",
+                                "labels": ["development", "windows", "wsl", "gpu"],
+                                "notes": [],
+                                "scheduling": {
+                                    "requires_ac": False,
+                                    "min_free_gb": 150,
+                                    "occupancy_required": True,
+                                    "idle_threshold_seconds": 900,
+                                    "work_volume_required": False,
+                                    "priority": 850,
+                                    "site": "home",
+                                    "network_tier": "lan",
+                                    "preferred_for": ["gpu-compute", "linux-offload"],
+                                },
+                            },
+                        },
+                        "runner_roles": {"opl-windows-gpu": ["node-ws"]},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            now_dt = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+            now_iso = now_dt.isoformat()
+            expires_iso = (now_dt + dt.timedelta(minutes=20)).isoformat()
+
+            # Initialize git repo with local state branch holding snapshots
+            subprocess.run(["git", "-C", str(instance), "init", "-b", "main"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(instance), "config", "user.email", "test@example.com"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(instance), "config", "user.name", "Test"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(instance), "add", "."], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(instance), "commit", "-m", "main"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(instance), "checkout", "--orphan", "state"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(instance), "rm", "-rf", "."], check=True, capture_output=True)
+            for nid, plat, gpu_name in (("node-home", "darwin", "Apple M5 Pro"), ("node-ws", "wsl", "NVIDIA GeForce RTX 4090")):
+                ndir = instance / "nodes" / nid
+                ndir.mkdir(parents=True)
+                (ndir / "receipt.json").write_text(
+                    json.dumps(
+                        {
+                            "schema": "codex_fleet_receipt.v1",
+                            "node_id": nid,
+                            "hostname_s": nid,
+                            "platform": plat,
+                            "architecture": "arm64" if plat == "darwin" else "x86_64",
+                            "state": "CURRENT",
+                            "drift": [],
+                            "owner_actions": [],
+                            "control_commit": "a" * 40,
+                            "runner_commit": "b" * 40,
+                            "updated_at": now_iso,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                (ndir / "inventory.json").write_text(
+                    json.dumps(
+                        {
+                            "schema": "codex_fleet_inventory.v1",
+                            "node_id": nid,
+                            "observed_at": now_iso,
+                            "host": {"system": "darwin" if plat == "darwin" else "linux"},
+                            "execution": {"kind": "native" if plat == "darwin" else "wsl", "architecture": "arm64" if plat == "darwin" else "x86_64"},
+                            "hardware": {"cpu_model": "Apple M5 Pro" if plat == "darwin" else "Intel(R) Core(TM) i9-13900K", "memory_bytes": 64 * 1024**3, "gpus": [{"name": gpu_name}]},
+                            "capabilities": {"android_emulator": {"present": plat == "wsl"}, "virtualization": {"tart": {"present": plat == "darwin"}, "wsl": {"present": plat == "wsl"}}},
+                            "baseline": {"codex": {"ready": True}, "tailscale": {"online": True}},
+                            "software": {"docker": {"present": True}},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+            subprocess.run(["git", "-C", str(instance), "add", "."], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(instance), "commit", "-m", "state"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(instance), "checkout", "main"], check=True, capture_output=True)
+
+            # Controller SQLite stores (lease + run history) and private routes with sensitive values
+            state_root = root / "fleet-state"
+            opl_state_store.write_lease_sqlite_store(
+                state_root,
+                {
+                    "schema": "codex_fleet_leases.v2",
+                    "generation": 1,
+                    "leases": {
+                        "node-ws": {
+                            "lease_id": "11111111-1111-1111-1111-111111111111",
+                            "generation": 1,
+                            "nonce": "deadbeef" * 4,
+                            "node_id": "node-ws",
+                            "owner_task": "fleet-run-abcd1234",
+                            "owner_thread": "fleet-run-abcd1234",
+                            "owner_run": "run-abcd1234",
+                            "role": None,
+                            "workload_class": "job",
+                            "priority": 300,
+                            "preemptible": False,
+                            "phase": "interruptible",
+                            "acquired_at": now_iso,
+                            "expires_at": expires_iso,
+                            "control_commit": "a" * 40,
+                            "dispatch_adapter": "ssh-session",
+                            "admission": {
+                                "checked_at": now_iso,
+                                "inventory_age_seconds": 0,
+                                "requirements": ["wsl"],
+                                "min_memory_gb": 0,
+                                "power_ok": True,
+                                "storage_ok": True,
+                                "thermal_ok": True,
+                                "interactive_busy": False,
+                                "busy": False,
+                                "work_volume_ready": True,
+                            },
+                        }
+                    },
+                    "audit": [],
+                },
+                validator=lambda p: p,
+                error_cls=RuntimeError,
+            )
+            opl_state_store.append_run_history_sqlite(
+                state_root,
+                {
+                    "schema": opl_state_store.RUN_HISTORY_SCHEMA,
+                    "run_id": "run-abcd1234",
+                    "dispatch_id": "11111111-1111-1111-1111-111111111111",
+                    "status": "completed",
+                    "executed_on": "node-ws",
+                    "fallback": False,
+                    "command_summary": "python3 -m unittest discover",
+                    "cwd_label": "opl-flow",
+                    "requires": ["wsl"],
+                    "prefer": ["linux-offload"],
+                    "score": 867,
+                    "started_at": now_iso,
+                    "finished_at": now_iso,
+                    "duration_ms": 650,
+                    "exit_code": 0,
+                    "timed_out": False,
+                    "skipped": [],
+                },
+            )
+            routes_path = root / "routes.json"
+            routes_path.write_text(
+                json.dumps(
+                    {
+                        "schema": "codex_fleet_routes.v1",
+                        "routes": {
+                            "node-home": {"local": True, "tailscale_host": "home.secret.ts.net"},
+                            "node-ws": {
+                                "ssh": "secret-ssh-alias",
+                                "lan_host": "192.0.2.99",
+                                "lan_ssh": "secret-lan-alias",
+                                "power_control": {
+                                    "kind": "wol",
+                                    "mac": "00:11:22:33:44:55",
+                                    "broadcast": "192.0.2.255",
+                                    "port": 9,
+                                },
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            with (
+                mock.patch.object(opl_workflow, "executable", return_value="bd"),
+                mock.patch.object(opl_workflow, "supervisor_snapshot", return_value=_sample_snapshot()),
+                mock.patch.object(adapter.opl_service, "router_service_status", return_value={"installed": False, "running": False}),
+                mock.patch.object(adapter.opl_session_discovery, "discover_local_sessions", return_value={"sessions": [], "counts": {}}),
+            ):
+                resp = adapter.build_dashboard(
+                    {
+                        "instance_path": str(instance),
+                        "fleet_state_root": str(state_root),
+                        "fleet_routes_path": str(routes_path),
+                    }
+                )
+
+            fleet_data = resp["data"]["fleet"]
+            self.assertTrue(fleet_data["available"])
+            self.assertEqual(fleet_data["counts"]["total_nodes"], 2)
+            self.assertEqual(fleet_data["counts"]["active_leases"], 1)
+            self.assertEqual(fleet_data["counts"]["recent_runs"], 1)
+            self.assertEqual(fleet_data["counts"]["wakeable"], 1)
+            self.assertEqual([n["node_id"] for n in fleet_data["nodes"]], ["node-ws", "node-home"])
+            ws = fleet_data["nodes"][0]
+            self.assertEqual(ws["runner_status"], "running")
+            self.assertTrue(ws["wake_capable"])
+            self.assertTrue(ws["has_lan_route"])
+            self.assertEqual(ws["network_tier"], "lan")
+            self.assertEqual(ws["site"], "home")
+            self.assertIn("cuda", ws["capabilities"])
+            self.assertIn("android-emulator", ws["capabilities"])
+            self.assertEqual(fleet_data["recent_runs"][0]["run_id"], "run-abcd1234")
+
+            serialized = json.dumps(resp, ensure_ascii=False)
+            for forbidden in ("192.0.2.99", "00:11:22:33:44:55", "secret-ssh-alias", "secret-lan-alias", "home.secret.ts.net", "deadbeef"):
+                self.assertNotIn(forbidden, serialized)
 
 
 if __name__ == "__main__":

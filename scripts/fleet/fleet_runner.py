@@ -109,6 +109,7 @@ class _FleetRouteModel(BaseModel):
     ssh: StrictStr | None = None
     lan_host: StrictStr | None = None
     lan_ssh: StrictStr | None = None
+    network_tier: Literal["lan", "wan", "remote_unreliable"] | None = None
     tailscale_host: StrictStr | None = None
     work_volume: _WorkVolumeRouteModel | None = None
     runner_control: _RunnerControlModel | None = None
@@ -162,6 +163,7 @@ def read_routes() -> dict[str, Any]:
                 "ssh",
                 "lan_host",
                 "lan_ssh",
+                "network_tier",
                 "tailscale_host",
                 "work_volume",
                 "runner_control",

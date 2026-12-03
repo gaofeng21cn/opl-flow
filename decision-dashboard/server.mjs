@@ -37,11 +37,13 @@ const TAB_VALUES = [
   'attention',
   'objectives',
   'sessions',
+  'fleet',
   'events',
   'needs_action',
   'safe_to_archive',
   'active_objectives',
   'active_sessions',
+  'fleet_nodes',
   'blocked',
   'backlog',
   'pending_events',
@@ -180,7 +182,12 @@ function summarizeDashboard(payload) {
       : '后台事件引擎未启动';
   const instanceLabel = data.instance_name ? `（${data.instance_name}）` : '';
   const runningSessions = counts.running_sessions ?? counts.active_sessions ?? 0;
-  return `OPL Flow 决策看板${instanceLabel}：${engineState}；需你拍板 ${counts.needs_action ?? 0}，待批归档 ${counts.safe_to_archive ?? 0}，进行中 ${counts.active_objectives ?? 0}，运行中对话 ${runningSessions}（总 ${counts.active_sessions ?? 0}），外部阻塞 ${counts.blocked ?? 0}，待排期 ${counts.backlog ?? 0}，待处理事件 ${counts.pending_events ?? 0}。`;
+  const fleet = data.fleet;
+  const fleetPart =
+    fleet && fleet.available && fleet.counts
+      ? `；算力池 ${fleet.counts.total_nodes ?? 0} 节点（执行中 ${fleet.counts.active_leases ?? 0}，近期投递 ${fleet.counts.recent_runs ?? 0}）`
+      : '';
+  return `OPL Flow 决策看板${instanceLabel}：${engineState}；需你拍板 ${counts.needs_action ?? 0}，待批归档 ${counts.safe_to_archive ?? 0}，进行中 ${counts.active_objectives ?? 0}，运行中对话 ${runningSessions}（总 ${counts.active_sessions ?? 0}），外部阻塞 ${counts.blocked ?? 0}，待排期 ${counts.backlog ?? 0}，待处理事件 ${counts.pending_events ?? 0}${fleetPart}。`;
 }
 
 function errorResult(code, error) {
@@ -245,7 +252,7 @@ export function createMcpServer({
     {
       title: 'OPL Flow · 决策看板',
       description:
-        '查看 OPL Flow 中文决策看板：后台事件引擎状态、需拍板事项、待批归档、运行中任务与待处理事件队列。所有参数均可留空。',
+        '查看 OPL Flow 中文决策看板：后台事件引擎状态、需拍板事项、待批归档、运行中任务、算力池节点与运行租约、以及待处理事件队列。所有参数均可留空。',
       inputSchema: openInputSchema,
       annotations: {
         readOnlyHint: true,

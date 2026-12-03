@@ -11,7 +11,7 @@ import re
 import sys
 import typer
 from fleet_inventory import collect_inventory
-from .fleet_common import FleetError, GPU_APIS, LOCAL_DISPATCH_ADAPTERS, configure_instance, install_fleet_command, node_identity, normalize_node_id, parse_requirements, run, utc_now, write_instance_pointer
+from .fleet_common import FleetError, GPU_APIS, LOCAL_DISPATCH_ADAPTERS, STATE_ROOT, configure_instance, install_fleet_command, node_identity, normalize_node_id, parse_requirements, run, utc_now, write_instance_pointer
 from .fleet_control import control_commit, manifest, node_registry
 from .fleet_reconcile import fetch_state_file, fleet_repositories, join, reconcile, record_receipt, remote_asset_catalog
 from .fleet_lease import acquire_lease_record, active_lease_map, lease_lock, public_lease, read_lease_store, reap_expired_leases, release_lease_record, renew_lease_record, score_node_candidate, select_nodes, write_lease_store
@@ -22,9 +22,10 @@ from .fleet_queue import plan_queue
 from .fleet_adapter import dispatch_complete, dispatch_group_plan, dispatch_group_run, dispatch_group_status, dispatch_run
 
 try:
-    from .. import opl_events
+    from .. import opl_events, opl_state_store as state_store
 except ImportError:  # Direct script execution.
     import opl_events
+    import opl_state_store as state_store
 from .fleet_workspace import workspace_command
 from .fleet_workflow import workflow_command, workflow_status, set_flagship
 
@@ -106,7 +107,7 @@ def fleet_select(args: argparse.Namespace) -> int:
     max_age = int((manifest().get("inventory") or {}).get("max_age_hours", 36))
     include_wakeable = bool(getattr(args, "include_wakeable", False))
     include_on_demand = bool(getattr(args, "include_on_demand", False))
-    routes = read_routes()["routes"] if (include_wakeable or include_on_demand) else None
+    routes = read_routes()["routes"]
     selected = select_nodes(
         remote_asset_catalog(),
         required=required,
@@ -189,6 +190,25 @@ def fleet_run_command(args: argparse.Namespace) -> int:
         if isinstance(exec_res, dict) and isinstance(exec_res.get("exit_code"), int) and exec_res["exit_code"] != 0:
             return int(exec_res["exit_code"])
         return 1
+    return 0
+
+
+def fleet_runs_command(args: argparse.Namespace) -> int:
+    limit = int(getattr(args, "limit", 20))
+    if not 1 <= limit <= 100:
+        raise FleetError("runs limit must be between 1 and 100")
+    rows = state_store.read_run_history_sqlite(STATE_ROOT, limit=limit, error_cls=FleetError)
+    print(
+        json.dumps(
+            {
+                "schema": state_store.RUN_HISTORY_SCHEMA,
+                "count": len(rows),
+                "runs": rows,
+            },
+            indent=2,
+            sort_keys=True,
+        )
+    )
     return 0
 
 def fleet_doctor(node_id: str) -> int:
@@ -581,6 +601,14 @@ def _cmd_run_pool(
     return _ns(ctx, "run")
 
 
+@cli_app.command("runs", help="inspect recent sanitized opl-fleet run execution history")
+def _cmd_runs(
+    ctx: typer.Context,
+    limit: int = 20,
+) -> argparse.Namespace:
+    return _ns(ctx, "runs")
+
+
 @power_app.command("status")
 def _cmd_power_status(ctx: typer.Context, node_id: str) -> argparse.Namespace:
     return _ns(ctx, "power", power_action="status")
@@ -929,6 +957,8 @@ def main(argv: list[str] | None = None) -> int:
         return fleet_select(args)
     if args.action == "run":
         return fleet_run_command(args)
+    if args.action == "runs":
+        return fleet_runs_command(args)
     if args.action == "power":
         return fleet_power_command(args)
     if args.action == "dispatch":

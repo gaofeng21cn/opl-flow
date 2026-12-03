@@ -123,7 +123,7 @@ def node_registry(*, control_root: Path | None = None) -> dict[str, Any]:
         scheduling = policy["scheduling"]
         if (
             not isinstance(scheduling, dict)
-            or set(scheduling) - {"priority"}
+            or set(scheduling) - {"priority", "network_tier", "site"}
             != {
                 "requires_ac",
                 "min_free_gb",
@@ -138,6 +138,20 @@ def node_registry(*, control_root: Path | None = None) -> dict[str, Any]:
                     not isinstance(scheduling["priority"], int)
                     or isinstance(scheduling["priority"], bool)
                     or not 0 <= scheduling["priority"] <= 1000
+                )
+            )
+            or (
+                "network_tier" in scheduling
+                and (
+                    not isinstance(scheduling["network_tier"], str)
+                    or scheduling["network_tier"] not in {"lan", "wan", "remote_unreliable"}
+                )
+            )
+            or (
+                "site" in scheduling
+                and (
+                    not isinstance(scheduling["site"], str)
+                    or not re.fullmatch(r"[a-z0-9-]{1,40}", scheduling["site"])
                 )
             )
             or not isinstance(scheduling["requires_ac"], bool)
