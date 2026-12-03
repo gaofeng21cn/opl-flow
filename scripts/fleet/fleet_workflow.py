@@ -169,7 +169,7 @@ def apply_profile(content: str, expected_sha256: str | None) -> bool:
         if not isinstance(metadata, dict) or metadata.get("api_version") != "2.0":
             return False
         applied = subprocess.run(
-            [command, "daemon", "apply-codex-profile", "--json"], input=json.dumps(payload),
+            [command, "daemon", "apply-codex-profile", "--json"], input=json.dumps(payload, ensure_ascii=False),
             env=environment, text=True, capture_output=True, timeout=120, check=False,
         )
         # Caller reads back the selected file. Never retry an unknown write.

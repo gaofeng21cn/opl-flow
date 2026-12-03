@@ -36,6 +36,19 @@ class ProfileWriterTests(unittest.TestCase):
             "content": content, "expected_path": str(target / "AGENTS.md"), "expected_sha256": previous,
         })
 
+    def test_v2_preserves_utf8_chinese_without_ascii_escaping(self):
+        target = Path("/temporary/fleet-codex")
+        content = "# 中文全局指令\n保留 UTF-8 原文。\n"
+        replies = [subprocess.CompletedProcess([], 0, stdout='{"api_version":"2.0"}'),
+                   subprocess.CompletedProcess([], 0)]
+        with (mock.patch.object(workflow.shutil, "which", return_value="/bin/opl"),
+              mock.patch.object(common, "effective_codex_home", return_value=target),
+              mock.patch.object(workflow.subprocess, "run", side_effect=replies) as run):
+            self.assertTrue(workflow.apply_profile(content, None))
+        raw_input = run.call_args_list[1].kwargs["input"]
+        self.assertIn("中文全局指令", raw_input)
+        self.assertNotIn("\\u", raw_input)
+
     def test_unrecognized_version_and_lost_write_never_fall_back(self):
         for version in ("0.3.27", "broken", '{"api_version":"3.0"}'):
             success, calls, *_ = self.run_writer(version)
