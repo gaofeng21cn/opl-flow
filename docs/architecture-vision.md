@@ -11,20 +11,24 @@ from currently implemented behavior.
 
 ## 1. One-Sentence Positioning
 
-**OPL Flow is a human-sovereign, cross-carrier, cross-machine personal work
-control plane and engineering methodology package**: delivered as a single
-repository with two layers (a lightweight baseline layer plus an opt-in full
-control-plane engine), centered on a private Beads/Dolt ledger, zero-token
-peer routing across Codex, AntiGravity, and OPL DSH, a single canonical MCP App
-dashboard, Fleet continuity, and Git worktree custody, while remaining strictly
-orthogonal to OPL Framework, OPL App, OPL Release, and Standard Agents.
+**OPL Flow is a human-sovereign personal objective ledger and cross-carrier
+session coordinator, paired in-repo with a zero-reverse-dependency self-hosted
+capability runner pool (`OPL Fleet`)**: delivered as a single repository with
+two user-facing layers (a lightweight zero-daemon baseline plus an opt-in
+persistent control plane), centered on a private Beads/Dolt ledger,
+Obsidian + Linear projections, zero-token local multi-session coordination and
+worktree collision protection across Codex and AntiGravity, a single canonical
+`decision-dashboard` MCP App, and a clean standalone `opl-fleet` CLI contract
+usable by external callers (such as `Remote Compute` MCP) without coupling to
+Flow's business modules.
 
-## 2. Single-Repository Two-Layer Model
+## 2. Single-Repository Packaging & Internal Module Boundaries
 
-| Layer | Purpose | Runtime Prerequisite | Core Contents |
+| Layer / Sub-Plane | Purpose | Runtime Prerequisite | Core Contents |
 | :--- | :--- | :--- | :--- |
-| **Layer 1 · Lightweight Baseline** | Portable personal instructions, engineering methods, and capability intent usable by any OPL/Codex/AntiGravity/DSH user | Zero background daemon and zero private instance repository required | `profile/manifest.json` -> `templates/AGENTS.md` / `TASTE.md`; 3 router Skills (`opl-flow`, `software-development`, `manage-codex-tasks`); `contracts/workflow-policy.json`; optional AntiGravity baseline templates |
-| **Layer 2 · Full Control Plane & Fleet Engine** | Durable cross-repo/cross-carrier/cross-machine execution continuity with zero capability degradation | Opt-in via `$opl-flow start` / `opl-flow up` and a private `opl-instance-<owner>` repository | Zero-token event router (`opl_events.py`, `opl_service.py`), local session discovery (`opl_session_discovery.py`), carrier bridges (`opl_{codex,antigravity,dsh}_bridge.py`), Beads/Dolt & Obsidian/Linear sync (`opl_ledger.py`, `opl_supervisor.py`), Fleet orchestration & CAS owner migration (`opl_execution.py`, `opl_task_owner.py`, `scripts/fleet/*`), and Worktree custody/absorption audit (`worktree_*.py`) |
+| **Layer 1 · Lightweight Baseline** | Portable personal instructions, engineering methods, and capability intent usable on any machine | Zero background daemon and zero private instance repository required | `profile/manifest.json` -> `templates/AGENTS.md` / `TASTE.md`; 3 router Skills (`opl-flow`, `software-development`, `manage-codex-tasks`); `contracts/workflow-policy.json`; optional AntiGravity baseline templates |
+| **Layer 2A · Flow Control Core** | Personal cross-carrier objective ledger, readable human archives, and single-machine multi-session anti-collision | Opt-in via `$opl-flow start` / `opl-flow up` and a private `opl-instance-<owner>` repository | Zero-token event router (`opl_events.py`, `opl_service.py`), local session discovery (`opl_session_discovery.py`), carrier bridges (`opl_{codex,antigravity,dsh}_bridge.py`), Beads/Dolt & Obsidian/Linear sync (`opl_ledger.py`, `opl_supervisor.py`), Worktree custody/absorption audit (`worktree_*.py`), and `decision-dashboard` MCP App |
+| **Layer 2B · Fleet Runner Core + Continuity Bridge** | Self-hosted capability runner pool (`opl-fleet`) with zero reverse dependencies on Flow business modules, plus lazy-loaded Flow continuity bridges | Standalone via `opl-fleet` (`--instance-pointer`, `--routes`, `--state-root`) or Instance-backed | **Runner Core** (`fleet_inventory.py`, `workspace_inventory.py`, `fleet_{common,features,control,lease,runner,dispatch,attempts,queue,cli}.py`, enforced by AST import gate in `tests/test_fleet_boundaries.py`) + **Continuity Bridge** (`fleet_{reconcile,flow_baseline,workflow,workspace,adapter,execution}.py`, `opl_execution.py`, `opl_task_owner.py`) |
 
 ## 3. Core Architectural Principles
 

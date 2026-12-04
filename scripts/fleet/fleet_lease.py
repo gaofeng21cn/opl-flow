@@ -19,8 +19,16 @@ except (ImportError, ValueError):  # Direct script execution.
     import opl_state_store as state_store
 
 
+def _active_state_root(state_root: Path | None = None) -> Path:
+    if state_root is not None:
+        return state_root
+    if STATE_ROOT != fleet_common.DEFAULT_STATE_ROOT:
+        return STATE_ROOT
+    return fleet_common.effective_state_root()
+
+
 def lease_paths(state_root: Path | None = None) -> tuple[Path, Path]:
-    root = state_root or STATE_ROOT
+    root = _active_state_root(state_root)
     db_path, lock_path, _ = state_store.lease_db_paths(root)
     return db_path, lock_path
 
@@ -235,7 +243,7 @@ def lease_lock(
 
 
 def read_lease_store(*, state_root: Path | None = None) -> dict[str, Any]:
-    root = state_root or STATE_ROOT
+    root = _active_state_root(state_root)
     return state_store.read_lease_sqlite_store(
         root,
         empty_factory=empty_lease_store,
@@ -249,7 +257,7 @@ def write_lease_store(
     *,
     state_root: Path | None = None,
 ) -> None:
-    root = state_root or STATE_ROOT
+    root = _active_state_root(state_root)
     state_store.write_lease_sqlite_store(
         root,
         payload,

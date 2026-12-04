@@ -15,12 +15,10 @@ import shutil
 import subprocess
 import tempfile
 import uuid
-import opl_execution
 from . import fleet_common
 from .fleet_common import EXECUTION_REQUIREMENTS_SCHEMA, FleetError, GPU_APIS, LEASE_PHASES, LEASE_WORKLOAD_CLASSES, MAX_EXECUTION_OUTPUT_BYTES, MAX_EXECUTION_REQUIREMENTS_BYTES, PREEMPTIBLE_WORKLOAD_CLASSES, REMOTE_EXECUTION_TIMEOUT_SECONDS, REMOTE_EXECUTOR, dispatch_adapter, normalize_node_id, parse_requirements, parse_utc, run, utc_now
-from .fleet_control import control_commit, manifest, node_registry
+from .fleet_control import control_commit, manifest, node_registry, remote_asset_catalog
 from .fleet_features import gpu_profiles
-from .fleet_reconcile import remote_asset_catalog
 from .fleet_lease import acquire_lease_record, active_lease_map, lease_lock, public_lease, read_lease_store, release_lease_record, select_nodes, validate_owner_id, validate_role, validate_ttl
 from .fleet_runner import assert_lease_admission, assert_runner_role_node, assert_runner_role_workload, build_admission_receipt, controller_guard, data_job_admission, doctor_result, power_wake, probe_route_reachability, read_routes, resolve_ssh_alias, runner_role_nodes, verify_lease_record
 
@@ -150,17 +148,27 @@ def dispatch_adapter_from_args(args: argparse.Namespace) -> str:
     explicit = getattr(args, "adapter", None)
     return str(explicit if explicit is not None else requirements["adapter"])
 
+def _load_execution_contract() -> Any:
+    """Lazy-load Flow execution handoff validator only when --handoff-json is used."""
+    try:
+        from .. import opl_execution as contract
+    except (ImportError, ValueError):
+        import opl_execution as contract
+    return contract
+
+
 def worker_handoff(args: argparse.Namespace) -> dict[str, Any] | None:
     source = getattr(args, "handoff_json", None)
     if not source:
         return None
+    contract = _load_execution_contract()
     try:
         if source.startswith("@"):
             path = Path(source[1:]).expanduser()
             if path.stat().st_size > 32768:
                 raise FleetError("worker handoff exceeds size limit")
             source = path.read_text(encoding="utf-8")
-        handoff = opl_execution.validate_handoff(json.loads(source))
+        handoff = contract.validate_handoff(json.loads(source))
         if getattr(args, "owner_task", None) not in (None, handoff["objective_id"]):
             raise FleetError("dispatch owner task does not match worker handoff")
         return handoff
@@ -168,8 +176,35 @@ def worker_handoff(args: argparse.Namespace) -> dict[str, Any] | None:
         raise FleetError(str(exc)) from exc
 
 
+def _worker_binding_from_args(
+    args: argparse.Namespace,
+    handoff: dict[str, Any] | None,
+) -> dict[str, str] | None:
+    raw_digest = getattr(args, "binding_sha256", None)
+    if handoff and raw_digest:
+        raise FleetError("pass either --handoff-json or --binding-sha256, not both")
+    if handoff:
+        return _load_execution_contract().handoff_binding(handoff)
+    if raw_digest:
+        digest = str(raw_digest).strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise FleetError("binding_sha256 must be a 64-character hex SHA-256 digest")
+        owner_task = validate_owner_id(getattr(args, "owner_task", None), "owner task", required=True)
+        assert owner_task is not None
+        attempt_id = str(getattr(args, "attempt_id", None) or getattr(args, "owner_run", None) or owner_task).strip()
+        owner_id = str(getattr(args, "owner_thread", None) or owner_task).strip()
+        return {
+            "attempt_id": attempt_id,
+            "objective_id": owner_task,
+            "owner_id": owner_id,
+            "handoff_sha256": digest,
+        }
+    return None
+
+
 def dispatch_request(args: argparse.Namespace) -> dict[str, Any]:
     handoff = worker_handoff(args)
+    worker_binding = _worker_binding_from_args(args, handoff)
     requirements = read_execution_requirements(getattr(args, "requirements_json", None))
     adapter = str(request_value(args, requirements, "adapter", "lease-only"))
     metadata = dispatch_adapter(adapter)
@@ -237,7 +272,7 @@ def dispatch_request(args: argparse.Namespace) -> dict[str, Any]:
         raise FleetError(f"{adapter} does not accept a Fleet node")
     return {
         "adapter": adapter,
-        **({"worker_binding": opl_execution.handoff_binding(handoff)} if handoff else {}),
+        **({"worker_binding": worker_binding} if worker_binding else {}),
         "adapter_status": metadata["status"],
         "requires_fleet": metadata["requires_fleet"],
         "execution": metadata["execution"],
@@ -805,7 +840,7 @@ def fleet_dispatch_execute(args: argparse.Namespace) -> int:
         if lease[field] != expected:
             raise FleetError(f"dispatch {field.replace('_', ' ')} mismatch")
     binding = lease.get("worker_binding")
-    supplied = opl_execution.handoff_binding(handoff) if handoff else None
+    supplied = _worker_binding_from_args(args, handoff)
     if binding != supplied:
         raise FleetError("execution handoff does not match the acquired lease")
     minimum_ttl = max(int(args.min_ttl_seconds), int(args.timeout_seconds) + 30)
@@ -1107,7 +1142,7 @@ def _record_fleet_run_history(
     }
     try:
         state_store.append_run_history_sqlite(
-            state_root or fleet_common.STATE_ROOT,
+            state_root or fleet_common.effective_state_root(),
             record,
             error_cls=FleetError,
         )
@@ -1174,7 +1209,7 @@ def record_external_run_history(
         "skipped": [],
     }
     state_store.append_run_history_sqlite(
-        state_root or fleet_common.STATE_ROOT,
+        state_root or fleet_common.effective_state_root(),
         record,
         error_cls=FleetError,
     )

@@ -155,6 +155,218 @@ class FleetBoundaryTests(unittest.TestCase):
             {"ok": True, "result": {"ok": False, "drift": ["flow-baseline.carrier_missing"]}},
         )
 
+    def test_fleet_runner_core_has_zero_top_level_flow_reverse_dependencies(self):
+        scripts_root = Path(fleet.__file__).resolve().parent
+        fleet_pkg = scripts_root / "fleet"
+        runner_core_files = (
+            scripts_root / "opl_runtime.py",
+            scripts_root / "opl_state_store.py",
+            scripts_root / "fleet_inventory.py",
+            fleet_pkg / "workspace_inventory.py",
+            fleet_pkg / "fleet_common.py",
+            fleet_pkg / "fleet_features.py",
+            fleet_pkg / "fleet_control.py",
+            fleet_pkg / "fleet_lease.py",
+            fleet_pkg / "fleet_runner.py",
+            fleet_pkg / "fleet_dispatch.py",
+            fleet_pkg / "fleet_attempts.py",
+            fleet_pkg / "fleet_queue.py",
+            fleet_pkg / "fleet_cli.py",
+        )
+        forbidden_modules = frozenset(
+            {
+                "opl_ledger",
+                "opl_events",
+                "opl_execution",
+                "opl_supervisor",
+                "opl_workflow",
+                "opl_task_owner",
+                "opl_session_discovery",
+                "opl_app_contribution",
+                "opl_codex_bridge",
+                "opl_antigravity_bridge",
+                "opl_dsh_bridge",
+                "opl_cli",
+                "worktree_lifecycle",
+                "worktree_fleet_audit",
+                "worktree_guard_core",
+                "fleet_reconcile",
+                "fleet_workspace",
+                "fleet_workflow",
+                "fleet_flow_baseline",
+                "fleet_adapter",
+                "fleet_execution",
+            }
+        )
+
+        def collect_module_level_imports(tree: ast.AST) -> set[str]:
+            found: set[str] = set()
+            stack = list(getattr(tree, "body", ()))
+            while stack:
+                stmt = stack.pop()
+                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    continue
+                if isinstance(stmt, ast.Import):
+                    for alias in stmt.names:
+                        found.add(alias.name.split(".")[-1])
+                elif isinstance(stmt, ast.ImportFrom):
+                    if stmt.module:
+                        found.add(stmt.module.split(".")[-1])
+                    for alias in stmt.names:
+                        found.add(alias.name.split(".")[-1])
+                else:
+                    for field_val in ast.iter_child_nodes(stmt):
+                        if isinstance(field_val, ast.stmt):
+                            stack.append(field_val)
+            return found
+
+        for path in runner_core_files:
+            with self.subTest(module=path.name):
+                self.assertTrue(path.is_file(), f"missing runner core file: {path}")
+                imported = collect_module_level_imports(ast.parse(path.read_text(encoding="utf-8")))
+                leaked = sorted(imported & forbidden_modules)
+                self.assertEqual(
+                    leaked,
+                    [],
+                    f"{path.name} leaked top-level Flow/continuity imports: {leaked}",
+                )
+
+    def test_global_cli_overrides_preserve_readonly_external_routes_and_structured_power_errors(self):
+        import datetime as dt
+        import io
+        import contextlib
+
+        state_dir = self.root / "custom-state"
+        routes_file = self.root / "external-routes.json"
+        pointer_file = self.root / "external-pointer.json"
+        inst = self.instance("external-inst")
+        pointer_file.write_text(json.dumps({"path": str(inst), "future_meta": True}), encoding="utf-8")
+        pointer_file.chmod(0o644)
+        routes_file.write_text(
+            json.dumps(
+                {
+                    "routes": {
+                        "fictional-ws": {
+                            "ssh": "fictional-ws-ssh",
+                            "power_control": {
+                                "kind": "wol",
+                                "mac": "02:00:00:00:00:ab",
+                                "broadcast": "192.0.2.255",
+                                "sleep_command": "systemctl suspend",
+                            },
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        routes_file.chmod(0o644)
+
+        now = dt.datetime(2026, 12, 4, 0, 0, tzinfo=dt.timezone.utc)
+        fleet.acquire_lease_record(
+            node_id="fictional-ws",
+            owner_task="rc-job-1",
+            owner_thread="rc-job-1",
+            owner_run="rc-job-1",
+            role=None,
+            workload_class="job",
+            priority=300,
+            preemptible=False,
+            phase="interruptible",
+            ttl_seconds=600,
+            control_revision="c" * 40,
+            admission={
+                "checked_at": now.isoformat(),
+                "inventory_age_seconds": 0,
+                "requirements": [],
+                "min_memory_gb": 0,
+                "power_ok": True,
+                "storage_ok": True,
+                "thermal_ok": True,
+                "interactive_busy": False,
+                "busy": False,
+                "work_volume_ready": True,
+            },
+            state_root=state_dir,
+            now=now,
+        )
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.object(fleet.fleet_common, "utc_now", return_value=now), mock.patch(
+            "fleet.fleet_lease.utc_now", return_value=now
+        ):
+            rc = cli.main(
+                [
+                    "--instance-pointer",
+                    str(pointer_file),
+                    "--routes",
+                    str(routes_file),
+                    "--state-root",
+                    str(state_dir),
+                    "power",
+                    "sleep",
+                    "fictional-ws",
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc, 1)
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload["schema"], "opl_fleet_error.v1")
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["error_code"], "active_lease")
+        self.assertEqual(routes_file.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(pointer_file.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(json.loads(pointer_file.read_text(encoding="utf-8"))["future_meta"], True)
+
+    def test_dispatch_binding_sha256_works_without_loading_opl_execution(self):
+        from fleet import fleet_dispatch
+
+        digest = "a" * 64
+        args = cli.parse_args(
+            [
+                "dispatch",
+                "acquire",
+                "--owner-task",
+                "standalone-task-1",
+                "--owner-thread",
+                "standalone-thread-1",
+                "--attempt-id",
+                "att-standalone-1",
+                "--binding-sha256",
+                digest,
+                "--adapter",
+                "ssh-session",
+            ]
+        )
+        with mock.patch.object(fleet_dispatch, "_load_execution_contract", side_effect=AssertionError("must not load opl_execution")):
+            req = fleet_dispatch.dispatch_request(args)
+        self.assertEqual(
+            req["worker_binding"],
+            {
+                "attempt_id": "att-standalone-1",
+                "objective_id": "standalone-task-1",
+                "owner_id": "standalone-thread-1",
+                "handoff_sha256": digest,
+            },
+        )
+
+    def test_install_cli_runs_standalone_without_instance(self):
+        import contextlib
+        import io
+
+        fake_home = self.root / "standalone-home"
+        out = io.StringIO()
+        with (
+            mock.patch.object(common.Path, "home", return_value=fake_home),
+            contextlib.redirect_stdout(out),
+        ):
+            rc = cli.main(["install-cli", "--json"])
+        self.assertEqual(rc, 0)
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload["schema"], "opl_fleet_cli_install.v1")
+        self.assertEqual(Path(payload["path"]), fake_home / ".local/bin/opl-fleet")
+        self.assertTrue((fake_home / ".local/bin/opl-fleet").is_symlink())
+
 
 if __name__ == "__main__":
     unittest.main()

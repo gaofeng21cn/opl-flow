@@ -5,16 +5,17 @@ from __future__ import annotations
 import contextlib
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, Iterator
+import re
+from typing import Annotated, Any, Iterator
+from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt
 
 from . import fleet_common
 from .fleet_common import FleetError, normalize_node_id, parse_utc, utc_now
 from .fleet_lease import read_lease_store, release_lease_record, renew_lease_record
 
 try:
-    from .. import opl_execution, opl_state_store as state_store
+    from .. import opl_state_store as state_store
 except (ImportError, ValueError):  # Direct script execution.
-    import opl_execution
     import opl_state_store as state_store
 
 
@@ -55,8 +56,51 @@ FORBIDDEN_TELEMETRY_FIELDS = [
 ]
 
 
+_RAW_SECRET_PATTERN = re.compile(
+    r"(?:^|[\s=:'\"])(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{6,}|glpat-[A-Za-z0-9_-]{6,}|AKIA[0-9A-Z]{8,}|Bearer\s+\S{6,}|-----BEGIN\s+)"
+)
+_FORBIDDEN_PRIVACY_KEYS = frozenset(FORBIDDEN_TELEMETRY_FIELDS)
+
+
+class _AttemptBudgetUsageModel(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    elapsed_seconds: Annotated[StrictInt | StrictFloat, Field(ge=0)] | None = None
+    tokens_used: Annotated[StrictInt, Field(ge=0)] | None = None
+    estimated_cost_usd: Annotated[StrictInt | StrictFloat, Field(ge=0)] | None = None
+
+
+def _validate_ref_id(value: Any, label: str) -> str:
+    if not isinstance(value, str) or not value.strip() or len(value) > 512 or any(c in value for c in "\x00\r\n"):
+        raise FleetError(f"{label} must be a non-empty bounded reference")
+    return value
+
+
+def _validate_budget_usage_dict(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise FleetError("budget_usage must be an object")
+    fleet_common.runtime.validate_model(_AttemptBudgetUsageModel, value, error_cls=FleetError)
+    return deepcopy(value)
+
+
+def _sanitize_payload(payload: Any, *, label: str) -> None:
+    def _walk(node: Any, path: str) -> None:
+        if isinstance(node, dict):
+            for key, value in node.items():
+                key_str = str(key)
+                if key_str in _FORBIDDEN_PRIVACY_KEYS or key_str.lower() in _FORBIDDEN_PRIVACY_KEYS:
+                    raise FleetError(f"{label} contains forbidden privacy field: {path}.{key_str}")
+                _walk(value, f"{path}.{key_str}")
+        elif isinstance(node, list):
+            for idx, item in enumerate(node):
+                _walk(item, f"{path}[{idx}]")
+        elif isinstance(node, str) and _RAW_SECRET_PATTERN.search(node):
+            raise FleetError(f"{path} appears to contain a raw secret value")
+
+    _walk(payload, label)
+
+
 def _resolve_state_root(state_root: Path | None) -> Path:
-    return state_root or fleet_common.STATE_ROOT
+    return state_root or fleet_common.effective_state_root()
 
 
 def attempt_paths(state_root: Path | None = None) -> tuple[Path, Path]:
@@ -90,10 +134,7 @@ def _write_attempt_store(payload: dict[str, Any], *, state_root: Path | None = N
 
 
 def _sanitize_record(record: dict[str, Any]) -> dict[str, Any]:
-    try:
-        opl_execution.sanitize_check(record, label="attempt_record")
-    except opl_execution.ExecutionError as exc:
-        raise FleetError(str(exc)) from exc
+    _sanitize_payload(record, label="attempt_record")
     return record
 
 
@@ -253,15 +294,9 @@ def heartbeat_attempt(
     now_iso = now_dt.isoformat()
 
     if checkpoint_ref is not None:
-        try:
-            opl_execution.identity(checkpoint_ref, "checkpoint_ref")
-        except opl_execution.ExecutionError as exc:
-            raise FleetError(str(exc)) from exc
+        _validate_ref_id(checkpoint_ref, "checkpoint_ref")
     if budget_usage is not None:
-        try:
-            opl_execution._validate_budget_usage(budget_usage)
-        except opl_execution.ExecutionError as exc:
-            raise FleetError(str(exc)) from exc
+        _validate_budget_usage_dict(budget_usage)
 
     with _attempts_lock(state_root=state_root):
         store = read_attempt_store(state_root=state_root)
@@ -340,10 +375,7 @@ def finish_attempt(
     now_iso = now_dt.isoformat()
 
     if budget_usage is not None:
-        try:
-            opl_execution._validate_budget_usage(budget_usage)
-        except opl_execution.ExecutionError as exc:
-            raise FleetError(str(exc)) from exc
+        _validate_budget_usage_dict(budget_usage)
 
     with _attempts_lock(state_root=state_root):
         store = read_attempt_store(state_root=state_root)
@@ -481,10 +513,7 @@ def suspend_attempt(
     state_root: Path | None = None,
     now: Any = None,
 ) -> dict[str, Any]:
-    try:
-        opl_execution.identity(checkpoint_ref, "checkpoint_ref")
-    except opl_execution.ExecutionError as exc:
-        raise FleetError(str(exc)) from exc
+    _validate_ref_id(checkpoint_ref, "checkpoint_ref")
     now_dt = now if now is not None else utc_now()
     if isinstance(now_dt, str):
         now_dt = parse_utc(now_dt)
@@ -620,8 +649,5 @@ def observe_attempts(
         "attempts": projected,
         "forbidden_fields": list(FORBIDDEN_TELEMETRY_FIELDS),
     }
-    try:
-        opl_execution.sanitize_check(payload, label="attempt_telemetry")
-    except opl_execution.ExecutionError as exc:
-        raise FleetError(str(exc)) from exc
+    _sanitize_payload(payload, label="attempt_telemetry")
     return payload

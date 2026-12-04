@@ -29,8 +29,19 @@ from .fleet_common import CONFIG_PATH, FLOW_ROOT, FleetError, NODE_ID_PATTERN, P
 
 
 from .fleet_control import (
-    manifest, managed_repository_owner, node_registry, checkout_commit, update_flow, update_control, github_repository_from_remote, git_value, restart_after_flow_update,
+    manifest, managed_repository_owner, node_registry, checkout_commit, update_checkout, update_control, github_repository_from_remote, git_value, fetch_state_file, remote_asset_catalog,
 )
+
+
+def update_flow() -> str:
+    return update_checkout(FLOW_ROOT, label="OPL Flow")
+
+
+def restart_after_flow_update(previous: str, current: str) -> None:
+    if previous == current:
+        return
+    script = fleet_common.FLEET_ENTRY_SCRIPT
+    os.execv(sys.executable, [sys.executable, str(script), *sys.argv[1:]])
 
 def pet_manifest(
     spec: dict[str, Any],
@@ -1447,36 +1458,4 @@ def join(args: argparse.Namespace) -> int:
     print(json.dumps(receipt, indent=2, sort_keys=True))
     return 0 if receipt["state"] == "CURRENT" else 1
 
-def fetch_state_file(relative: str) -> str:
-    spec = manifest()
-    command = [
-        "gh",
-        "api",
-        "-H",
-        "Accept: application/vnd.github.raw+json",
-        f"repos/{spec['repository']}/contents/{relative}?ref=state",
-    ]
-    attempt_delays = (0, 0.25, 0.75)
-    for delay in attempt_delays:
-        if delay:
-            time.sleep(delay)
-        try:
-            result = run(command, check=False, timeout=10)
-        except subprocess.TimeoutExpired as exc:
-            suffix = f": request timed out after {exc.timeout} seconds"
-            continue
-        if result.returncode == 0:
-            return result.stdout
-        detail = " ".join((result.stderr or result.stdout).split())[:240]
-        suffix = f": {detail}" if detail else f" (exit {result.returncode})"
-    raise FleetError(
-        f"fleet state file is unavailable after {len(attempt_delays)} attempts: {relative}{suffix}"
-    )
-
-def remote_asset_catalog() -> dict[str, Any]:
-    payload = json.loads(fetch_state_file("ASSETS.json"))
-    if not isinstance(payload, dict) or payload.get("schema") != "codex_fleet_assets.v1":
-        raise FleetError("fleet asset catalog is invalid")
-    if not isinstance(payload.get("nodes"), list):
-        raise FleetError("fleet asset nodes are invalid")
-    return payload
+# fetch_state_file and remote_asset_catalog live in fleet_control and are re-exported above.

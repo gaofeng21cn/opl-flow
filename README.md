@@ -10,30 +10,35 @@
 
 <h1 align="center">OPL Flow</h1>
 
-<p align="center"><strong>Cross-carrier, cross-machine personal work control plane and engineering methodology package</strong></p>
+<p align="center"><strong>Personal cross-carrier objective ledger &amp; session coordinator, with an in-repo self-hosted capability runner pool (OPL Fleet)</strong></p>
 
 <p align="center">
   <img src="assets/branding/opl-flow-coordination.png" alt="OPL Flow routes goals and events through Router and Worker to outcomes, with Ledger preserving ongoing work and Fleet providing execution support when needed" width="100%" />
 </p>
 
-OPL Flow helps **Codex and AntiGravity** work together without losing
-long-running goals or colliding in shared workspaces. Delivered as a
-**single-repo, two-layer package** (see
-[architecture vision](docs/architecture-vision.md)), it lets you start lightweight
-and scale up only when your work demands it:
+OPL Flow coordinates **Codex and AntiGravity** around one durable objective
+ledger and collision-safe local workspaces, while housing **OPL Fleet** as a
+zero-reverse-dependency self-hosted capability runner pool in the same
+repository (see [architecture vision](docs/architecture-vision.md)):
 
 - **Layer 1 · Lightweight Baseline (Zero Daemon)**: Keep your personal
   instructions (`AGENTS.md` / `TASTE.md`), three focused workflow skills
   (`$opl-flow`, `$software-development`, `$manage-codex-tasks`), capability
   guardrails, and optional AntiGravity templates portable across tools—ready
   to use with no background service or private tracking repo.
-- **Layer 2 · Persistent Tracking & Multi-Machine Fleet (Opt-in, Non-Degraded)**:
-  When tasks span days, tools, or machines, turn on durable goal tracking across
-  sessions (backed by a private Beads/Dolt Ledger, readable Obsidian + Bases
-  archives, and optional Linear cards), a zero-token background router that spots
-  live chats and prevents concurrent workspace edits across **Codex and
-  AntiGravity** (git worktree isolation), cross-machine handoff and capacity
-  management (Fleet), and a shared visual cockpit (`decision-dashboard` MCP App).
+- **Layer 2A · Flow Control Core (Opt-in)**: Turn on durable goal tracking
+  across sessions (backed by a private Beads/Dolt Ledger, readable Obsidian +
+  Bases archives, and optional Linear cards), zero-token local session discovery
+  and git worktree anti-collision across **Codex and AntiGravity**, and a single
+  canonical visual cockpit (`decision-dashboard` MCP App).
+- **Layer 2B · OPL Fleet Runner Core &amp; Continuity Bridge (In-Repo Decoupled)**:
+  Isolates node inventory, capability scoring (`select`), leased runner-pool
+  execution (`run` / `run-record`), CAS leases (`lease`), on-demand power
+  transitions (`power --json`), and sanitized attempt telemetry with zero
+  reverse dependencies on Flow business modules—callable directly via
+  `opl-fleet` (`--instance-pointer`, read-only `--routes`, `--state-root`) by
+  external consumers such as `Remote Compute` MCP, while lazily loading Flow
+  continuity bridges only when cross-machine handoff is requested.
 
 Flow is optional. Its absence does not block Codex, OPL Base, the App, another
 Package, or domain work. A missing recommended capability degrades the
