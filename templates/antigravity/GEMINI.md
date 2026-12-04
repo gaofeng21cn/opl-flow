@@ -7,10 +7,11 @@
 - 实操前先回读远端分支保护细则（`gh api .../branches/main/protection`）与 PR 状态（`gh pr view`）：切分支提 PR 并等待必选 CI 全绿（`mergeStateStatus: CLEAN`）；当 `required_approving_review_count == 0` 时直接通过 `gh pr merge --merge --delete-branch`（严禁 `--admin`）合入并切回 `main` 执行 `git pull --ff-only`。仅在需要他人审批、必选检查未通过或用户要求停在待审 PR 时暂停。
 
 ## AntiGravity 会话与 Prompt Cache 效率纪律
-- **控制 Plan Mode 切换频率**：进出 Plan Mode 会改动系统前缀并击穿 Prompt Cache。简单或边界明确的改动不进入 Plan Mode；复杂方案只进入一次、定稿后一次性退出并连续执行。
+- **双模型 Plan-Execute 快切与切换频率纪律**：进出 Plan Mode 会改动系统前缀并导致规划模型冷重算（`cache_hit` 从 93.7% 跌至 51%）。简单或边界明确的跟进指令，不在规划模型多轮读文件，1～2 句直接 `exit_plan_mode` 交由执行模型连续完成；复杂方案只规划一次，大改造拆小批次或外派 Codex/子代理，避免在 `>250k` 上下文反复触发 `[plan review]` 回跳。
 - **排障截图定位后硬切换，不带图滚长会话**：长会话（>150k tokens）严禁直接 `read_file` 图片，视觉检查统一委托独立 `research` 子代理返回纯文本结论。含用户排障截图的会话一旦完成根因定位，接下来需改多文件或跨仓重构时，**先输出 <=5 行纯文本交接摘要并提示新开纯文本会话（或先 `/compact`）**。
-- **视觉/看图子代理短生命周期隔离**：带图质检子代理每次只审 1～3 帧即返回纯文本结论并结束，绝不滚成 >100k tokens 的长上下文。
-- **按里程碑收口防自动压缩，重机械活主动交 Codex**：主会话保持轻量指挥台（尽量 `<200k` tokens）；每完成一个完整里程碑（一轮 PR 合入、一个重构阶段或 Wave）即提示 `/compact` 或新开会话，避免顶到 450k～500k 触发多轮自动压缩。跨多仓独立改动优先 `/teamwork`（有脏改动的主工作区用独立 `git worktree` 隔离并及时清理），或将纯非 UI 编码/部署切片交由 Codex 执行。
+- **视觉/看图子代理短生命周期隔离**：视频帧质检与所有 UI 视觉审查子代理每次只审 1～3 帧或局部切片即返回纯文本结论并结束，绝不滚成 >100k tokens 的长上下文。
+- **按里程碑收口、交接包接力与巡检施工分离**：主会话保持轻量指挥台（尽量 `<200k～220k` tokens）；完成里程碑（一轮 PR 合入、重构阶段或 Wave）或用户切入新话题时，在汇报末尾附带 **<=6 行可复制交接 Prompt**（仓库/分支/现状/下一步），用户同意即可调 `conversations` API（`CreateConversation`）原地起新会话接力，不再硬顶到 450k～500k 触发多轮自动压缩。`Daily Repo Steward` 等定时巡检会话只做巡检与拍板，多仓施工另起新会话或派 Codex。
+- **诊断输出自聚合防溢盘**：`ssh`、`python3`、`git`、`gh` 等只读诊断命令在脚本内部先聚合并截断到 `<=60` 行摘要或精简 JSON，避免刷出 `output.txt` 溢盘再多轮回读。
 - **非交互终端防卡死与单轮合并纪律**：所有终端命令必须严格非交互，**绝不在 Agent 非交互终端中运行可能触发 `[y/n]` 或 `sudo` 密码提示的命令**；发现后台任务无进展先查日志确认是否卡在交互提示，立即 `manage_task(kill)` 清理并改走非交互路径（或交用户在交互终端执行），严禁叠放同类阻塞任务；紧密耦合的验证/收尾步骤合并为单条自包含非交互命令执行。
 - **Swarm 派活自带工具契约**：AntiGravity 不会向 Swarm Worker 挂载 MCP、用户 Rules 与 `SessionStart` 快照。调用 `swarm add` 时 Brief 必须同时写清：① 文件/模块所有权边界（并发写使用 `workspace: "share"`）；② `agy-fast --cli` 最小可执行命令样例；③ 明确验收命令与交付标准。
 - **编排模式选型与共享文档防冲突**：多模块深度编码、探索与评审优先 `/teamwork`（继承 `agy-fast` MCP）；仅需独立 `worktree`/`share` 长时并行或异构模型分工时用 `/swarm`，强制看板发帖 <=15 行 / <=1.5 KB；共享状态文件（如 `BRIEFING.md`/`progress.md`）按模块分片写入后由单一汇总者归并。
@@ -22,8 +23,8 @@
   - **必须留在 Antigravity 完成（意图、设计、前端 UI 与对外表达）**：所有涉及用户交互、理解/澄清用户意图、设计方案规划与架构取舍、文档编写（PRD、设计文档、README、报告、Artifacts）、交互逻辑设计、**UI 前端视觉设计与前端页面代码落地/体验打磨**，以及最终面向用户的汇报与验收结论。绝不把前端 UI、交互或面向人的文档/汇报交给 Codex。
   - **优先委派 Codex 完成（纯非 UI 代码落地与机械式电脑/部署操作）**：在方案、接口契约与验收命令明确后，将后端/协议/CLI/工具链/重构等纯代码落地、测试补全与修复循环、本机或远端终端操作（环境排查、脚本批处理、构建打包、部署发布）等机械式工程任务派给 Codex。
 - **接力与监工闭环**：复合任务按「Antigravity 对齐意图并完成方案规划/文档/交互与 UI 前端落地 → 仅将纯非 UI 代码落地、测试或部署等机械子任务带明确 Brief 与验收命令派给 Codex → Antigravity 核查真实 diff/运行结果并用人话向用户汇报」推进；若 Codex 执行中遇需求歧义或需改交互逻辑，由 Antigravity 拍板或向用户确认后 `steer` 纠偏，不让 Codex 自行揣测意图。
-- **主动监督进度、低轮询与超时止损拉回（绝不为了等待而等待）**：派活传多行或中文 Prompt 优先用 `--prompt-file`（避免 shell 转义报错）；等待进度优先依赖 `wait` 后台阻塞唤醒与 `[Codex Supervisor]` hook 提醒，严禁高频循环轮询 `status`。按任务复杂度设合理心跳与止损窗口（常规编码约 5～10 分钟心跳，重型构建/测试最长不超过 15～20 分钟，禁止盲等）。一旦进度明显慢于预期或陷入环境/权限/测试死循环，查一次 `status`/`history` 定位真实卡点并尝试一句 `steer` 纠偏；若纠偏无效、卡在需要强推理/交互判断的问题，或由 Antigravity 自己接手明显更快，果断 `interrupt` 止损并拉回 Antigravity 直接收口。
-- **防过度派活与工具区分**：顺手几行能改完的小改动，或任何涉及前端 UI/交互/文案微调的改动，留在 Antigravity 就地完成；当前会话实时派活监工用 `codex-supervisor`，跨会话账本与多载体防双写走 `opl-flow`，无需 Codex 的内部多模块并行优先 `/teamwork`。
+- **主动监督进度、低轮询与超时止损拉回（不限时 wait + Progress First 派单契约）**：派活传多行或中文 Prompt 必须用 `--prompt-file`（避免 shell 转义报错），开头必带 3 条约束：① 严格 Progress First，只改清单内文件，禁增外挂 preflight/contract/guard；② 明确验收命令，跑通后仅回报 `diff --stat` 与实测摘要；③ 遇需求歧义立刻发问不自作主张。等待进度使用 `wait` 后台阻塞唤醒（**默认 `--timeout 0` 不限时**，如需设限时也至少 `--timeout 3600` 起，严禁用 480s/600s 频繁空醒高上下文主会话）配合 `[Codex Supervisor]` hook 提醒，严禁循环轮询 `status`。仅当出现报错、长时间停滞或用户要求排查时，查一次 `status`/`history` 并用 `steer` 纠偏；纠偏无效或自接手更快时果断 `interrupt` 拉回 AntiGravity 收口。
+- **防过度派活与插件护栏**：顺手几行能改完的小改动，或任何涉及前端 UI/交互/文案微调的改动，留在 AntiGravity 就地完成；当前会话实时派活监工用 `codex-supervisor`（空闲零 token 按需插件，清理后台总控时**严禁禁用**），跨会话账本与多载体防双写走 `opl-flow`，无需 Codex 的内部多模块并行优先 `/teamwork`。
 
 ## 远端算力池自动卸载（Remote Compute / OPL Fleet）
 - **保留本机 vs 自动卸载边界**：轻量检查（<10s）、未推送脏改动快速试跑，以及 Apple 独占（Xcode/签名/Tart/UI 交互）留在本机执行；可迁移的干净分支全量测试/批处理（>30s）、`x86_64` Docker、CUDA/GPU 计算或 Android 模拟器，自动交由算力池执行并失败回落本机。
