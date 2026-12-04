@@ -46,6 +46,6 @@
 
 - 独立查询可并行，依赖、共享写入和外部副作用按序执行。子代理遵守宿主委派权限，只用于写集明确、可独立验收且有实际收益的切片，父任务负责整合。
 - Shell 优先 `rtk`，精确原文、结构化输出或未支持命令用原生命令；代码检索优先使用 `rg`。浏览器优先专用 connector/API/CLI；现有会话用 Chrome，一次性网页用内置 Browser，重复回归用 Playwright，CLI/远程/Electron 用 agent-browser，原生桌面界面默认用 agent-desktop，画布或无可访问元素的视觉交互用 Computer Use；互联网调研用 agent-reach，官方文档优先专用入口。
-- 可迁移的重型构建、测试、容器、GPU 或模拟器负载，优先通过 `opl-fleet` 按能力标签与偏好类型（`--requires` / `--prefer`）向已注册且在线空闲的 Fleet 节点投递，无在线节点时用 `--fallback-local` 零阻塞回落本机（或按需 `--allow-wake`），不在规则中硬编码具体主机名。
+- 可迁移的重型构建/全量测试（>30s，干净分支）、`x86_64` Docker、CUDA/GPU 或 Android 模拟器负载，优先通过 `opl-remote-compute` MCP（`remote_repo_run(host="auto", ...)` / `remote_exec(host="auto", ...)`）或 `opl-fleet run` 按 4 类偏好桶（`general` 通用后台/x86 容器、`linux` 重型 Linux/WSL、`gpu` GPU 计算、`apple-gui` macOS GUI/Tart）与硬件硬过滤（`--requires`）自动选机投递；无在线节点时用 `--fallback-local` 零阻塞回落本机（或按需 `allow_wake`），轻量检查（<10s）、未推送脏改动试跑与 Apple/Xcode/UI 留在本机，不在规则中硬编码主机名。
 - macOS 自动化独立启动系统 Chrome 时，优先使用已带防克隆参数的托管入口；直接启动时加入 `--disable-features=MacAppCodeSignClone`，合并已有同名参数，并在结束时正常关闭浏览器。
 - 配置按字段读取，凭据仅核对存在性和来源，不回显秘密。写入前确认精确目标和当前状态，保留无关改动及恢复路径；外部写入结果未知时先只读核对再重试，工具失败按已观察到的断点选择替代路径。

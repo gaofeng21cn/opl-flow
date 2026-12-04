@@ -225,6 +225,10 @@ def fleet_run_record_command(args: argparse.Namespace) -> int:
         timed_out=bool(getattr(args, "timed_out", False)),
         started_at=getattr(args, "started_at", None),
         finished_at=getattr(args, "finished_at", None),
+        dispatch_id=getattr(args, "dispatch_id", None),
+        score=getattr(args, "score", None),
+        requires=getattr(args, "requires", "") or "",
+        prefer=getattr(args, "prefer", "") or "",
         state_root=STATE_ROOT,
     )
     if getattr(args, "json", False):
@@ -648,6 +652,10 @@ def _cmd_run_record(
     timed_out: Annotated[bool, typer.Option("--timed-out")] = False,
     started_at: str | None = None,
     finished_at: str | None = None,
+    dispatch_id: str | None = None,
+    score: int | None = None,
+    requires: str = "",
+    prefer: str = "",
     json_output: Annotated[bool, typer.Option("--json")] = False,
 ) -> argparse.Namespace:
     return _ns(ctx, "run-record")
