@@ -8,7 +8,13 @@ import contextlib
 import datetime as dt
 import secrets
 import uuid
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, field_validator, model_validator
+try:
+    from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, field_validator, model_validator
+except (ModuleNotFoundError, ImportError):
+    try:
+        from ..opl_runtime import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, field_validator, model_validator  # type: ignore[attr-defined]
+    except (ImportError, ValueError):
+        from opl_runtime import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, field_validator, model_validator  # type: ignore[attr-defined]
 from . import fleet_common
 from .fleet_common import ADMISSION_FIELDS, ADMISSION_OPTIONAL_FIELDS, COMMIT_PATTERN, FleetError, LEASE_OPTIONAL_FIELDS, LEASE_PHASES, LEASE_REQUIRED_FIELDS, LEASE_WORKLOAD_CLASSES, OWNER_ID_PATTERN, PREEMPTIBLE_WORKLOAD_CLASSES, PROTECTED_WORKLOAD_CLASSES, ROLE_PATTERN, STATE_ROOT, dispatch_adapter, normalize_node_id, parse_utc, utc_now
 from .fleet_features import gpu_profiles, inventory_is_fresh, matching_gpus, node_features

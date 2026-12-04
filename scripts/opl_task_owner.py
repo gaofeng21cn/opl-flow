@@ -16,7 +16,10 @@ except ImportError:
     import opl_execution as execution
     import opl_runtime as runtime
 
-from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
+try:
+    from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
+except (ModuleNotFoundError, ImportError):
+    from opl_runtime import BaseModel, ConfigDict, Field, StrictStr, field_validator  # type: ignore[attr-defined]
 
 
 MIGRATION_SCHEMA = "opl_task_owner_migration.v1"

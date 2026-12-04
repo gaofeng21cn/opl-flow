@@ -17,7 +17,10 @@ try:
 except ImportError:  # Direct script execution.
     import opl_runtime as runtime
 
-from pydantic import BaseModel, ConfigDict, StrictBool, StrictStr, field_validator
+try:
+    from pydantic import BaseModel, ConfigDict, StrictBool, StrictStr, field_validator
+except (ModuleNotFoundError, ImportError):
+    from opl_runtime import BaseModel, ConfigDict, StrictBool, StrictStr, field_validator  # type: ignore[attr-defined]
 
 
 CONTROL_RECEIPT_SCHEMA_NAME = "opl_control_turn_receipt.v1"

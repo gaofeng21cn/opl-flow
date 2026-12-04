@@ -32,7 +32,10 @@ except ImportError:  # Direct script execution.
     import opl_session_discovery
     import opl_supervisor
 
-from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
+try:
+    from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
+except (ModuleNotFoundError, ImportError):
+    from opl_runtime import BaseModel, ConfigDict, Field, StrictStr, field_validator  # type: ignore[attr-defined]
 
 
 EVENT_SCHEMA = "opl_workflow_event.v1"

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from pathlib import PurePosixPath
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, Union
 import hashlib
 import json
 import re
@@ -13,7 +13,10 @@ try:
 except ImportError:  # Direct script execution.
     import opl_runtime as runtime
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt, StrictStr, field_validator, model_validator
+try:
+    from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt, StrictStr, field_validator, model_validator
+except (ModuleNotFoundError, ImportError):
+    from opl_runtime import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt, StrictStr, field_validator, model_validator  # type: ignore[attr-defined]
 
 
 class ExecutionError(ValueError):
@@ -74,7 +77,7 @@ def references(value: Any, label: str, *, required: bool = False) -> list[str]:
     return [identity(item, label) for item in value]
 
 
-StrictNum = StrictInt | StrictFloat
+StrictNum = Union[StrictInt, StrictFloat]
 Sha256Str = Annotated[StrictStr, Field(pattern=r"^[0-9a-f]{64}$")]
 CommitStr = Annotated[StrictStr, Field(pattern=r"^[0-9a-f]{40}$")]
 
