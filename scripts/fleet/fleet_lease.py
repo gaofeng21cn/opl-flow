@@ -56,7 +56,7 @@ class _AdmissionModel(BaseModel):
     model_config = ConfigDict(extra="ignore")
     checked_at: Any
     inventory_age_seconds: Annotated[StrictInt, Field(ge=0)]
-    requirements: list[Annotated[StrictStr, Field(pattern=r"^[a-z0-9-]{1,40}$")]]
+    requirements: list[Annotated[StrictStr, Field(pattern=r"^[a-z0-9_-]{1,40}$")]]
     min_memory_gb: Annotated[StrictInt, Field(ge=0)]
     power_ok: StrictBool
     storage_ok: StrictBool

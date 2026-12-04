@@ -97,7 +97,7 @@ def node_registry(*, control_root: Path | None = None) -> dict[str, Any]:
         notes = policy["notes"]
         if (
             not isinstance(labels, list)
-            or any(not re.fullmatch(r"[a-z0-9-]{1,40}", str(item)) for item in labels)
+            or any(not re.fullmatch(r"[a-z0-9_-]{1,40}", str(item)) for item in labels)
             or not isinstance(notes, list)
         ):
             raise FleetError(f"node labels or notes are invalid: {node_id}")
@@ -105,7 +105,7 @@ def node_registry(*, control_root: Path | None = None) -> dict[str, Any]:
             if (
                 not isinstance(note, dict)
                 or not {"category", "summary"}.issubset(note)
-                or not re.fullmatch(r"[a-z0-9-]{1,40}", str(note["category"]))
+                or not re.fullmatch(r"[a-z0-9_-]{1,40}", str(note["category"]))
                 or not isinstance(note["summary"], str)
             ):
                 raise FleetError(f"node note is invalid: {node_id}")

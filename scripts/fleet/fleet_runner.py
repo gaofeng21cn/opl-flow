@@ -866,6 +866,8 @@ def assert_lease_admission(
     gpu_api: str = "any",
     min_gpu_memory_gb: int = 0,
     gpu_model: str | None = None,
+    allow_drifted: bool = False,
+    allow_interactive: bool = False,
 ) -> None:
     if min_memory_gb < 0:
         raise FleetError("minimum memory must not be negative")
@@ -876,17 +878,18 @@ def assert_lease_admission(
     failures: list[str] = []
     if not doctor.get("approved"):
         failures.append("not-approved")
-    if not ssh_only and doctor.get("receipt_state") != "CURRENT":
-        failures.append("not-current")
-    if ssh_only and doctor.get("control_current") is not True:
-        failures.append("controller-not-current")
-    if not doctor.get("inventory_fresh"):
-        failures.append("inventory-stale")
-    if not doctor.get("codex_ready"):
-        failures.append("codex-not-ready")
-    if (doctor.get("ssh") or {}).get("reachable") is not True:
+    if not allow_drifted:
+        if not ssh_only and doctor.get("receipt_state") != "CURRENT":
+            failures.append("not-current")
+        if ssh_only and doctor.get("control_current") is not True:
+            failures.append("controller-not-current")
+        if not doctor.get("inventory_fresh"):
+            failures.append("inventory-stale")
+        if not doctor.get("codex_ready"):
+            failures.append("codex-not-ready")
+    if not (doctor.get("local") and allow_drifted) and (doctor.get("ssh") or {}).get("reachable") is not True:
         failures.append("ssh-unreachable")
-    if (doctor.get("tailscale") or {}).get("online") is not True:
+    if not allow_drifted and (doctor.get("tailscale") or {}).get("online") is not True:
         failures.append("tailscale-offline")
     if scheduling.get("power_ok") is not True:
         failures.append("ac-required")
@@ -894,10 +897,11 @@ def assert_lease_admission(
         failures.append("storage-gate")
     if scheduling.get("thermal_ok") is not True:
         failures.append("thermal-gate")
-    if scheduling.get("interactive_busy") is True:
-        failures.append("interactive-busy")
-    elif scheduling.get("interactive_busy") is not False:
-        failures.append("occupancy-unknown")
+    if not allow_interactive:
+        if scheduling.get("interactive_busy") is True:
+            failures.append("interactive-busy")
+        elif scheduling.get("interactive_busy") is not False:
+            failures.append("occupancy-unknown")
     if scheduling.get("busy") is True:
         failures.append("busy")
     if (doctor.get("work_volume") or {}).get("ready") is not True:
@@ -920,7 +924,7 @@ def assert_lease_admission(
     ]
     if (gpu_api != "any" or min_gpu_memory_gb or gpu_model) and not matching:
         failures.append("gpu")
-    if failures or (not ssh_only and not doctor.get("admission_ready")):
+    if failures or (not ssh_only and not allow_drifted and not allow_interactive and not doctor.get("admission_ready")):
         detail = ",".join(dict.fromkeys(failures or ["doctor-not-ready"]))
         raise FleetError(f"lease admission rejected: {detail}")
 
@@ -937,7 +941,7 @@ def build_admission_receipt(
     return validate_admission(
         {
             "checked_at": doctor["checked_at"],
-            "inventory_age_seconds": max(0, int(doctor["inventory_age_seconds"])),
+            "inventory_age_seconds": max(0, int(doctor.get("inventory_age_seconds") or 0)),
             "requirements": sorted(required),
             "min_memory_gb": min_memory_gb,
             "gpu_api": gpu_api,

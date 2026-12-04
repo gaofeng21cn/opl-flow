@@ -5435,6 +5435,206 @@ class OplFleetFacadeTests(unittest.TestCase):
             finally:
                 set_fleet("STATE_ROOT", previous_state)
 
+    def test_underscore_labels_and_requirements_supported(self) -> None:
+        registry_payload = {
+            "schema": "codex_fleet_nodes.v1",
+            "flagship_node_id": "fictional-controller",
+            "nodes": {
+                "fictional-controller": {
+                    "approved": True,
+                    "display_name": "Controller",
+                    "availability_policy": "always_on",
+                    "labels": ["controller", "macos", "arm64"],
+                    "notes": [],
+                    "scheduling": {
+                        "requires_ac": False,
+                        "min_free_gb": 50,
+                        "occupancy_required": True,
+                        "idle_threshold_seconds": 900,
+                        "preferred_for": ["macos"],
+                        "work_volume_required": False,
+                    },
+                },
+                "fictional-x86": {
+                    "approved": True,
+                    "display_name": "x86 Node",
+                    "availability_policy": "always_on",
+                    "labels": ["linux", "x86_64"],
+                    "notes": [{"category": "arch_note", "summary": "x86_64 supported"}],
+                    "scheduling": {
+                        "requires_ac": False,
+                        "min_free_gb": 50,
+                        "occupancy_required": True,
+                        "idle_threshold_seconds": 900,
+                        "preferred_for": ["linux-offload"],
+                        "work_volume_required": False,
+                    },
+                },
+            },
+            "specialized_software": [],
+            "runner_bindings": {},
+            "runner_roles": {},
+            "runner_role_workloads": {},
+            "desired_unregistered": [],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            registry_path = Path(td) / "nodes.json"
+            registry_path.write_text(json.dumps(registry_payload), encoding="utf-8")
+            loaded = fleet.node_registry(control_root=Path(td))
+        self.assertIn("x86_64", loaded["nodes"]["fictional-x86"]["labels"])
+        self.assertEqual(fleet.parse_requirements("linux,x86_64"), {"linux", "x86_64"})
+        admission = fleet.validate_admission(
+            {
+                "checked_at": "2026-12-04T00:00:00+00:00",
+                "inventory_age_seconds": 0,
+                "requirements": ["linux", "x86_64"],
+                "min_memory_gb": 0,
+                "power_ok": True,
+                "storage_ok": True,
+                "thermal_ok": True,
+                "interactive_busy": False,
+                "busy": False,
+                "work_volume_ready": True,
+            }
+        )
+        self.assertEqual(admission["requirements"], ["linux", "x86_64"])
+
+    def test_lease_acquire_allow_drifted_and_interactive_flags(self) -> None:
+        now = dt.datetime(2026, 12, 4, 0, 0, tzinfo=dt.timezone.utc)
+        doctor = {
+            "approved": True,
+            "receipt_state": "UPDATE_REQUIRED",
+            "control_current": False,
+            "inventory_fresh": False,
+            "inventory_age_seconds": None,
+            "codex_ready": False,
+            "local": False,
+            "ssh": {"reachable": True},
+            "tailscale": {"online": False},
+            "scheduling": {
+                "power_ok": True,
+                "storage_ok": True,
+                "thermal_ok": True,
+                "interactive_busy": True,
+                "busy": False,
+            },
+            "work_volume": {"ready": True},
+            "features": ["wsl", "x86_64"],
+            "memory_bytes": 64 * 1024**3,
+            "gpus": [],
+            "checked_at": now.isoformat(),
+            "admission_ready": False,
+        }
+        with self.assertRaisesRegex(fleet.FleetError, "not-current.*inventory-stale.*interactive-busy"):
+            fleet.assert_lease_admission(doctor, required={"wsl", "x86_64"}, min_memory_gb=16)
+
+        with self.assertRaisesRegex(fleet.FleetError, "interactive-busy"):
+            fleet.assert_lease_admission(
+                doctor,
+                required={"wsl", "x86_64"},
+                min_memory_gb=16,
+                allow_drifted=True,
+                allow_interactive=False,
+            )
+
+        fleet.assert_lease_admission(
+            doctor,
+            required={"wsl", "x86_64"},
+            min_memory_gb=16,
+            allow_drifted=True,
+            allow_interactive=True,
+        )
+        receipt = fleet.build_admission_receipt(doctor, required={"wsl", "x86_64"}, min_memory_gb=16)
+        self.assertEqual(receipt["inventory_age_seconds"], 0)
+
+        for field, mutator, expected in (
+            ("approved", lambda d: d.__setitem__("approved", False), "not-approved"),
+            ("ssh", lambda d: d.__setitem__("ssh", {"reachable": False}), "ssh-unreachable"),
+            ("busy", lambda d: d["scheduling"].__setitem__("busy", True), "busy"),
+            ("storage", lambda d: d["scheduling"].__setitem__("storage_ok", False), "storage-gate"),
+        ):
+            with self.subTest(field=field):
+                broken = copy.deepcopy(doctor)
+                mutator(broken)
+                with self.assertRaisesRegex(fleet.FleetError, expected):
+                    fleet.assert_lease_admission(
+                        broken,
+                        required={"wsl"},
+                        min_memory_gb=16,
+                        allow_drifted=True,
+                        allow_interactive=True,
+                    )
+
+        with tempfile.TemporaryDirectory() as td:
+            previous_state = fleet.STATE_ROOT
+            set_fleet("STATE_ROOT", Path(td))
+            try:
+                stdout = io.StringIO()
+                with (
+                    patch_fleet("controller_guard", return_value="fictional-controller"),
+                    patch_fleet("configure_instance", return_value=None),
+                    patch_fleet("node_registry", return_value={"nodes": {}, "runner_roles": {}, "runner_role_workloads": {}}),
+                    patch_fleet("doctor_result", return_value=doctor),
+                    patch_fleet("control_commit", return_value=TEST_CONTROL_COMMIT),
+                    patch_fleet("utc_now", return_value=now),
+                    contextlib.redirect_stdout(stdout),
+                ):
+                    rc = fleet.main(
+                        [
+                            "lease",
+                            "acquire",
+                            "fictional-nuc",
+                            "--owner-task",
+                            "rc-test-task",
+                            "--owner-thread",
+                            "rc-test-task",
+                            "--owner-run",
+                            "rc-run-1",
+                            "--workload-class",
+                            "job",
+                            "--priority",
+                            "300",
+                            "--requires",
+                            "wsl,x86_64",
+                            "--allow-drifted",
+                            "--allow-interactive",
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                acquired = json.loads(stdout.getvalue())
+                self.assertEqual(acquired["lease"]["node_id"], "fictional-nuc")
+                # Second acquire without release fails closed because node already has active lease
+                with (
+                    patch_fleet("controller_guard", return_value="fictional-controller"),
+                    patch_fleet("configure_instance", return_value=None),
+                    patch_fleet("node_registry", return_value={"nodes": {}, "runner_roles": {}, "runner_role_workloads": {}}),
+                    patch_fleet("doctor_result", return_value=doctor),
+                    patch_fleet("control_commit", return_value=TEST_CONTROL_COMMIT),
+                    patch_fleet("utc_now", return_value=now),
+                    self.assertRaisesRegex(fleet.FleetError, "already has an active lease"),
+                ):
+                    fleet.main(
+                        [
+                            "lease",
+                            "acquire",
+                            "fictional-nuc",
+                            "--owner-task",
+                            "rc-test-task-2",
+                            "--owner-thread",
+                            "rc-test-task-2",
+                            "--owner-run",
+                            "rc-run-2",
+                            "--workload-class",
+                            "job",
+                            "--priority",
+                            "300",
+                            "--allow-drifted",
+                            "--allow-interactive",
+                        ]
+                    )
+            finally:
+                set_fleet("STATE_ROOT", previous_state)
+
 
 if __name__ == "__main__":
     unittest.main()
