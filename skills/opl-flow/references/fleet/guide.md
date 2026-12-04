@@ -175,12 +175,16 @@ Python/Fleet CLI examples:
 
 ```bash
 python3 scripts/opl_fleet.py --instance <opl-instance> select \
-  --requires wsl --prefer linux-offload --include-wakeable
+  --requires wsl --prefer linux --include-wakeable
 python3 scripts/opl_fleet.py --instance <opl-instance> power wake <node-id> --wait 90
 python3 scripts/opl_fleet.py --instance <opl-instance> run \
-  --requires wsl --prefer linux-offload --fallback-local \
+  --requires wsl --prefer linux --fallback-local \
   --argv-json '["pytest", "-q"]'
 ```
+
+Prefer orthogonal workload buckets in `--prefer` (`general`, `linux`, `gpu`,
+`apple-gui`) paired with hardware/runtime capability filters in `--requires`
+(`docker`, `x86_64`, `wsl`, `cuda`, `metal`, `tart`, `vmware`, `android-emulator`).
 
 Use the explicit dispatch transaction when a task needs remote or protected
 capacity:

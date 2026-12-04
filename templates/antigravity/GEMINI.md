@@ -25,6 +25,10 @@
 - **主动监督进度、低轮询与超时止损拉回（绝不为了等待而等待）**：派活传多行或中文 Prompt 优先用 `--prompt-file`（避免 shell 转义报错）；等待进度优先依赖 `wait` 后台阻塞唤醒与 `[Codex Supervisor]` hook 提醒，严禁高频循环轮询 `status`。按任务复杂度设合理心跳与止损窗口（常规编码约 5～10 分钟心跳，重型构建/测试最长不超过 15～20 分钟，禁止盲等）。一旦进度明显慢于预期或陷入环境/权限/测试死循环，查一次 `status`/`history` 定位真实卡点并尝试一句 `steer` 纠偏；若纠偏无效、卡在需要强推理/交互判断的问题，或由 Antigravity 自己接手明显更快，果断 `interrupt` 止损并拉回 Antigravity 直接收口。
 - **防过度派活与工具区分**：顺手几行能改完的小改动，或任何涉及前端 UI/交互/文案微调的改动，留在 Antigravity 就地完成；当前会话实时派活监工用 `codex-supervisor`，跨会话账本与多载体防双写走 `opl-flow`，无需 Codex 的内部多模块并行优先 `/teamwork`。
 
+## 远端算力池自动卸载（Remote Compute / OPL Fleet）
+- **保留本机 vs 自动卸载边界**：轻量检查（<10s）、未推送脏改动快速试跑，以及 Apple 独占（Xcode/签名/Tart/UI 交互）留在本机执行；可迁移的干净分支全量测试/批处理（>30s）、`x86_64` Docker、CUDA/GPU 计算或 Android 模拟器，自动交由算力池执行并失败回落本机。
+- **统一投递入口与 4 类偏好桶**：优先调用 `opl-remote-compute` MCP（仓内任务用隔离 worktree 的 `remote_repo_run(host="auto", ...)`，命令用 `remote_exec(host="auto", ...)`）或 `opl-fleet run --fallback-local`，按 4 类 `prefer` 桶（`general` 通用后台/x86 容器、`linux` 重型 Linux/WSL、`gpu` GPU 计算、`apple-gui` macOS GUI/Tart）叠加 `--requires` 硬过滤自动选机（按需开启 `allow_wake`），不在规则中硬编码主机名。
+
 ## 防过度防御与分级治理红线
 - **Progress First**：先跑通最小可验收的端到端主链路并交付真实结果，再按实际瓶颈优化。复用现有负责人与平台，首个真实交付前禁止先建独立演练、脱敏自证、空壳合同或收据回执体系。
 - **默认开放向前兼容与本机自愈**：内部配置、状态文件及跨模块、跨端 JSON 接受未知字段，禁止逐键匹配或用封闭 Schema 锁死演进结构。本机受信任环境的可恢复权限、系统杂项与排序差异优先自动修复、忽略或归一化。

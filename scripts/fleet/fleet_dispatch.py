@@ -1131,6 +1131,10 @@ def record_external_run_history(
     timed_out: bool = False,
     started_at: str | None = None,
     finished_at: str | None = None,
+    dispatch_id: str | None = None,
+    score: int | None = None,
+    requires: str = "",
+    prefer: str = "",
     state_root: Path | None = None,
 ) -> dict[str, Any]:
     """Append a sanitized external execution record (e.g. Remote Compute MCP) to run history."""
@@ -1139,24 +1143,29 @@ def record_external_run_history(
     normalized_status = str(status or "").strip()
     if normalized_status not in EXTERNAL_RUN_STATUSES:
         raise FleetError(f"unsupported run-record status: {normalized_status}")
+    if score is not None and (not isinstance(score, int) or isinstance(score, bool)):
+        raise FleetError("run-record score must be an integer")
     now_iso = utc_now().astimezone(dt.timezone.utc).isoformat()
     resolved_started = str(started_at or now_iso)
     resolved_finished = str(finished_at or resolved_started)
     cleaned_source = re.sub(r"[^A-Za-z0-9._-]", "-", str(source or "external").strip())[:40] or "external"
     cleaned_cwd = Path(os.path.expanduser(str(cwd_label))).name[:80] if cwd_label else None
+    cleaned_dispatch = (str(dispatch_id).strip()[:128] or None) if dispatch_id is not None else None
+    parsed_requires = sorted(parse_requirements(requires)) if requires else []
+    parsed_prefer = sorted(parse_requirements(prefer)) if prefer else []
     record = {
         "schema": "opl_fleet_run_record.v1",
         "run_id": str(run_id or f"ext-{uuid.uuid4().hex[:8]}")[:64],
-        "dispatch_id": None,
+        "dispatch_id": cleaned_dispatch,
         "source": cleaned_source,
         "status": normalized_status,
         "executed_on": normalized_node,
         "fallback": False,
         "command_summary": _sanitize_command_summary(command_summary),
         "cwd_label": cleaned_cwd or None,
-        "requires": [],
-        "prefer": [],
-        "score": None,
+        "requires": parsed_requires,
+        "prefer": parsed_prefer,
+        "score": score,
         "started_at": resolved_started,
         "finished_at": resolved_finished,
         "duration_ms": _duration_ms(resolved_started, resolved_finished),

@@ -5432,6 +5432,38 @@ class OplFleetFacadeTests(unittest.TestCase):
                 self.assertNotIn("supersecret123", rows[0]["command_summary"])
                 self.assertNotIn("topsecret", rows[0]["command_summary"])
                 self.assertIn("***", rows[0]["command_summary"])
+
+                with patch_fleet("controller_guard"), patch_fleet("configure_instance", return_value=None):
+                    rc2 = fleet.main(
+                        [
+                            "run-record",
+                            "--run-id",
+                            "rc-test-02",
+                            "--executed-on",
+                            "fictional-mbp-i9",
+                            "--status",
+                            "completed",
+                            "--source",
+                            "remote-compute",
+                            "--command-summary",
+                            "pytest -q",
+                            "--dispatch-id",
+                            "lease-abc-123",
+                            "--score",
+                            "1114",
+                            "--requires",
+                            "docker,x86_64",
+                            "--prefer",
+                            "general",
+                        ]
+                    )
+                self.assertEqual(rc2, 0)
+                rows2 = opl_state_store.read_run_history_sqlite(Path(td), limit=5)
+                by_id = {row["run_id"]: row for row in rows2}
+                self.assertEqual(by_id["rc-test-02"]["dispatch_id"], "lease-abc-123")
+                self.assertEqual(by_id["rc-test-02"]["score"], 1114)
+                self.assertEqual(by_id["rc-test-02"]["requires"], ["docker", "x86_64"])
+                self.assertEqual(by_id["rc-test-02"]["prefer"], ["general"])
             finally:
                 set_fleet("STATE_ROOT", previous_state)
 
