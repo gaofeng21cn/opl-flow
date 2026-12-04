@@ -509,6 +509,101 @@ class OplAntigravityTests(unittest.TestCase):
         r4 = run_guard({"toolCall": {"name": "run_command", "args": {"CommandLine": "brew update"}}})
         self.assertEqual(r4["decision"], "deny")
 
+        r5 = run_guard(
+            {
+                "toolCall": {
+                    "name": "mcp_agy-fast_fast_run_checks",
+                    "args": {
+                        "outputMode": "full",
+                        "commands": [
+                            {"command": "node tools/validate-instance-profile.mjs"},
+                            {"command": "python3 scripts/validate_boundaries.py"},
+                        ],
+                    },
+                }
+            }
+        )
+        self.assertEqual(r5["decision"], "allow")
+        self.assertEqual(r5["overwrite"]["outputMode"], "compact")
+
+    def test_stamp_baseline_since_window_dual_model_and_mcp_drift(self) -> None:
+        self._seed_agy_fast_plugin()
+        cfg_dir = self.gemini_home / "config"
+        (cfg_dir / "mcp_config.json").write_text(
+            json.dumps({"mcpServers": {"mailx": {"command": "mailx-mcp"}}}),
+            encoding="utf-8",
+        )
+        legacy_mcp = self.gemini_home / "antigravity" / "mcp_config.json"
+        legacy_mcp.parent.mkdir(parents=True, exist_ok=True)
+        legacy_mcp.write_text(
+            json.dumps(
+                {
+                    "mcpServers": {
+                        "mailx": {"command": "mailx-mcp"},
+                        "opl-remote-compute": {"command": "remote-compute-mcp.sh"},
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # Fallback to rolling days when baseline file is absent
+        fallback_rep = opl_antigravity.antigravity_doctor(
+            gemini_home=self.gemini_home,
+            agents_home=self.agents_home,
+            root=REPO_ROOT,
+            days=7,
+            since_last_optimization=True,
+            run_plugin_doctor=False,
+        )
+        self.assertEqual(fallback_rep["telemetry"]["window"]["mode"], "rolling_days")
+        self.assertIn("opl-remote-compute", fallback_rep["planes"]["optional_enhancements"]["mcp_config_drift"])
+        self.assertTrue(any("MCP config drift" in f for f in fallback_rep["findings"]))
+
+        # Stamp baseline between old and new steps
+        now = datetime.datetime.now(datetime.timezone.utc)
+        old_iso = (now - datetime.timedelta(hours=4)).isoformat().replace("+00:00", "Z")
+        base_iso = (now - datetime.timedelta(hours=2)).isoformat().replace("+00:00", "Z")
+        new_iso = (now - datetime.timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+        stamp = opl_antigravity.stamp_workflow_baseline(
+            gemini_home=self.gemini_home,
+            at=base_iso,
+            note="unit-test",
+        )
+        self.assertEqual(stamp["status"], "stamped")
+
+        conv_log = self.gemini_home / "antigravity/brain/conv-dm/.system_generated/logs/transcript_full.jsonl"
+        conv_log.parent.mkdir(parents=True, exist_ok=True)
+        conv_log.write_text(
+            "\n".join(
+                [
+                    json.dumps({"type": "USER_INPUT", "created_at": old_iso, "content": "old"}),
+                    json.dumps({"type": "PLANNER_RESPONSE", "created_at": old_iso, "model": "gemini-4-neon-xhigh", "input_tokens": 9000, "cache_read_tokens": 1000, "tool_calls": []}),
+                    json.dumps({"type": "PLANNER_RESPONSE", "created_at": new_iso, "model": "gemini-4-neon-xhigh", "input_tokens": 2000, "cache_read_tokens": 18000, "tool_calls": [{"name": "exit_plan_mode", "args": {}}]}),
+                    json.dumps({"type": "PLANNER_RESPONSE", "created_at": new_iso, "model": "gemini-4-hydrogen-xhigh", "input_tokens": 25000, "cache_read_tokens": 5000, "tool_calls": []}),
+                    json.dumps({"type": "SYSTEM_MESSAGE", "created_at": new_iso, "content": "[plan review] due"}),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        rep = opl_antigravity.antigravity_doctor(
+            gemini_home=self.gemini_home,
+            agents_home=self.agents_home,
+            root=REPO_ROOT,
+            days=7,
+            since_last_optimization=True,
+            run_plugin_doctor=False,
+        )
+        self.assertEqual(rep["telemetry"]["window"]["mode"], "since_last_optimization")
+        self.assertEqual(rep["telemetry"]["roles"]["main"]["turns"], 2)
+        dm = rep["telemetry"]["dual_model"]
+        self.assertEqual(dm["model_switches"], 1)
+        self.assertEqual(dm["cold_switches"], 1)
+        self.assertEqual(dm["exit_plan_mode_calls"], 1)
+        self.assertEqual(dm["plan_review_handbacks"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

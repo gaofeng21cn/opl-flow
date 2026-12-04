@@ -39,6 +39,45 @@ def default_agents_home(gemini_home: Path) -> Path:
     return gemini_home.parent / ".agents"
 
 
+BASELINE_STATE_REL = Path("config/agy-workflow-baseline.json")
+
+
+def _load_workflow_baseline(gemini_home: Path) -> dict[str, Any] | None:
+    path = gemini_home / BASELINE_STATE_REL
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def stamp_workflow_baseline(
+    *,
+    gemini_home: Path | None = None,
+    at: str | None = None,
+    note: str = "",
+) -> dict[str, Any]:
+    """Record the latest AntiGravity workflow optimization timestamp."""
+    ghome = (gemini_home or default_gemini_home()).resolve()
+    target = ghome / BASELINE_STATE_REL
+    if at:
+        ts = _parse_iso(at)
+        if ts is None:
+            raise ValueError(f"invalid ISO-8601 timestamp for --at: {at!r}")
+        iso_str = datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+    else:
+        iso_str = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+    payload = {
+        "schema": "opl_flow_agy_workflow_baseline.v1",
+        "last_optimized_at": iso_str,
+        "note": note,
+    }
+    atomic_write_text(target, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+    return {"status": "stamped", "path": str(target), **payload}
+
+
 def load_baseline_manifest(root: Path | None = None) -> dict[str, Any]:
     base = root or flow_root()
     path = base / "templates" / "antigravity" / "baseline-manifest.json"
@@ -172,10 +211,43 @@ def _decode_args(raw: Any) -> dict[str, Any]:
     return out
 
 
-def inspect_recent_telemetry(gemini_home: Path, days: int) -> dict[str, Any]:
+def inspect_recent_telemetry(
+    gemini_home: Path,
+    days: int,
+    *,
+    since: str | None = None,
+    since_last_optimization: bool = False,
+) -> dict[str, Any]:
     brain_dir = gemini_home / "antigravity" / "brain"
     now = datetime.datetime.now(datetime.timezone.utc).timestamp()
-    cutoff = now - days * 86400
+
+    window_mode = "rolling_days"
+    window_since_iso: str | None = None
+    cutoff: float | None = None
+    if since:
+        parsed_since = _parse_iso(since)
+        if parsed_since is None:
+            raise ValueError(f"invalid ISO-8601 timestamp for since: {since!r}")
+        cutoff = parsed_since
+        window_mode = "since"
+        window_since_iso = datetime.datetime.fromtimestamp(parsed_since, datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+    elif since_last_optimization:
+        baseline = _load_workflow_baseline(gemini_home)
+        parsed_base = _parse_iso(baseline.get("last_optimized_at")) if baseline else None
+        if parsed_base is not None:
+            cutoff = parsed_base
+            window_mode = "since_last_optimization"
+            window_since_iso = datetime.datetime.fromtimestamp(parsed_base, datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+    if cutoff is None:
+        cutoff = now - days * 86400
+        if days > 0:
+            window_since_iso = datetime.datetime.fromtimestamp(cutoff, datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+
+    window_meta = {
+        "mode": window_mode,
+        "since": window_since_iso,
+        "days_fallback": days,
+    }
 
     by_role: dict[str, dict[str, int]] = defaultdict(
         lambda: {
@@ -217,13 +289,30 @@ def inspect_recent_telemetry(gemini_home: Path, days: int) -> dict[str, Any]:
     skills_read: Counter[str] = Counter()
     errors: Counter[str] = Counter()
     spill_sources: Counter[str] = Counter()
+    dm_switches = 0
+    dm_cold_switches = 0
+    dm_sw_in = 0
+    dm_sw_cache = 0
+    dm_same_in = 0
+    dm_same_cache = 0
+    dm_exit_plan = 0
+    dm_plan_review = 0
 
-    if days <= 0 or not brain_dir.is_dir():
+    if (days <= 0 and window_mode == "rolling_days") or not brain_dir.is_dir():
         return {
             "days": days,
+            "window": window_meta,
             "scanned": False,
             "roles": {},
             "top_spills": {},
+            "dual_model": {
+                "model_switches": 0,
+                "cold_switches": 0,
+                "switch_cache_hit_rate": 0.0,
+                "same_model_cache_hit_rate": 0.0,
+                "exit_plan_mode_calls": 0,
+                "plan_review_handbacks": 0,
+            },
             "codex_supervisor": {
                 "calls": 0,
                 "by_sub": {},
@@ -293,6 +382,7 @@ def inspect_recent_telemetry(gemini_home: Path, days: int) -> dict[str, Any]:
                 snap_hit += 1
 
         prev_tot = 0
+        prev_model: str | None = None
         consec_codex_polls = 0
         for idx, step in enumerate(steps):
             s_ts = _parse_iso(step.get("created_at")) or 0.0
@@ -306,6 +396,8 @@ def inspect_recent_telemetry(gemini_home: Path, days: int) -> dict[str, Any]:
                 scontent = str(step.get("content") or "")
                 for w in re.findall(r'"wakeup"\s*:\s*"([^"]+)"', scontent):
                     codex_wakeups[w] += 1
+                if role == "main" and "[plan review]" in scontent:
+                    dm_plan_review += 1
                 continue
             if stype == "ERROR_MESSAGE":
                 err_txt = str(step.get("error") or step.get("content") or "").lower()
@@ -327,6 +419,20 @@ def inspect_recent_telemetry(gemini_home: Path, days: int) -> dict[str, Any]:
             st["in_tok"] += inp_tok
             st["cache_tok"] += cache_tok
             tot_tok = inp_tok + cache_tok
+            if role == "main":
+                cur_model = str(step.get("model") or "")
+                if prev_model and cur_model:
+                    if cur_model != prev_model:
+                        dm_switches += 1
+                        dm_sw_in += inp_tok
+                        dm_sw_cache += cache_tok
+                        if tot_tok > 0 and (cache_tok / tot_tok) < 0.5:
+                            dm_cold_switches += 1
+                    else:
+                        dm_same_in += inp_tok
+                        dm_same_cache += cache_tok
+                if cur_model:
+                    prev_model = cur_model
             if tot_tok >= 300000:
                 st["turns_ge_300k"] += 1
             if prev_tot >= 350000 and 0 < tot_tok < prev_tot * 0.55:
@@ -363,6 +469,8 @@ def inspect_recent_telemetry(gemini_home: Path, days: int) -> dict[str, Any]:
                     spill_sources[skey] += 1
 
                 ops = 1
+                if name == "exit_plan_mode" and role == "main":
+                    dm_exit_plan += 1
                 if name == "mcp_agy-fast_fast_batch_search":
                     qs = args.get("queries")
                     ops = len(qs) if isinstance(qs, list) and qs else 1
@@ -471,9 +579,18 @@ def inspect_recent_telemetry(gemini_home: Path, days: int) -> dict[str, Any]:
 
     return {
         "days": days,
+        "window": window_meta,
         "scanned": True,
         "roles": roles_out,
         "top_spills": dict(spill_sources.most_common(8)),
+        "dual_model": {
+            "model_switches": dm_switches,
+            "cold_switches": dm_cold_switches,
+            "switch_cache_hit_rate": round(100.0 * dm_sw_cache / max(1, dm_sw_in + dm_sw_cache), 1) if (dm_sw_in + dm_sw_cache) else 0.0,
+            "same_model_cache_hit_rate": round(100.0 * dm_same_cache / max(1, dm_same_in + dm_same_cache), 1) if (dm_same_in + dm_same_cache) else 0.0,
+            "exit_plan_mode_calls": dm_exit_plan,
+            "plan_review_handbacks": dm_plan_review,
+        },
         "agy_fast": {
             "batch_search": {
                 "calls": len(bs_queries),
@@ -586,6 +703,30 @@ def _run_agy_fast_doctor(doctor_script: Path) -> dict[str, Any]:
     }
 
 
+def _inspect_mcp_config_drift(gemini_home: Path) -> list[str]:
+    """Return MCP server names defined in legacy antigravity/mcp_config.json but missing from config/mcp_config.json."""
+    active_path = gemini_home / "config" / "mcp_config.json"
+    legacy_path = gemini_home / "antigravity" / "mcp_config.json"
+    if not legacy_path.is_file():
+        return []
+    try:
+        legacy_obj = json.loads(legacy_path.read_text(encoding="utf-8"))
+        legacy_servers = legacy_obj.get("mcpServers") if isinstance(legacy_obj, dict) else {}
+    except Exception:
+        return []
+    if not isinstance(legacy_servers, dict) or not legacy_servers:
+        return []
+    active_servers: dict[str, Any] = {}
+    if active_path.is_file():
+        try:
+            active_obj = json.loads(active_path.read_text(encoding="utf-8"))
+            if isinstance(active_obj, dict) and isinstance(active_obj.get("mcpServers"), dict):
+                active_servers = active_obj["mcpServers"]
+        except Exception:
+            active_servers = {}
+    return sorted(k for k in legacy_servers if k not in active_servers)
+
+
 def antigravity_doctor(
     *,
     gemini_home: Path | None = None,
@@ -593,6 +734,8 @@ def antigravity_doctor(
     root: Path | None = None,
     agy_bin: str | None = None,
     days: int = 7,
+    since: str | None = None,
+    since_last_optimization: bool = False,
     run_plugin_doctor: bool = True,
 ) -> dict[str, Any]:
     base = root or flow_root()
@@ -750,7 +893,15 @@ def antigravity_doctor(
         else ("warn" if any(r["status"] == "warn" for r in rule_budgets) else "ok")
     )
 
-    telemetry = inspect_recent_telemetry(ghome, days)
+    telemetry = inspect_recent_telemetry(
+        ghome,
+        days,
+        since=since,
+        since_last_optimization=since_last_optimization,
+    )
+    mcp_drift = _inspect_mcp_config_drift(ghome)
+    shared_web_skill_present = (ahome / "skills" / "modern-web-guidance" / "SKILL.md").is_file()
+    shared_web_overlap = ("modern-web-guidance-plugin" in enabled_plugins) and shared_web_skill_present
 
     findings: list[str] = []
     recommended_actions: list[str] = []
@@ -809,6 +960,29 @@ def antigravity_doctor(
         if row["status"] != "ok":
             findings.append(f"Rule file {row['label']} is {row['bytes']} B ({row['status']} vs 24KB cap).")
 
+    if mcp_drift:
+        drift_str = ", ".join(mcp_drift)
+        findings.append(
+            f"MCP config drift: server(s) [{drift_str}] exist in antigravity/mcp_config.json but are missing from active config/mcp_config.json."
+        )
+        recommended_actions.append(
+            f"Mirror [{drift_str}] into {ghome / 'config' / 'mcp_config.json'} so AntiGravity loads them in active sessions."
+        )
+
+    if shared_web_overlap:
+        findings.append(
+            "Both 'modern-web-guidance-plugin' and shared 'modern-web-guidance' skill are active (duplicate prompt injection)."
+        )
+        recommended_actions.append(
+            "Run `agy plugin disable modern-web-guidance-plugin` so AntiGravity reuses the shared skill without deleting cross-harness files."
+        )
+
+    errs = telemetry.get("errors") or {}
+    if int(errs.get("api_retry_error") or 0) >= 100 or int(errs.get("stream_idle_timeout") or 0) >= 15:
+        findings.append(
+            f"Elevated network retry/timeout rate in telemetry (api_retry_error={errs.get('api_retry_error', 0)}, stream_idle_timeout={errs.get('stream_idle_timeout', 0)}): check NetFleet / proxy egress routing."
+        )
+
     baseline_degraded = (
         not agy_fast_enabled
         or not rules_state["global_gemini_rules"]["present"]
@@ -840,6 +1014,8 @@ def antigravity_doctor(
             },
             "optional_enhancements": {
                 "modern_web_guidance_plugin_enabled": "modern-web-guidance-plugin" in enabled_plugins,
+                "shared_web_skill_overlap": shared_web_overlap,
+                "mcp_config_drift": mcp_drift,
                 "codex_supervisor_installed": codex_supervisor_installed,
                 "codex_supervisor_enabled": codex_supervisor_enabled,
                 "codex_supervisor_version": codex_supervisor_version,
@@ -963,17 +1139,21 @@ def _build_weekly_audit_sidecar(
     bench_script = gemini_home / "config/plugins/agy-fast/dist/benchmark.mjs"
     gemini_md = gemini_home / "GEMINI.md"
     config_json = gemini_home / "config/config.json"
+    mcp_config_json = gemini_home / "config/mcp_config.json"
+    baseline_json = gemini_home / BASELINE_STATE_REL
     agy_rules = gemini_home / "config/plugins/agy-fast/rules/AGENTS.md"
     agy_local = gemini_home / "config/plugins/agy-fast/rules/AGENTS.local.md"
     prompt = (
         "Run a strictly read-only weekly AntiGravity environment audit and community practice review. "
         "Do NOT modify local configuration, rules, or plugins, and do NOT open GitHub issues/PRs automatically. "
+        "Measure telemetry starting from the previous workflow optimization timestamp recorded in "
+        f"`{baseline_json}` (via `--since-last-optimization`, falling back to `--days 7` when absent). "
         "Run each read-only command as a separate run_command call (never chain with &&) so minimal allowlists match:\n"
-        f"1. `python3 {script_path} --days 7`\n"
+        f"1. `python3 {script_path} --since-last-optimization --days 7`\n"
         f"2. `node {doctor_script} doctor`\n"
         f"3. `node {bench_script} analyze --local --recent 40 --split-usage`\n"
         "4. `gh release list -R INK-Q/agy-fast --limit 5`\n"
-        f"5. Read `{gemini_md}`, `{config_json}`, and `{agy_local}` (if present) to verify rule budgets (<24KB) and active plugins.\n"
+        f"5. Read `{gemini_md}`, `{config_json}`, `{mcp_config_json}`, `{baseline_json}`, and `{agy_local}` (if present) to verify rule budgets (<24KB) and active plugins.\n"
         "6. Search the web for recent official Google Antigravity and agy-fast updates, filtering out outdated hacks.\n"
         "Output a concise scorecard and at most 3-5 prioritized proposals (keep / tune / remove / upstream) awaiting user approval."
     )
@@ -1000,6 +1180,8 @@ def _build_weekly_audit_sidecar(
                 "command(gh release list)",
                 f"read_file({gemini_md})",
                 f"read_file({config_json})",
+                f"read_file({mcp_config_json})",
+                f"read_file({baseline_json})",
                 f"read_file({agy_rules})",
                 f"read_file({agy_local})",
             ]
@@ -1021,8 +1203,10 @@ def _standalone_weekly_audit_script(gemini_home: Path) -> str:
         "def main() -> int:\n"
         "    ap = argparse.ArgumentParser()\n"
         "    ap.add_argument('--days', type=int, default=7)\n"
+        "    ap.add_argument('--since', default=None)\n"
+        "    ap.add_argument('--since-last-optimization', action='store_true')\n"
         "    args = ap.parse_args()\n"
-        f"    report = opl_antigravity.antigravity_doctor(gemini_home=Path({str(gemini_home)!r}), days=args.days, run_plugin_doctor=False)\n"
+        f"    report = opl_antigravity.antigravity_doctor(gemini_home=Path({str(gemini_home)!r}), days=args.days, since=args.since, since_last_optimization=args.since_last_optimization, run_plugin_doctor=False)\n"
         "    print(json.dumps(report, ensure_ascii=False, indent=2))\n"
         "    return 0\n\n"
         "if __name__ == '__main__':\n"
@@ -1317,6 +1501,8 @@ def add_antigravity_subparser(subparsers: Any) -> None:
     doc.add_argument("--agents-home", type=Path)
     doc.add_argument("--agy-bin")
     doc.add_argument("--days", type=int, default=7)
+    doc.add_argument("--since")
+    doc.add_argument("--since-last-optimization", action="store_true")
     doc.add_argument("--skip-plugin-doctor", action="store_true")
     doc.add_argument("--json", action="store_true", help="emit JSON output (default)")
 
@@ -1332,6 +1518,12 @@ def add_antigravity_subparser(subparsers: Any) -> None:
     app.add_argument("--skip-plugin-doctor", action="store_true")
     app.add_argument("--json", action="store_true", help="emit JSON output (default)")
 
+    stamp = ag_sub.add_parser("stamp-baseline", help="record the latest workflow optimization baseline timestamp")
+    stamp.add_argument("--gemini-home", type=Path)
+    stamp.add_argument("--at")
+    stamp.add_argument("--note", default="")
+    stamp.add_argument("--json", action="store_true", help="emit JSON output (default)")
+
 
 def dispatch_antigravity(args: argparse.Namespace) -> dict[str, Any]:
     if args.antigravity_action == "doctor":
@@ -1340,6 +1532,8 @@ def dispatch_antigravity(args: argparse.Namespace) -> dict[str, Any]:
             agents_home=args.agents_home,
             agy_bin=args.agy_bin,
             days=args.days,
+            since=args.since,
+            since_last_optimization=args.since_last_optimization,
             run_plugin_doctor=not args.skip_plugin_doctor,
         )
     if args.antigravity_action == "apply":
@@ -1353,6 +1547,12 @@ def dispatch_antigravity(args: argparse.Namespace) -> dict[str, Any]:
             cron_tz=args.cron_tz,
             schedule=args.schedule,
             run_plugin_doctor=not args.skip_plugin_doctor,
+        )
+    if args.antigravity_action == "stamp-baseline":
+        return stamp_workflow_baseline(
+            gemini_home=args.gemini_home,
+            at=args.at,
+            note=args.note,
         )
     raise ValueError(f"unsupported antigravity action: {args.antigravity_action}")
 
