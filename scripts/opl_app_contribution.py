@@ -1199,11 +1199,19 @@ def action_tick(input_data: dict[str, Any]) -> dict[str, Any]:
     ) as exc:
         return {"ok": False, "state": "error", "error": {"code": "tick_failed", "message": str(exc)}}
 
+    bridge_labels = {
+        "auto": "全载体自动分配",
+        "codex": "Codex",
+        "antigravity": "AntiGravity",
+        "dsh": "OPL DSH",
+        "none": "纯确定性评估",
+    }
+    bridge_text = bridge_labels.get(resolved_bridge, resolved_bridge)
     hook_invoked = bool(tick.get("hook_invoked", False))
     msg = (
-        f"已完成一轮事件路由与控制轮派发（bridge={resolved_bridge}）。"
+        f"已完成单次调度并派发控制轮（{bridge_text}）。"
         if hook_invoked
-        else "已完成一轮确定性状态对齐与事件评估。"
+        else "已完成单次调度：总账状态已对齐，当前无待派发事件（未消耗 Token）。"
     )
     return {
         "ok": True,

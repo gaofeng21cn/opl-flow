@@ -8,13 +8,32 @@ import {
 const app = new App(
   {
     name: 'opl-flow-decision-dashboard',
-    version: typeof __OPL_FLOW_VERSION__ === 'string' ? __OPL_FLOW_VERSION__ : '0.1.96',
+    version: typeof __OPL_FLOW_VERSION__ === 'string' ? __OPL_FLOW_VERSION__ : '0.1.104',
   },
   { tools: { listChanged: false } },
   { strict: true },
 );
 
 const root = document.getElementById('app');
+
+const ICONS = {
+  chevron:
+    '<svg class="disclosure-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>',
+  plus:
+    '<svg class="btn-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><path d="M8 3.25v9.5M3.25 8h9.5"/></svg>',
+  step:
+    '<svg class="btn-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 3.5l6 4.5-6 4.5V3.5z"/><path d="M12.25 4v8"/></svg>',
+  play:
+    '<svg class="btn-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.75"/><path d="M6.75 5.75L10.5 8l-3.75 2.25V5.75z"/></svg>',
+  stop:
+    '<svg class="btn-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.75"/><rect x="6" y="6" width="4" height="4" rx="0.6" fill="currentColor"/></svg>',
+  refresh:
+    '<svg class="btn-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.25 8a5.25 5.25 0 1 1-1.3-3.46"/><path d="M13.25 2.75v2.5h-2.5"/></svg>',
+  expand:
+    '<svg class="btn-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.75 2.75h3.5v3.5M13.25 2.75L9.25 6.75M6.25 13.25h-3.5v-3.5M2.75 13.25l4-4"/></svg>',
+  collapse:
+    '<svg class="btn-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.25 6.25h-3.5v-3.5M9.75 6.25l4-4M2.75 9.75h3.5v3.5M6.25 9.75l-4 4"/></svg>',
+};
 
 const VIEW_TABS = [
   { id: 'attention', label: '待我处理' },
@@ -45,6 +64,7 @@ const state = {
   bannerError: false,
   composeOpen: false,
   objectiveId: '',
+  sessionRef: '',
   newTitle: '',
   newMessage: '',
   newMode: 'active',
@@ -111,7 +131,7 @@ function hostNavigationButton(entry, { isSession = false } = {}) {
     return `<button class="dsh-button" type="button" data-host-navigate="${encoded}" ${state.busy ? 'disabled' : ''}>切换原生会话</button>`;
   }
   if (mode === 'launch_new' && entry.workspace_path) {
-    return `<button class="dsh-button" type="button" data-host-navigate="${encoded}" ${state.busy ? 'disabled' : ''}>在工作区新建会话</button>`;
+    return `<button class="dsh-button" type="button" data-host-navigate="${encoded}" ${state.busy ? 'disabled' : ''}>新建工作区会话</button>`;
   }
   return '';
 }
@@ -142,8 +162,8 @@ function emitHostNavigationIntent(intent) {
   }
   setBanner(
     intent.jump_mode === 'native_switch'
-      ? `已向宿主发送原生会话切换请求（${intent.thread_id || intent.session_id || intent.bead_id || ''}）。`
-      : `已向宿主发送新建会话请求（${intent.workspace_path || intent.bead_id || ''}）。`,
+      ? `已向宿主请求切换原生会话（${intent.thread_id || intent.session_id || intent.bead_id || ''}）。`
+      : `已向宿主请求新建会话（${intent.workspace_path || intent.bead_id || ''}）。`,
     false,
   );
   render();
@@ -177,24 +197,84 @@ function carrierLabel(carrier) {
   if (carrier === 'codex') return 'Codex';
   if (carrier === 'antigravity') return 'AntiGravity';
   if (carrier === 'dsh') return 'OPL DSH';
-  return '自动路由';
+  return '自动分配';
+}
+
+function bridgeLabel(bridge) {
+  if (bridge === 'auto') return '全载体';
+  if (bridge === 'codex') return 'Codex';
+  if (bridge === 'antigravity') return 'AntiGravity';
+  if (bridge === 'dsh') return 'OPL DSH';
+  if (bridge === 'custom') return '自定义';
+  return '全载体';
 }
 
 function formatStatusLabel(status) {
   const s = String(status || '').toLowerCase();
-  if (s === 'active' || s === 'busy') return '运行中';
+  if (s === 'active' || s === 'busy' || s === 'running') return '运行中';
+  if (s === 'admitted') return '已准入';
+  if (s === 'checkpointed') return '已存检查点';
   if (s === 'idle') return '空闲';
-  if (s === 'error') return '异常';
+  if (s === 'error' || s === 'failed') return '异常';
   if (s === 'deferred') return '已冻结';
   if (s === 'in_progress') return '推进中';
   if (s === 'open') return '待处理';
+  if (s === 'blocked') return '已阻塞';
   if (s === 'closed') return '待归档';
+  if (s === 'pending') return '待调度';
+  if (s === 'claimed') return '调度中';
+  if (s === 'acked') return '已确认';
+  if (s === 'failed_retryable') return '待重试';
+  if (s === 'dead_letter') return '已搁置';
   return String(status || '—');
+}
+
+function formatEventTypeLabel(eventType) {
+  const t = String(eventType || '').toLowerCase();
+  const map = {
+    human_intake: '新任务投递',
+    human_comment: '人工拍板回复',
+    worker_callback: '执行体回调',
+    review_due: '到期巡检',
+    external_unblocked: '外部阻塞解除',
+    owner_drift: '归属状态漂移',
+    executor_lost: '执行体失联',
+    write_set_conflict: '写集并发冲突',
+  };
+  return map[t] || '控制事件';
+}
+
+function formatWorkloadLabel(workload) {
+  const w = String(workload || '').toLowerCase();
+  if (w === 'job') return '批处理任务';
+  if (w === 'interactive') return '交互式会话';
+  if (w === 'service') return '常驻服务';
+  return workload || '批处理任务';
+}
+
+function formatAdapterLabel(adapter) {
+  const a = String(adapter || '').toLowerCase();
+  if (a === 'ssh-session' || a === 'ssh') return 'SSH 远程调度';
+  if (a === 'lease-only') return '仅锁定租约';
+  if (a === 'local-codex') return '本机 Codex';
+  if (a === 'remote-codex') return '远端 Codex';
+  if (a === 'local-antigravity') return '本机 AntiGravity';
+  if (a === 'local-dsh') return '本机 OPL DSH';
+  return adapter || '远程调度';
+}
+
+function formatPhaseLabel(phase) {
+  const p = String(phase || '').toLowerCase();
+  if (p === 'executing' || p === 'running') return '执行中';
+  if (p === 'interruptible') return '可抢占阶段';
+  if (p === 'critical') return '关键临界区';
+  if (p === 'preparing' || p === 'admitted') return '准备中';
+  return phase || '执行中';
 }
 
 function formatBlockerText(blocker) {
   if (!blocker) return '';
-  if (blocker === 'user_directed_freeze') return '用户已冻结，等待手动重启';
+  if (blocker === 'user_directed_freeze') return '用户已冻结，等待手动恢复';
   return String(blocker);
 }
 
@@ -369,7 +449,7 @@ async function callServer(name, args) {
 
 async function refresh(bannerOnSuccess = '') {
   const generation = ++readGeneration;
-  setBanner('正在刷新 OPL Flow 状态…', false);
+  setBanner('正在同步总账与本机状态…', false);
   render();
   try {
     const isBeadTab = state.activeTab === 'attention' || state.activeTab === 'objectives';
@@ -424,36 +504,40 @@ function renderObjectiveRow(entry, isArchiveCandidate) {
   const remaining = Array.isArray(entry.remaining) ? entry.remaining : [];
   const blockerText = formatBlockerText(entry.first_blocker);
   const statusText = formatStatusLabel(entry.status || entry.category);
+  const statusTone =
+    entry.category === 'needs_action' || entry.category === 'blocked'
+      ? 'warn'
+      : entry.status === 'in_progress'
+        ? 'running'
+        : isArchiveCandidate
+          ? 'accent'
+          : '';
   const carrier = entry.execution_carrier ? carrierLabel(entry.execution_carrier) : '';
   const selected = state.selectedId === entry.bead_id;
   return `<div class="row" data-row-id="${escapeHtml(entry.bead_id)}" data-selected="${selected ? 'true' : 'false'}">
     <div class="row-main">
       <div class="row-title">
+        <span class="pill" ${statusTone ? `data-tone="${statusTone}"` : ''}>${statusTone === 'running' ? '<span class="dot" aria-hidden="true"></span>' : ''}<span>${escapeHtml(statusText)}</span></span>
         <strong>${escapeHtml(entry.title || entry.bead_id)}</strong>
-        <span class="pill">${escapeHtml(statusText)}</span>
+        <code class="inline-code">${escapeHtml(entry.bead_id)}</code>
         ${carrier ? `<span class="pill">${escapeHtml(carrier)}</span>` : ''}
       </div>
       ${
         blockerText || entry.next_action
-          ? `<div class="row-meta">${blockerText ? `<span>阻塞：${escapeHtml(blockerText)}</span>` : ''}${blockerText && entry.next_action ? ' · ' : ''}${entry.next_action ? `<span>下一步：${escapeHtml(entry.next_action)}</span>` : ''}</div>`
+          ? `<div class="row-meta">${blockerText ? `<span>阻塞原因：${escapeHtml(blockerText)}</span>` : ''}${blockerText && entry.next_action ? ' · ' : ''}${entry.next_action ? `<span>下一步：${escapeHtml(entry.next_action)}</span>` : ''}</div>`
           : ''
       }
       ${
         remaining.length > 0
-          ? `<details class="row-details"><summary>剩余步骤（${remaining.length} 项）</summary><ul>${remaining.map((r) => `<li>${escapeHtml(r)}</li>`).join('')}</ul></details>`
+          ? `<details class="row-details"><summary>${ICONS.chevron}<span>剩余步骤（${remaining.length} 项）</span></summary><ul>${remaining.map((r) => `<li>${escapeHtml(r)}</li>`).join('')}</ul></details>`
           : ''
       }
     </div>
     <div class="row-actions">
-      ${
-        entry.execution_carrier
-          ? `<span class="pill">持有方：${escapeHtml(carrier)}</span>`
-          : ''
-      }
       ${hostNavigationButton(entry, { isSession: false })}
       ${
         isArchiveCandidate
-          ? `<button class="dsh-button primary" type="button" data-open-approve="${escapeHtml(entry.bead_id)}" ${state.busy ? 'disabled' : ''}>批准归档…</button>`
+          ? `<button class="dsh-button primary" type="button" data-open-approve="${escapeHtml(entry.bead_id)}" ${state.busy ? 'disabled' : ''}>批准归档</button>`
           : `<button class="dsh-button" type="button" data-reply-bead="${escapeHtml(entry.bead_id)}" ${state.busy ? 'disabled' : ''}>追加指令</button>`
       }
     </div>
@@ -467,35 +551,34 @@ function renderSessionRow(sess) {
     (sess.workspace_label
       ? `${sess.workspace_label} · ${sess.model_label || carrierName}`
       : sess.model_label || sess.session_ref);
-  const statusTone = sess.status === 'active' || sess.status === 'busy' ? 'running' : sess.status === 'error' ? 'warn' : '';
+  const statusTone = sess.status === 'active' || sess.status === 'busy' ? 'running' : sess.status === 'error' ? 'danger' : '';
   const modelPart = sess.model_label && sess.model_label !== carrierName ? ` · ${sess.model_label}` : '';
-  const boundText = sess.bound_bead_id ? '已纳管' : '自由对话（防撞车）';
+  const boundText = sess.bound_bead_id ? '已绑定长期目标' : '自由对话 · 防撞车保护中';
   const selected = state.selectedId === sess.session_ref;
   return `<div class="row" data-row-id="${escapeHtml(sess.session_ref)}" data-selected="${selected ? 'true' : 'false'}">
     <div class="row-main">
       <div class="row-title">
         <span class="pill" ${statusTone ? `data-tone="${statusTone}"` : ''}><span class="dot" aria-hidden="true"></span><span>${escapeHtml(formatStatusLabel(sess.status || 'idle'))}</span></span>
         <strong>${escapeHtml(displayTitle)}</strong>
-        ${sess.workspace_label ? `<span class="pill">${escapeHtml(sess.workspace_label)}</span>` : ''}
-        ${sess.bound_bead_id ? `<span class="pill">Bead: ${escapeHtml(sess.bound_bead_id)}</span>` : ''}
+        ${sess.workspace_label ? `<code class="inline-code">${escapeHtml(sess.workspace_label)}</code>` : ''}
+        ${sess.bound_bead_id ? `<span class="pill" data-tone="accent">目标 ${escapeHtml(sess.bound_bead_id)}</span>` : ''}
         ${isSubagentSession(sess) ? '<span class="pill">子代理</span>' : ''}
       </div>
       <div class="row-meta" title="${escapeHtml(sess.updated_at || '')}">${escapeHtml(`${carrierName}${modelPart} · ${formatRelativeTime(sess.updated_at)} · ${boundText}`)}</div>
       <details class="row-details">
-        <summary>会话标识与接管说明</summary>
+        <summary>${ICONS.chevron}<span>会话标识与接管说明</span></summary>
         <div class="row-details-body">
           <div>会话标识：<code>${escapeHtml(sess.session_ref)}</code></div>
           ${sess.workspace_path ? `<div>工作目录：<code>${escapeHtml(sess.workspace_path)}</code></div>` : ''}
           ${
             sess.bound_bead_id
-              ? `<div>已绑定总账目标：<code>${escapeHtml(sess.bound_bead_id)}</code></div>`
-              : `<div>如需由 OPL Flow 跟踪接管，可绑定投递：<code>opl-flow send "目标描述" --session "${escapeHtml(sess.session_ref)}"</code></div>`
+              ? `<div>关联目标：<code>${escapeHtml(sess.bound_bead_id)}</code></div>`
+              : `<div>命令行绑定投递：<code>opl-flow send "目标描述" --session "${escapeHtml(sess.session_ref)}"</code></div>`
           }
         </div>
       </details>
     </div>
     <div class="row-actions">
-      <span class="pill">${escapeHtml(carrierName)}</span>
       ${hostNavigationButton(sess, { isSession: true })}
       <button class="dsh-button" type="button" data-bind-session="${escapeHtml(sess.session_ref)}" ${state.busy ? 'disabled' : ''}>投递任务到此会话</button>
     </div>
@@ -525,28 +608,28 @@ function renderDialog() {
     const starting = state.dialogTarget?.action === 'up';
     return `<dialog id="confirm-dialog" class="confirm-dialog" aria-labelledby="confirm-dialog-title">
       <div class="dialog-body">
-        <h1 id="confirm-dialog-title">${starting ? '确认启动后台自动路由' : '确认停止后台自动路由'}</h1>
+        <h1 id="confirm-dialog-title">${starting ? '开启后台自动路由' : '停止后台自动路由'}</h1>
         <p class="dialog-summary">${
           starting
-            ? '将在本机注册并启动 OPL Flow 后台事件引擎（LaunchAgent / systemd user），按事件增量触发控制流，无事件时不消耗模型额度。'
-            : '将停止并卸载本机 OPL Flow 后台事件引擎服务；已有账本与未处理事件会完整保留。'
+            ? '将在本机注册后台守护服务，每 15 秒增量检测一次总账与事件队列。无待处理事件时不调用模型、零 Token 消耗；仅在产生新事件时唤醒对应载体接力推进。'
+            : '将停止并卸载本机后台自动路由守护服务。已有长期目标总账、活跃对话与未处理事件均会完整保留，你仍可随时点击「单次调度」手动推进。'
         }</p>
         ${
           starting
             ? `<div class="field">
-                <label for="service-bridge-select">默认控制桥接器</label>
+                <label for="service-bridge-select">默认调度范围</label>
                 <select id="service-bridge-select" name="bridge" class="dsh-input">
-                  <option value="auto" ${state.serviceBridge === 'auto' ? 'selected' : ''}>Auto（三载体自动路由：Codex + AntiGravity + OPL DSH）</option>
-                  <option value="codex" ${state.serviceBridge === 'codex' ? 'selected' : ''}>Codex CLI (codex exec)</option>
-                  <option value="antigravity" ${state.serviceBridge === 'antigravity' ? 'selected' : ''}>AntiGravity CLI (agy --print)</option>
-                  <option value="dsh" ${state.serviceBridge === 'dsh' ? 'selected' : ''}>OPL DSH (control.mjs)</option>
+                  <option value="auto" ${state.serviceBridge === 'auto' ? 'selected' : ''}>全载体自动分配（按目标归属调度 Codex / AntiGravity）</option>
+                  <option value="codex" ${state.serviceBridge === 'codex' ? 'selected' : ''}>仅调度至 Codex</option>
+                  <option value="antigravity" ${state.serviceBridge === 'antigravity' ? 'selected' : ''}>仅调度至 AntiGravity</option>
+                  <option value="dsh" ${state.serviceBridge === 'dsh' ? 'selected' : ''}>仅调度至 OPL DSH（兼容保留）</option>
                 </select>
               </div>`
             : ''
         }
         <div class="dialog-actions">
           <button class="dsh-button quiet" type="button" data-dialog-cancel autofocus>取消</button>
-          <button class="dsh-button primary" type="button" data-dialog-confirm ${state.busy ? 'disabled' : ''}>${state.busy ? '执行中…' : starting ? '确认启动' : '确认停止'}</button>
+          <button class="dsh-button primary" type="button" data-dialog-confirm ${state.busy ? 'disabled' : ''}>${state.busy ? '执行中…' : starting ? '确认开启' : '确认停止'}</button>
         </div>
       </div>
     </dialog>`;
@@ -555,15 +638,16 @@ function renderDialog() {
 }
 
 function networkTierLabel(tier) {
-  if (tier === 'lan') return { text: 'LAN', tone: 'running' };
+  if (tier === 'lan') return { text: '局域网直连', tone: 'running' };
   if (tier === 'remote_unreliable') return { text: '弱网备用', tone: 'warn' };
-  return { text: 'WAN', tone: '' };
+  return { text: '异地组网', tone: '' };
 }
 
 function siteLabel(site) {
-  if (site === 'home') return 'home';
-  if (site === 'lab') return 'lab';
-  if (site === 'portable') return 'portable';
+  if (site === 'home') return '家庭网';
+  if (site === 'lab') return '实验室';
+  if (site === 'hospital') return '医院网';
+  if (site === 'portable') return '移动设备';
   return site || '';
 }
 
@@ -572,15 +656,15 @@ function fleetRunnerBadge(status) {
   if (status === 'ready') return { text: '就绪', tone: 'running' };
   if (status === 'on_demand') return { text: '按需休眠', tone: '' };
   if (status === 'drift') return { text: '需同步', tone: 'warn' };
-  return { text: '未回报', tone: 'danger' };
+  return { text: '离线未回报', tone: 'danger' };
 }
 
 function fleetRunBadge(status) {
-  if (status === 'completed') return { text: '成功', tone: 'running' };
-  if (status === 'started') return { text: '运行中', tone: 'accent' };
+  if (status === 'completed') return { text: '已完成', tone: 'running' };
+  if (status === 'started') return { text: '执行中', tone: 'accent' };
   if (status === 'failed') return { text: '失败', tone: 'danger' };
   if (status === 'timed-out' || status === 'timed_out') return { text: '超时', tone: 'warn' };
-  if (status === 'unknown') return { text: '未知', tone: 'warn' };
+  if (status === 'unknown') return { text: '状态未知', tone: 'warn' };
   return { text: '无可用节点', tone: '' };
 }
 
@@ -603,6 +687,7 @@ function filterFleetNodes(nodes) {
       node.hardware_summary,
       node.platform,
       node.site,
+      siteLabel(node.site),
       node.network_tier,
       ...(Array.isArray(node.preferred_for) ? node.preferred_for : []),
       ...(Array.isArray(node.capabilities) ? node.capabilities : []),
@@ -621,7 +706,7 @@ function renderFleetNodeRow(node) {
   const tier = networkTierLabel(node.network_tier);
   const site = siteLabel(node.site);
   const siteTierText = site ? `${site} · ${tier.text}` : tier.text;
-  const availText = node.availability_policy === 'on_demand' ? '按需休眠' : '常开';
+  const availText = node.availability_policy === 'on_demand' ? '按需休眠' : '常驻在线';
   const preferredList = Array.isArray(node.preferred_for) ? node.preferred_for : [];
   const capList = Array.isArray(node.capabilities) ? node.capabilities : [];
   const driftList = Array.isArray(node.drift) ? node.drift : [];
@@ -640,17 +725,17 @@ function renderFleetNodeRow(node) {
         <span class="pill" ${badge.tone ? `data-tone="${badge.tone}"` : ''}><span class="dot" aria-hidden="true"></span><span>${escapeHtml(badge.text)}</span></span>
         <strong>${escapeHtml(node.display_name || node.node_id)}</strong>
         <code class="inline-code">${escapeHtml(node.node_id)}</code>
-        <span class="pill" data-tone="accent">P${escapeHtml(String(node.priority ?? 500))}</span>
+        <span class="pill" data-tone="accent">优先级 ${escapeHtml(String(node.priority ?? 500))}</span>
         <span class="pill" ${tier.tone ? `data-tone="${tier.tone}"` : ''}>${escapeHtml(siteTierText)}</span>
-        ${node.wake_capable ? '<span class="pill">可 WOL 唤醒</span>' : ''}
-        ${node.is_controller ? '<span class="pill">主控</span>' : ''}
-        ${node.is_flagship ? '<span class="pill">旗舰</span>' : ''}
+        ${node.wake_capable ? '<span class="pill">支持远程唤醒</span>' : ''}
+        ${node.is_controller ? '<span class="pill">主控节点</span>' : ''}
+        ${node.is_flagship ? '<span class="pill">主力旗舰</span>' : ''}
       </div>
       <div class="row-meta" title="${escapeHtml(node.last_seen_at || '')}">${escapeHtml(metaParts.join(' · '))}</div>
       ${
         preferredList.length || capList.length
           ? `<div class="tag-row">
-              ${preferredList.map((tag) => `<span class="tag-pill" data-kind="prefer">专长: ${escapeHtml(tag)}</span>`).join('')}
+              ${preferredList.map((tag) => `<span class="tag-pill" data-kind="prefer">专长 · ${escapeHtml(tag)}</span>`).join('')}
               ${capList
                 .filter((c) => !preferredList.includes(c))
                 .slice(0, 10)
@@ -660,17 +745,17 @@ function renderFleetNodeRow(node) {
           : ''
       }
       <details class="row-details">
-        <summary>能力、租约与核对命令</summary>
+        <summary>${ICONS.chevron}<span>能力特征、活跃租约与体检命令</span></summary>
         <div class="row-details-body">
-          ${capList.length ? `<div>完整能力特征：<code>${escapeHtml(capList.join(', '))}</code></div>` : ''}
+          ${capList.length ? `<div>完整能力标签：<code>${escapeHtml(capList.join(', '))}</code></div>` : ''}
           ${roleList.length ? `<div>GitHub Runner 角色：<code>${escapeHtml(roleList.join(', '))}</code></div>` : ''}
           ${
             activeLease.lease_id
-              ? `<div>活跃租约：<code>${escapeHtml(activeLease.owner_task || '')}</code> · ${escapeHtml(activeLease.workload_class || '')} · 剩余 ${escapeHtml(formatBalancedSeconds(activeLease.ttl_remaining_seconds))}</div>`
+              ? `<div>活跃租约：<code>${escapeHtml(activeLease.owner_task || '')}</code> · ${escapeHtml(formatWorkloadLabel(activeLease.workload_class))} · 剩余 ${escapeHtml(formatBalancedSeconds(activeLease.ttl_remaining_seconds))}</div>`
               : ''
           }
-          ${driftList.length ? `<div>待同步漂移：<code>${escapeHtml(driftList.join(', '))}</code></div>` : ''}
-          <div>只读准入核对：<code>opl-fleet doctor ${escapeHtml(node.node_id)}</code></div>
+          ${driftList.length ? `<div>待同步项：<code>${escapeHtml(driftList.join(', '))}</code></div>` : ''}
+          <div>只读准入体检：<code>opl-fleet doctor ${escapeHtml(node.node_id)}</code></div>
         </div>
       </details>
     </div>
@@ -680,7 +765,7 @@ function renderFleetNodeRow(node) {
 function renderFleetPanel(fleetData) {
   const fleet = record(fleetData);
   if (!fleet.available) {
-    return `<div class="surface"><div class="empty-state"><strong>当前实例未启用 Fleet 算力池</strong><p>${escapeHtml(fleet.reason || '实例目录下未找到 fleet/nodes.json。')}</p></div></div>`;
+    return `<div class="surface"><div class="empty-state"><strong>当前实例未启用算力池</strong><p>${escapeHtml(fleet.reason || '实例目录下未找到算力池节点清单 fleet/nodes.json。')}</p></div></div>`;
   }
 
   const allNodes = listOf(fleet.nodes);
@@ -702,7 +787,7 @@ function renderFleetPanel(fleetData) {
   const activeSection =
     activeLeases.length > 0 || unmatchedAttempts.length > 0
       ? `<div class="surface">
-          <div class="section-header"><span>正在运行（活跃租约与执行中尝试）</span><span>${activeLeases.length + unmatchedAttempts.length}</span></div>
+          <div class="section-header"><span>正在执行（活跃租约与运行尝试）</span><span>${activeLeases.length + unmatchedAttempts.length}</span></div>
           ${activeLeases
             .map(
               (lease) => `<div class="row" data-row-id="${escapeHtml(lease.lease_id)}">
@@ -711,10 +796,10 @@ function renderFleetPanel(fleetData) {
                     <span class="pill" data-tone="running"><span class="dot" aria-hidden="true"></span><span>租约执行中</span></span>
                     <strong>${escapeHtml(nodeNameById.get(lease.node_id) || lease.node_id)}</strong>
                     <code class="inline-code">${escapeHtml(lease.node_id)}</code>
-                    <span class="pill">${escapeHtml(lease.workload_class || 'job')}</span>
-                    <span class="pill">${escapeHtml(lease.dispatch_adapter || 'ssh-session')}</span>
+                    <span class="pill">${escapeHtml(formatWorkloadLabel(lease.workload_class))}</span>
+                    <span class="pill">${escapeHtml(formatAdapterLabel(lease.dispatch_adapter))}</span>
                   </div>
-                  <div class="row-meta">${escapeHtml(`任务：${lease.owner_task || '—'} · 优先级 ${lease.priority ?? 300} · 剩余 TTL ${formatBalancedSeconds(lease.ttl_remaining_seconds)}`)}</div>
+                  <div class="row-meta">${escapeHtml(`所属任务：${lease.owner_task || '—'} · 优先级 ${lease.priority ?? 300} · 租约剩余 ${formatBalancedSeconds(lease.ttl_remaining_seconds)}`)}</div>
                 </div>
               </div>`,
             )
@@ -724,12 +809,12 @@ function renderFleetPanel(fleetData) {
               (att) => `<div class="row" data-row-id="${escapeHtml(att.attempt_id)}">
                 <div class="row-main">
                   <div class="row-title">
-                    <span class="pill" data-tone="running"><span class="dot" aria-hidden="true"></span><span>${escapeHtml(att.state || 'running')}</span></span>
+                    <span class="pill" data-tone="running"><span class="dot" aria-hidden="true"></span><span>${escapeHtml(formatStatusLabel(att.state || 'running'))}</span></span>
                     <strong>${escapeHtml(nodeNameById.get(att.node_id) || att.node_id)}</strong>
                     <code class="inline-code">${escapeHtml(att.objective_id || att.attempt_id)}</code>
-                    <span class="pill">${escapeHtml(att.adapter || '')}</span>
+                    ${att.adapter ? `<span class="pill">${escapeHtml(formatAdapterLabel(att.adapter))}</span>` : ''}
                   </div>
-                  <div class="row-meta">${escapeHtml(`尝试 ${att.attempt_id} · 阶段 ${att.phase || 'executing'} · 更新 ${formatRelativeTime(att.updated_at)}`)}</div>
+                  <div class="row-meta">${escapeHtml(`执行尝试 ${att.attempt_id} · ${formatPhaseLabel(att.phase)} · 更新于 ${formatRelativeTime(att.updated_at)}`)}</div>
                 </div>
               </div>`,
             )
@@ -738,26 +823,26 @@ function renderFleetPanel(fleetData) {
       : `<div class="surface"><div class="row"><div class="row-main"><div class="row-title"><span class="pill">空闲待命</span><strong>全部算力节点当前空闲，无活跃租约</strong></div></div></div></div>`;
 
   const nodesSection = `<div class="surface fleet-section-gap">
-    <div class="section-header"><span>已注册 Runner 池（按优先级排序）</span><span>${visibleNodes.length} / ${allNodes.length}</span></div>
+    <div class="section-header"><span>已注册算力节点（按调度优先级排序）</span><span>${visibleNodes.length} / ${allNodes.length}</span></div>
     ${
       visibleNodes.length === 0
-        ? '<div class="empty-state"><strong>当前筛选下无匹配节点</strong></div>'
+        ? '<div class="empty-state"><strong>当前筛选条件下无匹配节点</strong></div>'
         : visibleNodes.map((node) => renderFleetNodeRow(node)).join('')
     }
   </div>`;
 
   const runsSection = `<div class="surface fleet-section-gap">
-    <div class="section-header"><span>近期投递记录（opl-fleet run）</span><span>${recentRuns.length}</span></div>
+    <div class="section-header"><span>近期算力投递记录</span><span>${recentRuns.length}</span></div>
     ${
       recentRuns.length === 0
-        ? '<div class="empty-state"><strong>暂无 opl-fleet run 投递记录</strong><p>通过 <code class="inline-code">opl-fleet run</code> 投递任务后，脱敏运行记录会显示在这里。</p></div>'
+        ? '<div class="empty-state"><strong>暂无算力投递记录</strong><p>通过 <code class="inline-code">opl-fleet run</code> 投递远程执行后，脱敏运行记录会展示在此处。</p></div>'
         : recentRuns
             .map((run) => {
               const rBadge = fleetRunBadge(run.status);
-              const reqs = Array.isArray(run.requires) && run.requires.length ? `requires: ${run.requires.join(',')}` : '';
-              const prefs = Array.isArray(run.prefer) && run.prefer.length ? `prefer: ${run.prefer.join(',')}` : '';
+              const reqs = Array.isArray(run.requires) && run.requires.length ? `必需能力：${run.requires.join('、')}` : '';
+              const prefs = Array.isArray(run.prefer) && run.prefer.length ? `偏好标签：${run.prefer.join('、')}` : '';
               const exitPart = run.exit_code !== null && run.exit_code !== undefined ? `退出码 ${run.exit_code}` : '';
-              const scorePart = run.score !== null && run.score !== undefined ? `评分 ${run.score}` : '';
+              const scorePart = run.score !== null && run.score !== undefined ? `匹配分 ${run.score}` : '';
               const meta = [
                 formatRelativeTime(run.started_at),
                 `耗时 ${formatDurationMs(run.duration_ms)}`,
@@ -772,9 +857,9 @@ function renderFleetPanel(fleetData) {
                 <div class="row-main">
                   <div class="row-title">
                     <span class="pill" ${rBadge.tone ? `data-tone="${rBadge.tone}"` : ''}><span class="dot" aria-hidden="true"></span><span>${escapeHtml(rBadge.text)}</span></span>
-                    <span class="pill">${escapeHtml(run.executed_on || '未调度')}</span>
-                    ${run.fallback ? '<span class="pill" data-tone="warn">回落本机</span>' : ''}
-                    ${run.cwd_label ? `<span class="pill">${escapeHtml(run.cwd_label)}</span>` : ''}
+                    <span class="pill">${escapeHtml(run.executed_on || '未分配节点')}</span>
+                    ${run.fallback ? '<span class="pill" data-tone="warn">已回退本机</span>' : ''}
+                    ${run.cwd_label ? `<code class="inline-code">${escapeHtml(run.cwd_label)}</code>` : ''}
                     <code class="inline-code">${escapeHtml(run.command_summary || run.run_id)}</code>
                   </div>
                   <div class="row-meta" title="${escapeHtml(run.started_at || '')}">${escapeHtml(meta)}</div>
@@ -788,12 +873,12 @@ function renderFleetPanel(fleetData) {
   return `<div class="toolbar">
       <div class="segmented" role="group" aria-label="节点筛选">
         <button type="button" class="seg-button" data-fleet-scope="all" aria-pressed="${state.fleetScope === 'all' ? 'true' : 'false'}">全部 (${allNodes.length})</button>
-        <button type="button" class="seg-button" data-fleet-scope="running" aria-pressed="${state.fleetScope === 'running' ? 'true' : 'false'}">运行中 (${runningCount})</button>
-        <button type="button" class="seg-button" data-fleet-scope="lan" aria-pressed="${state.fleetScope === 'lan' ? 'true' : 'false'}">主网 LAN (${lanCount})</button>
-        <button type="button" class="seg-button" data-fleet-scope="standby" aria-pressed="${state.fleetScope === 'standby' ? 'true' : 'false'}">按需/弱网备用 (${standbyCount})</button>
+        <button type="button" class="seg-button" data-fleet-scope="running" aria-pressed="${state.fleetScope === 'running' ? 'true' : 'false'}">执行中 (${runningCount})</button>
+        <button type="button" class="seg-button" data-fleet-scope="lan" aria-pressed="${state.fleetScope === 'lan' ? 'true' : 'false'}">局域网直连 (${lanCount})</button>
+        <button type="button" class="seg-button" data-fleet-scope="standby" aria-pressed="${state.fleetScope === 'standby' ? 'true' : 'false'}">按需与备用 (${standbyCount})</button>
       </div>
-      <input type="search" class="dsh-input session-search" id="fleet-search-input" aria-label="搜索 Runner 节点、专长或能力" placeholder="搜索节点、专长、GPU 或能力…" value="${escapeHtml(state.fleetSearch)}">
-      <span class="pill">只读快照（不触发唤醒）</span>
+      <input type="search" class="dsh-input session-search" id="fleet-search-input" aria-label="搜索算力节点、专长或能力" placeholder="搜索节点名称、硬件、专长或能力标签…" value="${escapeHtml(state.fleetSearch)}">
+      <span class="pill">只读快照 · 不触发唤醒</span>
     </div>
     ${activeSection}
     ${nodesSection}
@@ -810,22 +895,22 @@ function renderPanelBody(activeTab, inbox, allSessions, visibleSessions, attenti
 
   if (activeTab === 'attention') {
     if (attentionCount === 0) {
-      return `<div class="surface"><div class="empty-state"><strong>当前无需人工拍板或归档批准</strong><p>有需要拍板的任务或完成待归档项时会自动汇总到这里。</p></div></div>`;
+      return `<div class="surface"><div class="empty-state"><strong>当前没有待拍板或待批准归档事项</strong><p>当纳管任务遇到关键分叉需要人工决策，或已完成全部工作等待验收归档时，会自动汇总到这里。</p></div></div>`;
     }
     return `<div class="surface">
-      ${needsActionList.length ? `<div class="section-header"><span>需你拍板</span><span>${needsActionList.length}</span></div>${needsActionList.map((e) => renderObjectiveRow(e, false)).join('')}` : ''}
-      ${archiveList.length ? `<div class="section-header"><span>待批归档</span><span>${archiveList.length}</span></div>${archiveList.map((e) => renderObjectiveRow(e, true)).join('')}` : ''}
+      ${needsActionList.length ? `<div class="section-header"><span>等待人工拍板</span><span>${needsActionList.length}</span></div>${needsActionList.map((e) => renderObjectiveRow(e, false)).join('')}` : ''}
+      ${archiveList.length ? `<div class="section-header"><span>已完成 · 待批准归档</span><span>${archiveList.length}</span></div>${archiveList.map((e) => renderObjectiveRow(e, true)).join('')}` : ''}
     </div>`;
   }
 
   if (activeTab === 'objectives') {
     if (objectivesCount === 0) {
-      return `<div class="surface"><div class="empty-state"><strong>暂无纳入总账的长期目标</strong></div></div>`;
+      return `<div class="surface"><div class="empty-state"><strong>暂无纳入总账的长期目标</strong><p>点击右上角「投递任务」即可创建跨会话、跨机器接力的持久目标。</p></div></div>`;
     }
     return `<div class="surface">
-      ${activeObjectivesList.length ? `<div class="section-header"><span>进行中</span><span>${activeObjectivesList.length}</span></div>${activeObjectivesList.map((e) => renderObjectiveRow(e, false)).join('')}` : ''}
+      ${activeObjectivesList.length ? `<div class="section-header"><span>正在推进</span><span>${activeObjectivesList.length}</span></div>${activeObjectivesList.map((e) => renderObjectiveRow(e, false)).join('')}` : ''}
       ${blockedList.length ? `<div class="section-header"><span>外部阻塞</span><span>${blockedList.length}</span></div>${blockedList.map((e) => renderObjectiveRow(e, false)).join('')}` : ''}
-      ${backlogList.length ? `<div class="section-header"><span>待排期 / 冻结保留</span><span>${backlogList.length}</span></div>${backlogList.map((e) => renderObjectiveRow(e, false)).join('')}` : ''}
+      ${backlogList.length ? `<div class="section-header"><span>待排期与冻结保留</span><span>${backlogList.length}</span></div>${backlogList.map((e) => renderObjectiveRow(e, false)).join('')}` : ''}
     </div>`;
   }
 
@@ -843,15 +928,15 @@ function renderPanelBody(activeTab, inbox, allSessions, visibleSessions, attenti
         </select>
         ${
           subagentCount > 0
-            ? `<label class="check-inline"><input type="checkbox" id="session-subagents-toggle" ${state.showSubagents ? 'checked' : ''}><span>显示子代理 (${subagentCount})</span></label>`
+            ? `<label class="check-inline"><input type="checkbox" id="session-subagents-toggle" ${state.showSubagents ? 'checked' : ''}><span>包含子代理 (${subagentCount})</span></label>`
             : ''
         }
-        <input type="search" class="dsh-input session-search" id="session-search-input" aria-label="搜索对话标题或工作区" placeholder="搜索标题、工作区或模型…" value="${escapeHtml(state.sessionSearch)}">
+        <input type="search" class="dsh-input session-search" id="session-search-input" aria-label="搜索对话标题或工作区" placeholder="搜索对话标题、工作区目录或模型…" value="${escapeHtml(state.sessionSearch)}">
       </div>
       <div class="surface">
         ${
           visibleSessions.length === 0
-            ? '<div class="empty-state"><strong>当前筛选下无匹配对话</strong></div>'
+            ? '<div class="empty-state"><strong>当前筛选条件下无匹配对话</strong><p>可切换至「全部近期」查看本机最近活跃过的会话记录。</p></div>'
             : visibleSessions.map((sess) => renderSessionRow(sess)).join('')
         }
       </div>`;
@@ -864,20 +949,21 @@ function renderPanelBody(activeTab, inbox, allSessions, visibleSessions, attenti
   return `<div class="surface">
     ${
       pendingEvents.length === 0
-        ? '<div class="empty-state"><strong>当前无待处理事件</strong></div>'
+        ? '<div class="empty-state"><strong>事件队列已清空</strong><p>当前没有待派发的增量事件；后台自动路由在队列为空时不调用模型、零 Token 消耗。</p></div>'
         : pendingEvents
             .map(
               (ev) => `<div class="row" data-row-id="${escapeHtml(ev.event_id)}">
                 <div class="row-main">
                   <div class="row-title">
-                    <span class="pill">${escapeHtml(ev.event_type || 'event')}</span>
-                    <strong>${escapeHtml(ev.objective_id || '全局')}</strong>
-                    <span class="pill">${escapeHtml(ev.status || 'pending')}</span>
+                    <span class="pill" data-tone="accent">${escapeHtml(formatEventTypeLabel(ev.event_type))}</span>
+                    <strong>${escapeHtml(ev.objective_id || '全局控制流')}</strong>
+                    <span class="pill">${escapeHtml(formatStatusLabel(ev.status || 'pending'))}</span>
+                    ${ev.event_id ? `<code class="inline-code">${escapeHtml(ev.event_id)}</code>` : ''}
                   </div>
-                  <div class="row-meta" title="${escapeHtml(ev.created_at || '')}">${escapeHtml(ev.summary || ev.source || '无附加摘要')} · ${escapeHtml(formatRelativeTime(ev.created_at))}</div>
+                  <div class="row-meta" title="${escapeHtml(ev.created_at || '')}">${escapeHtml(ev.summary || ev.source || '等待调度器评估派发')} · ${escapeHtml(formatRelativeTime(ev.created_at))}</div>
                 </div>
                 <div class="row-actions">
-                  <button class="dsh-button primary" type="button" data-action="tick" ${state.busy ? 'disabled' : ''}>立即评估 (Tick)</button>
+                  <button class="dsh-button primary" type="button" data-action="tick" ${state.busy ? 'disabled' : ''}>${ICONS.step}<span>单次调度</span></button>
                 </div>
               </div>`,
             )
@@ -894,8 +980,11 @@ function render() {
 
   if (!state.payload) {
     root.innerHTML = `<header class="topbar">
-      <div class="topbar-copy"><div class="family-heading"><h1>OPL Flow 总控</h1><span class="family-label">OPL Apps · OPL Flow</span></div></div>
-      <div class="topbar-actions"><button class="dsh-button" type="button" data-refresh>读取看板</button></div>
+      <div class="topbar-copy">
+        <span class="family-label">OPL Apps · OPL Flow</span>
+        <div class="family-heading"><h1>OPL Flow 总控</h1></div>
+      </div>
+      <div class="topbar-actions"><button class="dsh-button" type="button" data-refresh>${ICONS.refresh}<span>读取看板</span></button></div>
     </header>
     <div class="live-region" aria-live="polite"></div>
     <div class="loading-state" role="status" aria-live="polite">正在等待宿主提供 OPL Flow 决策看板数据…</div>`;
@@ -905,11 +994,14 @@ function render() {
 
   if (result.state === 'unavailable') {
     root.innerHTML = `<header class="topbar">
-      <div class="topbar-copy"><div class="family-heading"><h1>OPL Flow 总控</h1><span class="family-label">OPL Apps · OPL Flow</span></div></div>
-      <div class="topbar-actions"><button class="dsh-button" type="button" data-refresh>重新读取</button></div>
+      <div class="topbar-copy">
+        <span class="family-label">OPL Apps · OPL Flow</span>
+        <div class="family-heading"><h1>OPL Flow 总控</h1></div>
+      </div>
+      <div class="topbar-actions"><button class="dsh-button" type="button" data-refresh>${ICONS.refresh}<span>重新读取</span></button></div>
     </header>
     <div class="live-region" aria-live="polite"></div>
-    <div class="error-state" role="alert"><strong>暂无法读取 OPL Flow 实例</strong><p>${escapeHtml(result.reason || '请先完成 OPL Flow 实例绑定。')}</p><button class="dsh-button primary" type="button" data-refresh>重试</button></div>`;
+    <div class="error-state" role="alert"><strong>暂无法读取 OPL Flow 实例</strong><p>${escapeHtml(result.reason || '请先完成 OPL Flow 实例绑定。')}</p><button class="dsh-button primary" type="button" data-refresh>重试连接</button></div>`;
     root.querySelectorAll('[data-refresh]').forEach((btn) => btn.addEventListener('click', () => void refresh()));
     return;
   }
@@ -941,22 +1033,28 @@ function render() {
   const breakdownParts = [];
   if (agyN) breakdownParts.push(`AntiGravity ${agyN}`);
   if (codexN) breakdownParts.push(`Codex ${codexN}`);
-  if (dshN) breakdownParts.push(`DSH ${dshN}`);
-  const carrierBreakdown = breakdownParts.join(' · ') || `最近 ${primaryTotalCount} 个主对话`;
+  if (dshN) breakdownParts.push(`OPL DSH ${dshN}`);
+  const carrierBreakdown =
+    breakdownParts.join(' · ') ||
+    (primaryTotalCount > 0 ? `当前空闲 · 近期 ${primaryTotalCount} 个对话` : '暂无活跃对话');
 
   const uniqueWsCount = Number(counts.unique_occupied_workspaces ?? wsSummary.uniqueCount);
+  const collisionCount = Number(counts.collision_workspaces ?? wsSummary.collisions.length);
   const wsHint = wsSummary.collisions.length
-    ? `并发目录：${wsSummary.collisions.map((c) => `${c.workspace}(${c.count})`).join('、')}`
-    : '各工作区无冲突';
+    ? `并发冲突：${wsSummary.collisions.map((c) => `${c.workspace}(${c.count})`).join('、')}`
+    : uniqueWsCount > 0
+      ? `已保护 ${uniqueWsCount} 个活跃目录 · 无冲突`
+      : '各工作区无并发冲突';
 
   const serviceRunning = Boolean(svc.running);
   const serviceBridge = svc.bridge || 'auto';
   const serviceAction = serviceRunning ? 'down' : 'up';
+  const serviceTone = serviceRunning ? 'running' : svc.installed ? 'warn' : '';
   const serviceLabel = serviceRunning
-    ? `自动路由 · ${serviceBridge}`
+    ? `自动路由运行中 · ${bridgeLabel(serviceBridge)}`
     : svc.installed
-      ? `已安装未启动 · ${serviceBridge}`
-      : '路由已停止';
+      ? `自动路由未启动 · ${bridgeLabel(serviceBridge)}`
+      : '手动调度模式';
 
   const fleet = record(data.fleet);
   const fleetCounts = record(fleet.counts);
@@ -964,10 +1062,10 @@ function render() {
   const fleetActiveLeases = Number(fleetCounts.active_leases ?? counts.fleet_active_leases ?? 0);
   const fleetRecentRuns = Number(fleetCounts.recent_runs ?? counts.fleet_recent_runs ?? 0);
   const fleetSummaryHint = !fleet.available
-    ? '未配置'
+    ? '未配置节点池'
     : fleetActiveLeases > 0
-      ? `执行中 ${fleetActiveLeases} · 近期投递 ${fleetRecentRuns}`
-      : `空闲待命 · 近期投递 ${fleetRecentRuns}`;
+      ? `执行中 ${fleetActiveLeases} · 近期投递 ${fleetRecentRuns} 次`
+      : `空闲待命 · 近期投递 ${fleetRecentRuns} 次`;
 
   const isFullscreen = app.getHostContext?.()?.displayMode === 'fullscreen';
   const tabCountFor = (tabId) => {
@@ -980,55 +1078,73 @@ function render() {
 
   root.innerHTML = `<header class="topbar">
       <div class="topbar-copy">
+        <span class="family-label">OPL Apps · OPL Flow</span>
         <div class="family-heading">
           <h1>OPL Flow 总控</h1>
-          <span class="family-label">OPL Apps · OPL Flow</span>
-          <span class="pill" ${serviceRunning ? 'data-tone="running"' : ''}><span class="dot" aria-hidden="true"></span><span>${escapeHtml(serviceLabel)}</span></span>
-          ${data.instance_name ? `<span class="pill">${escapeHtml(data.instance_name)}</span>` : ''}
+          <span class="pill" ${serviceTone ? `data-tone="${serviceTone}"` : ''}><span class="dot" aria-hidden="true"></span><span>${escapeHtml(serviceLabel)}</span></span>
+          ${data.instance_name ? `<span class="pill mono">${escapeHtml(data.instance_name)}</span>` : ''}
         </div>
         <details class="boundary-details">
-          <summary>定位与三端分工说明</summary>
-          <p>个人跨 Codex / AntiGravity / OPL DSH 的 Beads/Dolt 长期目标总账与零 Token 自动路由控制塔（不自建第二套聊天框）；自由对话仅作工作区防撞车保护。</p>
+          <summary>${ICONS.chevron}<span>运行机制与分工说明</span></summary>
+          <div class="guide-card">
+            <div class="guide-item">
+              <strong>跨载体长期目标总账</strong>
+              <span>基于 Beads/Dolt 记录长期目标、依赖与人工拍板项，衔接本机原生对话而不另建聊天框。</span>
+            </div>
+            <div class="guide-item">
+              <strong>单次调度与自动路由</strong>
+              <span>「单次调度」手动对账并派发一轮事件；「开启自动路由」每 15 秒后台增量巡检，无事件时零 Token 消耗。</span>
+            </div>
+            <div class="guide-item">
+              <strong>自由对话防撞车保护</strong>
+              <span>未绑定目标的本机日常对话自动纳入目录占用监测，避免多个智能体并发覆盖同一工作区代码。</span>
+            </div>
+          </div>
         </details>
       </div>
       <div class="topbar-actions">
-        <button class="dsh-button primary" type="button" data-toggle-compose ${state.busy ? 'disabled' : ''}>${state.composeOpen ? '收起投递' : '新建 / 投递任务'}</button>
-        <button class="dsh-button" type="button" data-action="tick" ${state.busy ? 'disabled' : ''}>立即评估 (Tick)</button>
-        <button class="dsh-button quiet" type="button" data-open-service="${serviceAction}" ${state.busy ? 'disabled' : ''}>${serviceRunning ? '停止路由' : '启动路由'}</button>
-        <button class="dsh-button quiet hide-narrow" type="button" data-fullscreen>${isFullscreen ? '收起' : '展开'}</button>
-        <button class="dsh-button" type="button" data-refresh ${state.busy ? 'disabled' : ''}>刷新</button>
+        <button class="dsh-button primary" type="button" data-toggle-compose ${state.busy ? 'disabled' : ''}>${ICONS.plus}<span>${state.composeOpen ? '收起面板' : '投递任务'}</span></button>
+        <div class="action-group" role="group" aria-label="路由调度控制">
+          <button class="dsh-button" type="button" data-action="tick" title="立即执行一次状态对齐与事件派发，不常驻后台" ${state.busy ? 'disabled' : ''}>${ICONS.step}<span>单次调度</span></button>
+          <button class="dsh-button" type="button" data-open-service="${serviceAction}" title="${serviceRunning ? '停止本机后台自动路由守护服务' : '开启本机后台自动路由守护服务（空闲零 Token）'}" ${state.busy ? 'disabled' : ''}>${serviceRunning ? ICONS.stop : ICONS.play}<span>${serviceRunning ? '停止自动路由' : '开启自动路由'}</span></button>
+        </div>
+        <span class="topbar-divider" aria-hidden="true"></span>
+        <div class="action-group" role="group" aria-label="视图操作">
+          <button class="dsh-button quiet" type="button" data-refresh title="重新同步总账与本机活跃状态" ${state.busy ? 'disabled' : ''}>${ICONS.refresh}<span>刷新</span></button>
+          <button class="dsh-button quiet hide-narrow" type="button" data-fullscreen title="${isFullscreen ? '退出全屏视图' : '展开为全屏视图'}">${isFullscreen ? ICONS.collapse : ICONS.expand}<span>${isFullscreen ? '还原' : '全屏'}</span></button>
+        </div>
       </div>
     </header>
 
     <div class="live-region" aria-live="polite">${
       state.bannerText
-        ? `<div class="status-banner ${state.bannerError ? 'error' : ''}" role="${state.bannerError ? 'alert' : 'status'}"><span>${escapeHtml(state.bannerText)}</span><button class="dsh-button small quiet" type="button" data-dismiss-banner>关闭</button></div>`
+        ? `<div class="status-banner ${state.bannerError ? 'error' : ''}" role="${state.bannerError ? 'alert' : 'status'}"><div class="status-banner-main"><span class="status-banner-dot" aria-hidden="true"></span><span>${escapeHtml(state.bannerText)}</span></div><button class="dsh-button small quiet" type="button" data-dismiss-banner>关闭</button></div>`
         : ''
     }</div>
 
     <div class="summary-strip" role="region" aria-label="总控关键指标">
-      <button type="button" class="summary-tile" data-jump-tab="attention">
-        <span class="summary-label">待我处理</span>
+      <button type="button" class="summary-tile" data-jump-tab="attention" data-active="${activeTab === 'attention' ? 'true' : 'false'}" ${attentionCount > 0 ? 'data-alert="warn"' : ''}>
+        <div class="summary-header"><span class="summary-label">待我处理</span></div>
         <span class="summary-value">${attentionCount}</span>
-        <span class="summary-hint">${attentionCount > 0 ? `拍板 ${Number(counts.needs_action || 0)} · 归档 ${Number(counts.safe_to_archive || 0)}` : '已清空'}</span>
+        <span class="summary-hint">${attentionCount > 0 ? `需拍板 ${Number(counts.needs_action || 0)} · 待归档 ${Number(counts.safe_to_archive || 0)}` : '当前无待办审批'}</span>
       </button>
-      <button type="button" class="summary-tile" data-jump-tab="objectives">
-        <span class="summary-label">长期目标</span>
-        <span class="summary-value">${Number(counts.active_objectives || 0)}</span>
-        <span class="summary-hint">${`进行中 ${Number(counts.active_objectives || 0)} · 阻塞 ${Number(counts.blocked || 0)} · 待排期 ${Number(counts.backlog || 0)}`}</span>
+      <button type="button" class="summary-tile" data-jump-tab="objectives" data-active="${activeTab === 'objectives' ? 'true' : 'false'}">
+        <div class="summary-header"><span class="summary-label">长期目标</span></div>
+        <span class="summary-value">${objectivesCount}</span>
+        <span class="summary-hint">${objectivesCount > 0 ? `进行中 ${Number(counts.active_objectives || 0)} · 阻塞 ${Number(counts.blocked || 0)} · 待排期 ${Number(counts.backlog || 0)}` : '暂无纳管目标'}</span>
       </button>
-      <button type="button" class="summary-tile" data-jump-tab="sessions" data-jump-scope="running">
-        <span class="summary-label">运行中对话</span>
+      <button type="button" class="summary-tile" data-jump-tab="sessions" data-jump-scope="running" data-active="${activeTab === 'sessions' ? 'true' : 'false'}">
+        <div class="summary-header"><span class="summary-label">运行中对话</span></div>
         <span class="summary-value">${runningPrimaryCount}</span>
         <span class="summary-hint">${escapeHtml(carrierBreakdown)}</span>
       </button>
-      <button type="button" class="summary-tile" data-jump-tab="sessions" data-jump-scope="running">
-        <span class="summary-label">工作区防撞车</span>
-        <span class="summary-value">${uniqueWsCount}</span>
+      <button type="button" class="summary-tile" data-jump-tab="sessions" data-jump-scope="running" ${collisionCount > 0 ? 'data-alert="warn"' : ''}>
+        <div class="summary-header"><span class="summary-label">工作区冲突</span></div>
+        <span class="summary-value">${collisionCount}</span>
         <span class="summary-hint">${escapeHtml(wsHint)}</span>
       </button>
-      <button type="button" class="summary-tile" data-jump-tab="fleet">
-        <span class="summary-label">算力池</span>
+      <button type="button" class="summary-tile" data-jump-tab="fleet" data-active="${activeTab === 'fleet' ? 'true' : 'false'}">
+        <div class="summary-header"><span class="summary-label">算力池</span></div>
         <span class="summary-value">${escapeHtml(fleetActiveLeases > 0 ? `${fleetActiveLeases}/${fleetTotalNodes}` : String(fleetTotalNodes))}</span>
         <span class="summary-hint">${escapeHtml(fleetSummaryHint)}</span>
       </button>
@@ -1036,47 +1152,57 @@ function render() {
 
     ${
       state.composeOpen
-        ? `<form class="compose-card" id="new-task-form" aria-label="新建或投递任务" novalidate>
+        ? `<form class="compose-card" id="new-task-form" aria-label="投递任务或追加拍板指令" novalidate>
+            <div class="compose-header">
+              <strong>${state.objectiveId.trim() ? `向目标 ${escapeHtml(state.objectiveId.trim())} 追加指令` : '新建并投递长期目标'}</strong>
+              ${
+                state.sessionRef
+                  ? `<span class="pill" data-tone="accent"><span>已指定会话：${escapeHtml(state.sessionRef)}</span><button class="dsh-button small quiet" type="button" data-clear-session-ref>清除</button></span>`
+                  : ''
+              }
+            </div>
             <div class="form-grid">
               <div class="field">
-                <label for="new-obj">目标编号（留空则新建）</label>
-                <input id="new-obj" name="objective_id" type="text" class="dsh-input" maxlength="128" placeholder="opl-123" value="${escapeHtml(state.objectiveId)}">
+                <label for="new-obj">关联目标编号（留空则新建）</label>
+                <input id="new-obj" name="objective_id" type="text" class="dsh-input" maxlength="128" placeholder="例如 opl-123" value="${escapeHtml(state.objectiveId)}">
               </div>
               ${
                 !state.objectiveId.trim()
                   ? `<div class="field">
-                      <label for="new-title">目标标题（可选）</label>
-                      <input id="new-title" name="title" type="text" class="dsh-input" maxlength="120" enterkeyhint="next" placeholder="留空将自动取正文首行" value="${escapeHtml(state.newTitle)}">
+                      <label for="new-title">目标标题（选填）</label>
+                      <input id="new-title" name="title" type="text" class="dsh-input" maxlength="120" enterkeyhint="next" placeholder="留空将自动提取正文首行" value="${escapeHtml(state.newTitle)}">
                     </div>`
                   : ''
               }
               <div class="field">
                 <label for="new-executor">执行载体</label>
                 <select id="new-executor" name="executor" class="dsh-input">
-                  <option value="" ${state.newExecutor === '' ? 'selected' : ''}>自动路由 (auto)</option>
+                  <option value="" ${state.newExecutor === '' ? 'selected' : ''}>自动分配载体</option>
                   <option value="antigravity" ${state.newExecutor === 'antigravity' ? 'selected' : ''}>AntiGravity</option>
                   <option value="codex" ${state.newExecutor === 'codex' ? 'selected' : ''}>Codex</option>
                   <option value="dsh" ${state.newExecutor === 'dsh' ? 'selected' : ''}>OPL DSH</option>
                 </select>
               </div>
               <div class="field">
-                <label for="new-mode">队列模式</label>
+                <label for="new-mode">排期方式</label>
                 <select id="new-mode" name="execution_mode" class="dsh-input">
                   <option value="active" ${state.newMode === 'active' ? 'selected' : ''}>立即排入进行中</option>
-                  <option value="backlog" ${state.newMode === 'backlog' ? 'selected' : ''}>暂存待排期</option>
+                  <option value="backlog" ${state.newMode === 'backlog' ? 'selected' : ''}>暂存至待排期</option>
                 </select>
               </div>
             </div>
             <div class="field">
-              <label for="new-message">任务内容或拍板指令 <span aria-hidden="true">*</span></label>
-              <textarea id="new-message" name="message" class="dsh-input" required maxlength="4000" enterkeyhint="send" aria-describedby="new-message-help new-message-error" placeholder="输入新任务需求或对目标的拍板意见（支持 Cmd/Ctrl + Enter 提交）…">${escapeHtml(state.newMessage)}</textarea>
-              <span id="new-message-help" class="field-hint">写入总账并触发事件路由，无需额外消耗扫描 Token。</span>
+              <label for="new-message">任务需求或拍板指令 <span aria-hidden="true">*</span></label>
+              <textarea id="new-message" name="message" class="dsh-input" required maxlength="4000" enterkeyhint="send" aria-describedby="new-message-help new-message-error" placeholder="描述任务范围、验收标准或对阻塞问题的拍板结论（支持 ⌘/Ctrl + Enter 快捷提交）…">${escapeHtml(state.newMessage)}</textarea>
+              <span id="new-message-help" class="field-hint">提交后直接写入总账与幂等事件队列，空闲巡检不消耗额外扫描 Token。</span>
               <span id="new-message-error" class="field-error" role="alert"></span>
             </div>
-            <div class="topbar-actions">
-              <label class="check-inline" for="new-now"><input id="new-now" name="now" type="checkbox" ${state.newNow ? 'checked' : ''}><span>投递后立即执行一轮评估</span></label>
-              <button class="dsh-button quiet" type="button" data-cancel-compose>取消</button>
-              <button class="dsh-button primary" type="submit" ${state.busy ? 'disabled' : ''}>${state.busy ? '投递中…' : '确认投递'}</button>
+            <div class="compose-footer">
+              <label class="check-inline" for="new-now"><input id="new-now" name="now" type="checkbox" ${state.newNow ? 'checked' : ''}><span>投递后立即执行一次单次调度</span></label>
+              <div class="compose-footer-actions">
+                <button class="dsh-button quiet" type="button" data-cancel-compose>取消</button>
+                <button class="dsh-button primary" type="submit" ${state.busy ? 'disabled' : ''}>${state.busy ? '投递中…' : '确认投递'}</button>
+              </div>
             </div>
           </form>`
         : ''
@@ -1128,7 +1254,7 @@ function attachFieldValidation(inputEl, errorEl, emptyMsg) {
 }
 
 function bindEvents(data, inbox, allSessions, activeTab) {
-  root.querySelector('[data-refresh]')?.addEventListener('click', () => void refresh('已刷新最新状态。'));
+  root.querySelector('[data-refresh]')?.addEventListener('click', () => void refresh('已同步最新总账与本机状态。'));
   root.querySelector('[data-dismiss-banner]')?.addEventListener('click', () => {
     setBanner('', false);
     render();
@@ -1139,10 +1265,16 @@ function bindEvents(data, inbox, allSessions, activeTab) {
   });
   root.querySelector('[data-toggle-compose]')?.addEventListener('click', () => {
     state.composeOpen = !state.composeOpen;
+    if (!state.composeOpen) state.sessionRef = '';
     render();
   });
   root.querySelector('[data-cancel-compose]')?.addEventListener('click', () => {
     state.composeOpen = false;
+    state.sessionRef = '';
+    render();
+  });
+  root.querySelector('[data-clear-session-ref]')?.addEventListener('click', () => {
+    state.sessionRef = '';
     render();
   });
 
@@ -1241,6 +1373,7 @@ function bindEvents(data, inbox, allSessions, activeTab) {
   root.querySelectorAll('[data-reply-bead]').forEach((btn) =>
     btn.addEventListener('click', () => {
       state.objectiveId = btn.dataset.replyBead || '';
+      state.sessionRef = '';
       state.selectedId = state.objectiveId;
       state.composeOpen = true;
       render();
@@ -1251,6 +1384,8 @@ function bindEvents(data, inbox, allSessions, activeTab) {
     btn.addEventListener('click', () => {
       const ref = btn.dataset.bindSession || '';
       state.selectedId = ref;
+      state.sessionRef = ref;
+      state.objectiveId = '';
       state.composeOpen = true;
       state.newExecutor = ref.startsWith('antigravity:') ? 'antigravity' : ref.startsWith('codex:') ? 'codex' : ref.startsWith('dsh:') ? 'dsh' : '';
       render();
@@ -1278,7 +1413,7 @@ function bindEvents(data, inbox, allSessions, activeTab) {
   const newModeEl = root.querySelector('#new-mode');
   const newExecutorEl = root.querySelector('#new-executor');
   const newNowEl = root.querySelector('#new-now');
-  const validateNewMsg = attachFieldValidation(newMsgEl, newMsgErr, '请输入任务内容或拍板指令。');
+  const validateNewMsg = attachFieldValidation(newMsgEl, newMsgErr, '请输入任务需求或拍板指令。');
 
   objEl?.addEventListener('input', (e) => {
     const prevEmpty = !state.objectiveId.trim();
@@ -1366,10 +1501,12 @@ async function submitNewTask() {
       message: state.newMessage.trim(),
       execution_mode: state.newMode,
       ...(state.newExecutor ? { executor: state.newExecutor } : {}),
+      ...(!cleanObj && state.sessionRef ? { session_ref: state.sessionRef } : {}),
       now: state.newNow,
       request_id: crypto.randomUUID(),
     });
     state.objectiveId = '';
+    state.sessionRef = '';
     state.newTitle = '';
     state.newMessage = '';
     state.composeOpen = false;
@@ -1406,22 +1543,22 @@ async function confirmApproveArchive(beadId) {
 
 async function runTick() {
   state.busy = true;
-  setBanner('正在执行单轮状态推进…', false);
+  setBanner('正在执行单次调度与状态对齐…', false);
   render();
   try {
     const res = await callServer('opl_flow_router_tick', { ...instanceArg() });
     state.busy = false;
-    await refresh(res.result?.message || '已完成一轮状态评估。');
+    await refresh(res.result?.message || '已完成单次调度。');
   } catch (error) {
     state.busy = false;
-    setBanner(error?.message || '状态推进失败。', true);
+    setBanner(error?.message || '单次调度执行失败。', true);
     render();
   }
 }
 
 async function confirmServiceAction(action) {
   state.busy = true;
-  setBanner(action === 'up' ? '正在启动后台路由…' : '正在停止后台路由…', false);
+  setBanner(action === 'up' ? '正在开启后台自动路由…' : '正在停止后台自动路由…', false);
   render();
   try {
     const res = await callServer('opl_flow_router_service', {
@@ -1431,10 +1568,10 @@ async function confirmServiceAction(action) {
       ...(action === 'up' && state.serviceBridge ? { bridge: state.serviceBridge } : {}),
     });
     state.busy = false;
-    await refresh(res.result?.message || '后台引擎状态已更新。');
+    await refresh(res.result?.message || '后台自动路由状态已更新。');
   } catch (error) {
     state.busy = false;
-    setBanner(error?.message || '后台引擎启停失败。', true);
+    setBanner(error?.message || '后台自动路由启停失败。', true);
     render();
   }
 }
