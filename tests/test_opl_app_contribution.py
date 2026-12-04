@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -61,7 +62,7 @@ def _sample_snapshot() -> dict:
 class OplAppContributionTests(unittest.TestCase):
     def test_framework_cli_routes_app_and_sdk_requests_to_the_same_owner(self) -> None:
         package = json.loads((REPO_ROOT / "opl-package.json").read_text(encoding="utf-8"))
-        command = package["provides"]["contribution_handler"]["argv"]
+        command = [sys.executable if x == "python3" else x for x in package["provides"]["contribution_handler"]["argv"]]
         dashboard = next(
             view for view in package["ui"]["declarative"]["views"]
             if view["id"] == "opl-flow.decision.dashboard"
@@ -770,7 +771,7 @@ class OplAppContributionTests(unittest.TestCase):
         self.assertEqual(via_framework["data"]["text"], data["text"])
 
         cli_run = subprocess.run(
-            ["python3", str(REPO_ROOT / "scripts" / "opl_app_contribution.py"), "ui-resource"],
+            [sys.executable, str(REPO_ROOT / "scripts" / "opl_app_contribution.py"), "ui-resource"],
             cwd=REPO_ROOT,
             input="{}",
             text=True,

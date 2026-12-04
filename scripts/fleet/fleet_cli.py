@@ -11,23 +11,47 @@ import re
 import sys
 import typer
 from fleet_inventory import collect_inventory
-from .fleet_common import FleetError, GPU_APIS, LOCAL_DISPATCH_ADAPTERS, STATE_ROOT, configure_instance, install_fleet_command, node_identity, normalize_node_id, parse_requirements, run, utc_now, write_instance_pointer
-from .fleet_control import control_commit, manifest, node_registry
-from .fleet_reconcile import fetch_state_file, fleet_repositories, join, reconcile, record_receipt, remote_asset_catalog
+from . import fleet_common
+from .fleet_common import FleetError, GPU_APIS, LOCAL_DISPATCH_ADAPTERS, STATE_ROOT, configure_instance, effective_routes_source, effective_state_root, install_fleet_command, node_identity, normalize_node_id, parse_requirements, run, runtime_path_overrides, utc_now, write_instance_pointer
+from .fleet_control import control_commit, fetch_state_file, manifest, node_registry, remote_asset_catalog
 from .fleet_lease import acquire_lease_record, active_lease_map, lease_lock, public_lease, read_lease_store, reap_expired_leases, release_lease_record, renew_lease_record, score_node_candidate, select_nodes, write_lease_store
 from .fleet_runner import assert_lease_admission, assert_runner_role_node, assert_runner_role_workload, build_admission_receipt, controller_guard, doctor_result, fleet_runner_renew, fleet_runner_start, fleet_runner_status, fleet_runner_stop, power_sleep, power_status, power_wake, read_routes, verify_lease_record
 from .fleet_dispatch import dispatch_adapter_from_args, fleet_dispatch_acquire, fleet_dispatch_execute, fleet_dispatch_plan, fleet_dispatch_release, fleet_dispatch_verify, fleet_run_pool, record_external_run_history, run_data_job, validate_execution_argv
 from .fleet_attempts import check_stale_attempts, get_attempt, heartbeat_attempt, list_attempts, observe_attempts, plan_preemption, suspend_attempt
 from .fleet_queue import plan_queue
-from .fleet_adapter import dispatch_complete, dispatch_group_plan, dispatch_group_run, dispatch_group_status, dispatch_run
 
 try:
-    from .. import opl_events, opl_state_store as state_store
-except ImportError:  # Direct script execution.
-    import opl_events
+    from .. import opl_state_store as state_store
+except (ImportError, ValueError):  # Direct script execution.
     import opl_state_store as state_store
-from .fleet_workspace import workspace_command
-from .fleet_workflow import workflow_command, workflow_status, set_flagship
+
+
+def _reconcile_mod() -> Any:
+    from . import fleet_reconcile
+    return fleet_reconcile
+
+
+def _workflow_mod() -> Any:
+    from . import fleet_workflow
+    return fleet_workflow
+
+
+def _workspace_mod() -> Any:
+    from . import fleet_workspace
+    return fleet_workspace
+
+
+def _adapter_mod() -> Any:
+    from . import fleet_adapter
+    return fleet_adapter
+
+
+def _events_mod() -> Any:
+    try:
+        from .. import opl_events
+    except (ImportError, ValueError):
+        import opl_events
+    return opl_events
 
 def fleet_status() -> int:
     spec = manifest()
@@ -137,22 +161,46 @@ def fleet_select(args: argparse.Namespace) -> int:
     return 0 if selected else 1
 
 
+def _active_cli_state_root() -> Path:
+    return STATE_ROOT if STATE_ROOT != fleet_common.DEFAULT_STATE_ROOT else effective_state_root()
+
+
 def fleet_power_command(args: argparse.Namespace) -> int:
-    if args.power_action == "status":
-        result = power_status(args.node_id)
-        print(json.dumps(result, indent=2, sort_keys=True))
-        return 0 if result["online"] else 2
-    if args.power_action == "wake":
-        result = power_wake(
+    try:
+        if args.power_action == "status":
+            result = power_status(args.node_id)
+            print(json.dumps(result, indent=2, sort_keys=True))
+            return 0 if result["online"] else 2
+        if args.power_action == "wake":
+            result = power_wake(
+                args.node_id,
+                wait_seconds=args.wait,
+                via_relay=bool(args.via_relay),
+            )
+            print(json.dumps(result, indent=2, sort_keys=True))
+            return 0
+        result = power_sleep(
             args.node_id,
-            wait_seconds=args.wait,
-            via_relay=bool(args.via_relay),
+            force=bool(args.force),
+            state_root=_active_cli_state_root(),
         )
         print(json.dumps(result, indent=2, sort_keys=True))
         return 0
-    result = power_sleep(args.node_id, force=bool(args.force))
-    print(json.dumps(result, indent=2, sort_keys=True))
-    return 0
+    except FleetError as exc:
+        if getattr(args, "json", False):
+            print(
+                json.dumps(
+                    {
+                        "schema": "opl_fleet_error.v1",
+                        "ok": False,
+                        "error_code": exc.error_code or "fleet_error",
+                        "message": str(exc),
+                    },
+                    sort_keys=True,
+                )
+            )
+            return 1
+        raise
 
 
 def fleet_run_command(args: argparse.Namespace) -> int:
@@ -171,6 +219,7 @@ def fleet_run_command(args: argparse.Namespace) -> int:
         allow_interactive=bool(getattr(args, "allow_interactive", False)),
         fallback_local=bool(args.fallback_local),
         dry_run=bool(args.dry_run),
+        state_root=_active_cli_state_root(),
     )
     if args.json:
         print(json.dumps(result, indent=2, sort_keys=True))
@@ -198,7 +247,7 @@ def fleet_runs_command(args: argparse.Namespace) -> int:
     limit = int(getattr(args, "limit", 20))
     if not 1 <= limit <= 100:
         raise FleetError("runs limit must be between 1 and 100")
-    rows = state_store.read_run_history_sqlite(STATE_ROOT, limit=limit, error_cls=FleetError)
+    rows = state_store.read_run_history_sqlite(_active_cli_state_root(), limit=limit, error_cls=FleetError)
     print(
         json.dumps(
             {
@@ -229,7 +278,7 @@ def fleet_run_record_command(args: argparse.Namespace) -> int:
         score=getattr(args, "score", None),
         requires=getattr(args, "requires", "") or "",
         prefer=getattr(args, "prefer", "") or "",
-        state_root=STATE_ROOT,
+        state_root=_active_cli_state_root(),
     )
     if getattr(args, "json", False):
         print(json.dumps({"schema": "opl_fleet_run_record_receipt.v1", "record": record}, indent=2, sort_keys=True))
@@ -486,12 +535,37 @@ def _ns(ctx: typer.Context, action: str, **extra: Any) -> argparse.Namespace:
     params = dict(ctx.params)
     if "json_output" in params:
         params["json"] = params.pop("json_output")
-    return argparse.Namespace(instance=(ctx.obj or {}).get("instance"), action=action, **params, **extra)
+    root_opts = dict(ctx.obj or {})
+    return argparse.Namespace(
+        instance=root_opts.get("instance"),
+        instance_pointer=root_opts.get("instance_pointer"),
+        routes=root_opts.get("routes"),
+        global_state_root=root_opts.get("global_state_root"),
+        action=action,
+        **params,
+        **extra,
+    )
 
 
 @cli_app.callback()
-def _cli_root(ctx: typer.Context, instance: str | None = None) -> None:
-    ctx.obj = {"instance": instance}
+def _cli_root(
+    ctx: typer.Context,
+    instance: str | None = None,
+    instance_pointer: Annotated[Path | None, typer.Option("--instance-pointer", help="explicit OPL Instance pointer file")] = None,
+    routes: Annotated[Path | None, typer.Option("--routes", help="explicit read-only Fleet routes.json file")] = None,
+    state_root: Annotated[Path | None, typer.Option("--state-root", help="explicit Fleet local state directory")] = None,
+) -> None:
+    ctx.obj = {
+        "instance": instance,
+        "instance_pointer": instance_pointer,
+        "routes": routes,
+        "global_state_root": state_root,
+    }
+
+
+@cli_app.command("install-cli", help="install or refresh ~/.local/bin/opl-fleet without requiring an enrolled Instance")
+def _cmd_install_cli(ctx: typer.Context, json_output: Annotated[bool, typer.Option("--json")] = False) -> argparse.Namespace:
+    return _ns(ctx, "install-cli")
 
 
 @cli_app.command("join")
@@ -662,7 +736,11 @@ def _cmd_run_record(
 
 
 @power_app.command("status")
-def _cmd_power_status(ctx: typer.Context, node_id: str) -> argparse.Namespace:
+def _cmd_power_status(
+    ctx: typer.Context,
+    node_id: str,
+    json_output: Annotated[bool, typer.Option("--json")] = False,
+) -> argparse.Namespace:
     return _ns(ctx, "power", power_action="status")
 
 
@@ -672,6 +750,7 @@ def _cmd_power_wake(
     node_id: str,
     wait: int | None = None,
     via_relay: Annotated[bool, typer.Option("--via-relay")] = False,
+    json_output: Annotated[bool, typer.Option("--json")] = False,
 ) -> argparse.Namespace:
     return _ns(ctx, "power", power_action="wake")
 
@@ -681,6 +760,7 @@ def _cmd_power_sleep(
     ctx: typer.Context,
     node_id: str,
     force: Annotated[bool, typer.Option("--force")] = False,
+    json_output: Annotated[bool, typer.Option("--json")] = False,
 ) -> argparse.Namespace:
     return _ns(ctx, "power", power_action="sleep")
 
@@ -702,6 +782,8 @@ def _cmd_dispatch_plan(
 def _cmd_dispatch_acquire(
     ctx: typer.Context, owner_task: ReqStr, requirements_json: str | None = None,
     handoff_json: Annotated[str | None, typer.Option(help="carrier-neutral Worker handoff JSON or @file")] = None,
+    binding_sha256: Annotated[str | None, typer.Option(help="optional 64-hex SHA-256 digest binding for standalone callers")] = None,
+    attempt_id: str | None = None,
     adapter: AdapterChoice | None = None, node_id: str | None = None, role: str | None = None,
     requires: str | None = None, prefer: str | None = None, min_memory_gb: int | None = None, gpu_api: GpuApiChoice | None = None,
     min_gpu_memory_gb: int | None = None, gpu_model: str | None = None, workload_class: WorkloadChoice | None = None,
@@ -721,6 +803,7 @@ def _cmd_dispatch_verify(ctx: typer.Context, dispatch_id: str, min_ttl_seconds: 
 def _cmd_dispatch_execute(
     ctx: typer.Context, dispatch_id: str, owner_task: ReqStr, argv_json: ReqStr,
     owner_thread: str | None = None, owner_run: str | None = None, handoff_json: str | None = None,
+    binding_sha256: str | None = None, attempt_id: str | None = None,
     cwd: str | None = None, timeout_seconds: int = 900, min_ttl_seconds: int = 60, max_admission_age_seconds: int = 300,
 ) -> argparse.Namespace:
     return _ns(ctx, "dispatch", dispatch_action="execute")
@@ -957,20 +1040,51 @@ def writes_instance_state(args: argparse.Namespace) -> bool:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    with runtime_path_overrides(
+        instance_pointer_path=getattr(args, "instance_pointer", None),
+        routes_path=getattr(args, "routes", None),
+        state_root=getattr(args, "global_state_root", None),
+    ):
+        return _main_in_context(args)
+
+
+def _main_in_context(args: argparse.Namespace) -> int:
+    if args.action == "install-cli":
+        destination = install_fleet_command()
+        if getattr(args, "json", False):
+            print(json.dumps({"schema": "opl_fleet_cli_install.v1", "path": str(destination)}, indent=2, sort_keys=True))
+        else:
+            print(destination)
+        return 0
     local_dispatch = (
         args.action == "dispatch"
         and args.dispatch_action in {"plan", "acquire", "run"}
         and dispatch_adapter_from_args(args) in LOCAL_DISPATCH_ADAPTERS
     )
-    instance = None if local_dispatch else configure_instance(args.instance)
-    if instance is not None and writes_instance_state(args):
+    if local_dispatch:
+        instance = None
+    elif args.action == "power":
+        try:
+            instance = configure_instance(args.instance)
+        except FleetError:
+            routes_path, is_external = effective_routes_source()
+            if args.instance is not None or not (is_external or routes_path.is_file()):
+                raise
+            instance = None
+    else:
+        instance = configure_instance(args.instance)
+    if (
+        instance is not None
+        and writes_instance_state(args)
+        and not fleet_common._EXTERNAL_POINTER_OVERRIDE
+    ):
         write_instance_pointer(instance)
     if args.action in {"join", "reconcile"}:
         install_fleet_command()
     if args.action == "join":
-        return join(args)
+        return _reconcile_mod().join(args)
     if args.action == "reconcile":
-        receipt = reconcile(report=args.report, install_required=args.install_required)
+        receipt = _reconcile_mod().reconcile(report=args.report, install_required=args.install_required)
         print(json.dumps(receipt, indent=2, sort_keys=True))
         return 0 if receipt["state"] == "CURRENT" else 1
     if args.action == "status":
@@ -978,18 +1092,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.action == "assets":
         return fleet_assets()
     if args.action == "flagship":
-        result = (set_flagship(args.node_id, expected_current=args.expected_current)
-                  if args.flagship_action == "set" else workflow_status())
+        wf = _workflow_mod()
+        result = (wf.set_flagship(args.node_id, expected_current=args.expected_current)
+                  if args.flagship_action == "set" else wf.workflow_status())
         print(json.dumps(result, indent=2, sort_keys=True))
         return 0
     if args.action == "workflow":
-        result = workflow_command(args)
+        result = _workflow_mod().workflow_command(args)
         print(json.dumps(result, indent=2, sort_keys=True))
         return 0 if result["state"] in {"CURRENT", "UNCONFIGURED", "PUBLISH_REQUIRED"} else 1
     if args.action == "repos":
-        return fleet_repositories(sync=args.repos_action == "sync")
+        return _reconcile_mod().fleet_repositories(sync=args.repos_action == "sync")
     if args.action == "workspace":
-        result = workspace_command(args.profile, args.workspace_action)
+        result = _workspace_mod().workspace_command(args.profile, args.workspace_action)
         print(json.dumps(result, indent=2, sort_keys=True))
         if args.workspace_action == "validate":
             return 0
@@ -1029,6 +1144,7 @@ def main(argv: list[str] | None = None) -> int:
             return fleet_dispatch_execute(args)
         if args.dispatch_action == "release":
             return fleet_dispatch_release(args)
+        adapter_mod = _adapter_mod()
         if args.dispatch_action == "run":
             handoff = _read_json_arg(args.handoff_json, "worker handoff") if args.handoff_json else None
             if handoff is None:
@@ -1036,7 +1152,7 @@ def main(argv: list[str] | None = None) -> int:
             reqs = _read_json_arg(args.requirements_json, "execution requirements") if args.requirements_json else None
             argv_list = _read_json_arg(args.argv_json, "argv") if args.argv_json else None
             exec_cmd = _read_json_arg(args.executor_cmd_json, "executor_cmd") if args.executor_cmd_json else None
-            result = dispatch_run(
+            result = adapter_mod.dispatch_run(
                 handoff=handoff,
                 requirements=reqs,
                 adapter=args.adapter,
@@ -1075,7 +1191,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.dispatch_action == "complete":
             handoff = _read_json_arg(args.handoff_json, "worker handoff")
             worker_res = _read_json_arg(args.result_json, "worker result")
-            result = dispatch_complete(
+            result = adapter_mod.dispatch_complete(
                 handoff=handoff,
                 result=worker_res,
                 attempt_id=args.attempt_id,
@@ -1086,17 +1202,17 @@ def main(argv: list[str] | None = None) -> int:
             return 1 if result.get("status") == "unknown" else 0
         if args.dispatch_action == "group":
             if args.group_action == "status":
-                result = dispatch_group_status(args.group_id)
+                result = adapter_mod.dispatch_group_status(args.group_id)
             else:
                 group_spec = _read_json_arg(args.group_json, "group dispatch spec")
                 if args.group_action == "plan":
-                    result = dispatch_group_plan(
+                    result = adapter_mod.dispatch_group_plan(
                         group_spec,
                         max_concurrent=args.max_concurrent,
                         max_local_concurrent=args.max_local_concurrent,
                     )
                 else:
-                    result = dispatch_group_run(
+                    result = adapter_mod.dispatch_group_run(
                         group_spec,
                         max_concurrent=args.max_concurrent,
                         max_local_concurrent=args.max_local_concurrent,
@@ -1147,8 +1263,9 @@ def main(argv: list[str] | None = None) -> int:
         else:
             result = check_stale_attempts()
             if args.callback_state_dir is not None:
+                events_mod = _events_mod()
                 for stale in result.get("stale_attempts", []):
-                    opl_events.emit_event(
+                    events_mod.emit_event(
                         args.callback_state_dir,
                         event_type="executor_lost",
                         objective_id=stale["objective_id"],
@@ -1190,6 +1307,6 @@ def main(argv: list[str] | None = None) -> int:
         if args.lease_action == "release":
             return fleet_lease_release(args)
         return fleet_lease_reap(args)
-    destination = record_receipt(args.state_root, args.payload_b64)
+    destination = _reconcile_mod().record_receipt(args.state_root, args.payload_b64)
     print(destination)
     return 0

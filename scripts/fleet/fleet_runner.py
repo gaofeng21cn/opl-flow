@@ -21,8 +21,7 @@ from fleet_inventory import collect_inventory, validate_inventory
 from . import fleet_common
 from .fleet_common import COMMIT_PATTERN, FleetError, GPU_APIS, LEASE_PHASES, LEASE_WORKLOAD_CLASSES, PREEMPTIBLE_WORKLOAD_CLASSES, ROUTES_PATH, STATE_ROOT, atomic_json, dispatch_adapter, node_identity, normalize_node_id, parse_utc, read_json, run, utc_now
 from .fleet_features import MAX_FUTURE_CLOCK_SKEW_SECONDS, gpu_profiles, inventory_age_seconds, node_features
-from .fleet_control import control_commit, manifest, node_registry
-from .fleet_reconcile import remote_asset_catalog
+from .fleet_control import control_commit, manifest, node_registry, remote_asset_catalog
 from .fleet_lease import acquire_lease_record, active_lease_map, public_lease, release_lease_record, renew_lease_record, validate_admission, validate_lease, validate_owner_id, validate_role, validate_ttl
 
 class _WorkVolumeRouteModel(BaseModel):
@@ -135,21 +134,29 @@ def validate_work_volume_route(value: Any) -> dict[str, Any]:
     return value
 
 
-def read_routes() -> dict[str, Any]:
-    routes_path = ROUTES_PATH
-    if (
-        not routes_path.is_file()
-        and routes_path == fleet_common.DEFAULT_ROUTES_PATH
-        and fleet_common.LEGACY_ROUTES_PATH.is_file()
-    ):
-        routes_path = fleet_common.LEGACY_ROUTES_PATH
+def read_routes(explicit_path: str | Path | None = None) -> dict[str, Any]:
+    if explicit_path is not None:
+        routes_path, is_external = fleet_common.effective_routes_source(explicit_path)
+    elif ROUTES_PATH != fleet_common.DEFAULT_ROUTES_PATH and not fleet_common._EXTERNAL_ROUTES_OVERRIDE:
+        routes_path, is_external = ROUTES_PATH, False
+    else:
+        routes_path, is_external = fleet_common.effective_routes_source()
     if not routes_path.is_file():
+        if explicit_path is not None or is_external:
+            raise FleetError(f"fleet routes file does not exist: {routes_path}")
         return {"schema": "codex_fleet_routes.v1", "routes": {}}
-    if routes_path.stat().st_mode & 0o077:
+    if not is_external and (routes_path.stat().st_mode & 0o077):
         fleet_common.runtime.chmod_best_effort(routes_path, 0o600)
     payload = read_json(routes_path)
-    if not isinstance(payload, dict) or not {"schema", "routes"}.issubset(payload) or payload.get("schema") != "codex_fleet_routes.v1":
+    schema = payload.get("schema") if isinstance(payload, dict) else None
+    valid_schema = (
+        schema in (None, "codex_fleet_routes.v1")
+        if is_external
+        else schema == "codex_fleet_routes.v1"
+    )
+    if not isinstance(payload, dict) or "routes" not in payload or not valid_schema:
         raise FleetError("fleet routes file is invalid")
+    payload.setdefault("schema", "codex_fleet_routes.v1")
     routes = payload.get("routes")
     if not isinstance(routes, dict):
         raise FleetError("fleet routes are invalid")
@@ -514,7 +521,10 @@ def power_sleep(
     if not force:
         leases = active_lease_map(state_root=state_root)
         if normalized in leases:
-            raise FleetError(f"refusing sleep while active lease exists for {normalized}")
+            raise FleetError(
+                f"refusing sleep while active lease exists for {normalized}",
+                error_code="active_lease",
+            )
 
     ssh_alias, channel = resolve_ssh_alias(route)
     if not ssh_alias:
@@ -1083,7 +1093,8 @@ def verify_lease_record(
 
 def runner_transaction_path(role: str) -> Path:
     normalized = validate_role(role, required=True)
-    return STATE_ROOT / "controller/runner-transactions" / f"{normalized}.json"
+    root = STATE_ROOT if STATE_ROOT != fleet_common.DEFAULT_STATE_ROOT else fleet_common.effective_state_root()
+    return root / "controller/runner-transactions" / f"{normalized}.json"
 
 def runner_binding(
     role: str,

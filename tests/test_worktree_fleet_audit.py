@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -22,25 +23,48 @@ def git(cwd: Path, *args: str) -> str:
 
 
 class WorktreeFleetAuditTests(unittest.TestCase):
+    _template_dir: tempfile.TemporaryDirectory | None = None
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls._template_dir = tempfile.TemporaryDirectory()
+        troot = Path(cls._template_dir.name).resolve()
+        repo, remote, lane = troot / "repo", troot / "remote.git", troot / "lane"
+        repo.mkdir()
+        git(repo, "init", "-b", "main")
+        git(repo, "config", "user.name", "OPL Flow Tests")
+        git(repo, "config", "user.email", "opl-flow-tests@example.invalid")
+        (repo / ".gitignore").write_text(".codegraph/\n", encoding="utf-8")
+        (repo / "base.txt").write_text("base\n", encoding="utf-8")
+        git(repo, "add", ".gitignore", "base.txt")
+        git(repo, "commit", "-m", "base")
+        git(troot, "init", "--bare", str(remote))
+        git(repo, "remote", "add", "origin", str(remote))
+        git(repo, "push", "-u", "origin", "main")
+        git(repo, "worktree", "add", "-b", "lane", str(lane), "main")
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if cls._template_dir is not None:
+            cls._template_dir.cleanup()
+            cls._template_dir = None
+        super().tearDownClass()
+
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        root = Path(self.temp.name)
+        root = Path(self.temp.name).resolve()
+        troot = Path(self._template_dir.name).resolve()
+        for name in ("repo", "remote.git", "lane"):
+            shutil.copytree(troot / name, root / name, symlinks=True)
         self.repo = root / "repo"
         self.remote = root / "remote.git"
         self.lane = root / "lane"
-        self.repo.mkdir()
-        git(self.repo, "init", "-b", "main")
-        git(self.repo, "config", "user.name", "OPL Flow Tests")
-        git(self.repo, "config", "user.email", "opl-flow-tests@example.invalid")
-        (self.repo / ".gitignore").write_text(".codegraph/\n", encoding="utf-8")
-        (self.repo / "base.txt").write_text("base\n", encoding="utf-8")
-        git(self.repo, "add", ".gitignore", "base.txt")
-        git(self.repo, "commit", "-m", "base")
-        git(root, "init", "--bare", str(self.remote))
-        git(self.repo, "remote", "add", "origin", str(self.remote))
-        git(self.repo, "push", "-u", "origin", "main")
-        git(self.repo, "worktree", "add", "-b", "lane", str(self.lane), "main")
+        cfg = self.repo / ".git" / "config"
+        cfg.write_text(cfg.read_text(encoding="utf-8").replace(str(troot), str(root)), encoding="utf-8")
+        for ptr in (self.repo / ".git" / "worktrees" / "lane" / "gitdir", self.lane / ".git"):
+            ptr.write_text(ptr.read_text(encoding="utf-8").replace(str(troot), str(root)), encoding="utf-8")
 
     def commit_lane(self, text: str = "lane\n") -> None:
         (self.lane / "lane.txt").write_text(text, encoding="utf-8")

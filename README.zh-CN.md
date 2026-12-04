@@ -10,16 +10,17 @@
 
 <h1 align="center">OPL Flow</h1>
 
-<p align="center"><strong>跨载体、跨机器的个人工作控制面与工程方法论包</strong></p>
+<p align="center"><strong>个人跨载体任务总账与单机多会话协调内核 · 内置零反向依赖的自托管算力池 Runner 底座（OPL Fleet）</strong></p>
 
 <p align="center">
   <img src="assets/branding/opl-flow-coordination.png" alt="OPL Flow 由 Router 接收目标与事件，交给 Worker 形成成果；Ledger 保存持续工作的进展，Fleet 按需提供执行支持" width="100%" />
 </p>
 
-OPL Flow 帮助 **Codex 与 AntiGravity** 协同工作——既能在单机共享工作区里防止多个对话同时改动同一份代码而互相撞车，也能让跨天、跨工具、跨机器的长周期目标始终不丢上下文。它采用**单仓双层**架构交付（详见[架构愿景与跨仓边界](docs/architecture-vision.md)），你可以先轻量上手，再按需开启完整能力：
+OPL Flow 聚焦于**个人跨载体任务总账与单机多会话防撞车协调**，并在仓内内聚一套**零反向业务依赖的自托管算力池底座（OPL Fleet）**——既能让 **Codex 与 AntiGravity** 在单机共享工作区协同推进而不互相覆盖代码，也能让长周期目标跨会话、跨机器稳定接力，同时向 `Remote Compute` MCP 等外部消费者提供纯净独立的 `opl-fleet` CLI 契约。项目采用**单仓分层**架构交付（详见[架构愿景与跨仓边界](docs/architecture-vision.md)）：
 
 - **Layer 1 · 轻量基线层（零后台进程）**：可跨工具携带的个人偏好指令（`AGENTS.md` / `TASTE.md`）、三枚按需展开的工作流 Skill（`$opl-flow`、`$software-development`、`$manage-codex-tasks`）、能力守则与可选 AntiGravity 基线模板——无需启动常驻服务或建立私有账本即可开箱使用。
-- **Layer 2 · 持久追踪与多机协同层（按需开启，能力零降级）**：当任务跨天、跨工具或跨设备推进时，可开启跨会话的耐久目标追踪（由私有 Beads/Dolt 总账、可读的 Obsidian + Bases 档案与可选 Linear 门户支撑）、面向 **Codex / AntiGravity** 的零 Token 后台事件路由（自动感知本机活跃对话并以 git worktree 隔离避免并发冲突）、跨机接力与算力调度（Fleet），以及统一可视化决策看板（`decision-dashboard` MCP App）。
+- **Layer 2A · Flow 协调与总账内核（按需开启）**：面向跨天、跨工具目标的耐久追踪（私有 Beads/Dolt 总账、可读的 Obsidian + Bases 档案与可选 Linear 门户）、零 Token 本机多会话感知与 git worktree 并发防撞车保护（`Codex` / `AntiGravity`），以及统一可视化决策看板（`decision-dashboard` MCP App）。
+- **Layer 2B · OPL Fleet 纯 Runner 底座与连续性桥（仓内解耦）**：将节点画像、能力选机（`select`）、短租单次投递（`run` / `run-record`）、CAS 租约（`lease`）、按需唤醒/休眠（`power --json`）与尝试遥测收敛为零 Flow 反向依赖的纯 Runner 底座（由 AST 静态门禁守护），通过 `--instance-pointer`、`--routes`（外部只读）与 `--state-root` 供外部工具纯黑盒调用；需要跨机任务接力时再按需懒加载 Flow 连续性桥。
 
 Flow 是可选组件。缺少 Flow 不阻断 Codex、OPL Base、App、其他 Package 或领域工作。
 推荐能力缺失时，体验状态降级并提供修复入口，Flow 仍可使用。

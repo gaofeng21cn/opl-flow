@@ -356,19 +356,50 @@ acceptance.
 
 Core non-Fleet engines and the Worker handoff contract belong to
 [Workflow architecture](reusable-workflow-architecture.md#implemented-module-boundaries).
-Within `scripts/fleet/`, `fleet_control.py` holds Fleet configuration and Git
-primitives below reconciliation and Profile delivery; `fleet_workspace.py` and
-`workspace_inventory.py` handle checkout validation, bootstrap, and read-only
-discovery; `fleet_execution.py` translates Fleet receipts; `fleet_attempts.py`
-manages sanitized attempt lifecycle, preemption, and `opl_fleet_attempt_telemetry.v1`
-observation; `fleet_queue.py` computes priority queueing; and `fleet_adapter.py`
-provides unified dispatch (`dispatch run|complete|group`) and context restoration.
-See [Worker exchange](reusable-workflow-architecture.md#worker-handoff-and-return)
-for `--handoff-json` payload/lease boundaries.
+Inside the single `opl-flow` repository, Fleet enforces a strict **two-sublayer
+dependency boundary** (verified by the AST static import gate in
+`tests/test_fleet_boundaries.py`):
 
-Local node identity, routes, leases and receipts share one Instance binding.
-The existing private Instance pointer is checked even for explicit Instance
-arguments; a conflicting Instance fails before it can use that node's state.
+1. **Fleet Runner Core (Zero Reverse Dependencies on Flow Business Modules)**:
+   `scripts/fleet_inventory.py`, `scripts/fleet/workspace_inventory.py`,
+   `scripts/fleet/fleet_common.py`, `scripts/fleet/fleet_features.py`,
+   `scripts/fleet/fleet_control.py`, `scripts/fleet/fleet_lease.py`,
+   `scripts/fleet/fleet_runner.py`, `scripts/fleet/fleet_dispatch.py`,
+   `scripts/fleet/fleet_attempts.py`, `scripts/fleet/fleet_queue.py`, and
+   `scripts/fleet/fleet_cli.py` depend only on standard libraries, Pydantic/Typer,
+   and shared low-level primitives (`opl_runtime.py`, `opl_state_store.py`).
+   They never import `opl_ledger`, `opl_events`, `opl_execution`, `opl_supervisor`,
+   carrier bridges, `worktree_*`, or Flow-continuity modules at module load time.
+2. **Flow Continuity Bridge (Lazy-Loaded on Demand)**:
+   `scripts/fleet/fleet_reconcile.py`, `scripts/fleet/fleet_flow_baseline.py`,
+   `scripts/fleet/fleet_workflow.py`, `scripts/fleet/fleet_workspace.py`,
+   `scripts/fleet/fleet_adapter.py`, and `scripts/fleet/fleet_execution.py`
+   connect Fleet capacity to Flow's `opl_worker_handoff.v1` envelopes, workspace
+   profiles, Beads/Dolt ledger sync, and flagship Profile projections when those
+   continuity subcommands (`join`, `reconcile`, `workflow`, `flagship`,
+   `workspace`, `dispatch run|complete|group`) are invoked. See
+   [Worker exchange](reusable-workflow-architecture.md#worker-handoff-and-return)
+   for `--handoff-json` payload/lease boundaries.
+
+External consumers such as `opl-gemini-companion` (`Remote Compute` MCP) invoke
+the standalone `opl-fleet` CLI contract directly without importing internal
+Python modules or hardcoding repository source paths:
+
+- Global path overrides: `--instance`, `--instance-pointer`
+  (`OPL_FLEET_INSTANCE_POINTER` / `OPL_FLOW_INSTANCE_POINTER`), `--routes`
+  (`OPL_FLEET_ROUTES_PATH` / `OPL_FLEET_ROUTES`, strictly read-only without
+  `chmod` mutation on external files), and `--state-root`
+  (`OPL_FLEET_STATE_ROOT`).
+- Standalone lifecycle & Runner operations: `opl-fleet install-cli [--json]`,
+  `opl-fleet select`, `opl-fleet run`, `opl-fleet runs`, `opl-fleet run-record`,
+  `opl-fleet lease acquire|renew|release|show`, `opl-fleet power status|wake|sleep [--json]`
+  (returning structured `opl_fleet_error.v1` codes such as `active_lease`), and
+  optional `--binding-sha256` digest binding on `dispatch acquire|execute`.
+
+Local node identity, routes, leases and receipts share one Instance binding on
+canonical node paths. The existing private Instance pointer is checked even for
+explicit Instance arguments; a conflicting Instance fails before it can use
+that node's state.
 
 ## Runner Pool Scheduling (Filter -> Score -> Reserve/Bind + On-Demand Power)
 

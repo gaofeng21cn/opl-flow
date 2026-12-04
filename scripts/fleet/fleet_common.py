@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Iterator
 from pathlib import Path
+import contextlib
 import datetime as dt
 import hashlib
 import json
@@ -33,6 +34,8 @@ DEFAULT_ROUTES_PATH = Path.home() / ".config/opl-flow/fleet/routes.json"
 
 DEFAULT_STATE_ROOT = Path.home() / ".local/state/opl-flow/fleet"
 
+DEFAULT_INSTANCE_POINTER_PATH = Path.home() / ".config/opl-flow/instance.json"
+
 LEGACY_CONFIG_PATH = Path.home() / ".config/codex-fleet/node.json"
 
 LEGACY_ROUTES_PATH = Path.home() / ".config/codex-fleet/routes.json"
@@ -45,7 +48,10 @@ ROUTES_PATH = DEFAULT_ROUTES_PATH
 
 STATE_ROOT = DEFAULT_STATE_ROOT
 
-INSTANCE_POINTER_PATH = Path.home() / ".config/opl-flow/instance.json"
+INSTANCE_POINTER_PATH = DEFAULT_INSTANCE_POINTER_PATH
+
+_EXTERNAL_POINTER_OVERRIDE = False
+_EXTERNAL_ROUTES_OVERRIDE = False
 
 DEFAULT_RUNNER_PATH = DEFAULT_STATE_ROOT / "runner/scripts/codex_machine_sync.py"
 
@@ -265,17 +271,105 @@ REPOSITORY_FETCH_TIMEOUT_SECONDS = 30
 _INSTANCE_OWNER = object()
 
 class FleetError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, error_code: str | None = None) -> None:
+        super().__init__(message)
+        self.error_code = error_code
 
-def instance_pointer() -> Path | None:
+
+def effective_instance_pointer_path(explicit: str | Path | None = None) -> tuple[Path, bool]:
+    """Resolve instance pointer path and whether it came from an explicit external override."""
+    if explicit is not None:
+        return Path(explicit).expanduser(), True
+    if _EXTERNAL_POINTER_OVERRIDE:
+        return INSTANCE_POINTER_PATH, True
+    if INSTANCE_POINTER_PATH != DEFAULT_INSTANCE_POINTER_PATH:
+        return INSTANCE_POINTER_PATH, False
+    env_override = os.environ.get("OPL_FLEET_INSTANCE_POINTER") or os.environ.get("OPL_FLOW_INSTANCE_POINTER")
+    if env_override:
+        return Path(env_override).expanduser(), True
+    return INSTANCE_POINTER_PATH, False
+
+
+def effective_routes_source(explicit: str | Path | None = None) -> tuple[Path, bool]:
+    """Resolve Fleet routes path and whether it is a read-only external override."""
+    if explicit is not None:
+        return Path(explicit).expanduser(), True
+    if _EXTERNAL_ROUTES_OVERRIDE:
+        return ROUTES_PATH, True
+    if ROUTES_PATH != DEFAULT_ROUTES_PATH:
+        return ROUTES_PATH, False
+    env_override = os.environ.get("OPL_FLEET_ROUTES_PATH") or os.environ.get("OPL_FLEET_ROUTES")
+    if env_override:
+        return Path(env_override).expanduser(), True
+    if ROUTES_PATH.is_file():
+        return ROUTES_PATH, False
+    if LEGACY_ROUTES_PATH.is_file():
+        return LEGACY_ROUTES_PATH, False
+    return ROUTES_PATH, False
+
+
+def effective_state_root(explicit: str | Path | None = None) -> Path:
+    """Resolve Fleet state directory with CLI/env override awareness."""
+    if explicit is not None:
+        return Path(explicit).expanduser()
+    if STATE_ROOT != DEFAULT_STATE_ROOT:
+        return STATE_ROOT
+    env_override = os.environ.get("OPL_FLEET_STATE_ROOT")
+    if env_override:
+        return Path(env_override).expanduser()
+    return STATE_ROOT
+
+
+@contextlib.contextmanager
+def runtime_path_overrides(
+    *,
+    instance_pointer_path: str | Path | None = None,
+    routes_path: str | Path | None = None,
+    state_root: str | Path | None = None,
+) -> Iterator[None]:
+    """Temporarily bind explicit CLI path overrides without leaking globals across calls."""
+    global INSTANCE_POINTER_PATH, ROUTES_PATH, STATE_ROOT, _EXTERNAL_POINTER_OVERRIDE, _EXTERNAL_ROUTES_OVERRIDE
+    prev_pointer = INSTANCE_POINTER_PATH
+    prev_routes = ROUTES_PATH
+    prev_state = STATE_ROOT
+    prev_ext_pointer = _EXTERNAL_POINTER_OVERRIDE
+    prev_ext_routes = _EXTERNAL_ROUTES_OVERRIDE
+    try:
+        if instance_pointer_path is not None:
+            INSTANCE_POINTER_PATH = Path(instance_pointer_path).expanduser()
+            _EXTERNAL_POINTER_OVERRIDE = True
+        if routes_path is not None:
+            ROUTES_PATH = Path(routes_path).expanduser()
+            _EXTERNAL_ROUTES_OVERRIDE = True
+        if state_root is not None:
+            STATE_ROOT = Path(state_root).expanduser()
+        yield
+    finally:
+        INSTANCE_POINTER_PATH = prev_pointer
+        ROUTES_PATH = prev_routes
+        STATE_ROOT = prev_state
+        _EXTERNAL_POINTER_OVERRIDE = prev_ext_pointer
+        _EXTERNAL_ROUTES_OVERRIDE = prev_ext_routes
+
+
+def instance_pointer(explicit_path: str | Path | None = None) -> Path | None:
     """Read the node's single Instance binding without mutating local state."""
-    if not INSTANCE_POINTER_PATH.exists() and not INSTANCE_POINTER_PATH.is_symlink():
+    pointer_path, is_external = effective_instance_pointer_path(explicit_path)
+    if not pointer_path.exists() and not pointer_path.is_symlink():
+        if explicit_path is not None or _EXTERNAL_POINTER_OVERRIDE:
+            raise FleetError(f"OPL Instance pointer does not exist: {pointer_path}")
         return None
-    if INSTANCE_POINTER_PATH.is_symlink() or not INSTANCE_POINTER_PATH.is_file():
+    if pointer_path.is_symlink() or not pointer_path.is_file():
         raise FleetError("OPL Instance pointer must be a regular file")
-    pointer = read_json(INSTANCE_POINTER_PATH)
+    pointer = read_json(pointer_path)
+    schema = pointer.get("schema")
+    valid_schema = (
+        schema in (None, "opl_flow_instance_pointer.v1")
+        if is_external
+        else schema == "opl_flow_instance_pointer.v1"
+    )
     if (
-        pointer.get("schema") != "opl_flow_instance_pointer.v1"
+        not valid_schema
         or not isinstance(pointer.get("path"), str)
         or not Path(pointer["path"]).expanduser().is_absolute()
     ):
@@ -294,11 +388,8 @@ def active_config_path() -> Path:
 
 def active_routes_path() -> Path:
     """Resolve canonical Fleet routes config with read-only fallback to legacy codex-fleet path."""
-    if ROUTES_PATH.is_file():
-        return ROUTES_PATH
-    if ROUTES_PATH == DEFAULT_ROUTES_PATH and LEGACY_ROUTES_PATH.is_file():
-        return LEGACY_ROUTES_PATH
-    return ROUTES_PATH
+    routes_path, _ = effective_routes_source()
+    return routes_path
 
 
 def assert_instance_binding(instance: Path, bound: Path | None) -> None:
@@ -316,8 +407,12 @@ def assert_instance_binding(instance: Path, bound: Path | None) -> None:
             raise FleetError("Fleet node enrollment belongs to another Instance repository")
 
 
-def configure_instance(value: str | Path | None) -> Path:
-    bound = instance_pointer()
+def configure_instance(
+    value: str | Path | None,
+    *,
+    instance_pointer_path: str | Path | None = None,
+) -> Path:
+    bound = instance_pointer(instance_pointer_path)
     configured = value or os.environ.get("OPL_INSTANCE") or bound
     if not configured:
         raise FleetError("pass --instance or set OPL_INSTANCE")

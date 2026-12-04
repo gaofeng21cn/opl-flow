@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import subprocess
 from pathlib import Path
 import tempfile
@@ -60,37 +61,73 @@ class ProfileWriterTests(unittest.TestCase):
 
 
 class FleetWorkflowTests(unittest.TestCase):
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        root = Path(self.temp.name)
-        self.flow = self.repository(root / "flow")
-        self.instance = self.repository(root / "instance")
-        self.control = self.instance / "fleet"
-        self.control.mkdir()
-        self.codex = root / "codex"
-        self.codex.mkdir()
-        self.agents = self.codex / "AGENTS.md"
-        self.old = "Validated previous workflow.\n"
-        self.current = "Validated new workflow.\n"
-        (self.flow / "templates").mkdir()
-        (self.flow / workflow.PROFILE_PATH).write_text(self.old)
-        self.commit(self.flow)
-        (self.flow / workflow.PROFILE_PATH).write_text(self.current)
-        self.revision = self.commit(self.flow)
-        self.registry = fictional_registry()
-        self.registry["flagship_node_id"] = "fictional-gpu-a"
-        self.spec = {
+    _template_dir: tempfile.TemporaryDirectory | None = None
+    _template_revision: str = ""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls._template_dir = tempfile.TemporaryDirectory()
+        troot = Path(cls._template_dir.name).resolve()
+        for name in ("flow", "instance"):
+            p = troot / name
+            p.mkdir()
+            git(p, "init", "-b", "main")
+            git(p, "config", "user.name", "Fleet Fixture")
+            git(p, "config", "user.email", "fleet@example.invalid")
+            git(p, "remote", "add", "origin", str(p))
+        flow, instance = troot / "flow", troot / "instance"
+        (flow / "templates").mkdir()
+        (flow / workflow.PROFILE_PATH).write_text("Validated previous workflow.\n")
+        git(flow, "add", "."); git(flow, "commit", "--allow-empty", "-m", "fixture"); git(flow, "fetch", "origin", "main")
+        (flow / workflow.PROFILE_PATH).write_text("Validated new workflow.\n")
+        git(flow, "add", "."); git(flow, "commit", "--allow-empty", "-m", "fixture"); git(flow, "fetch", "origin", "main")
+        cls._template_revision = git(flow, "rev-parse", "HEAD")
+        control = instance / "fleet"
+        control.mkdir()
+        reg = fictional_registry()
+        reg["flagship_node_id"] = "fictional-gpu-a"
+        spec = {
             "schema": "codex_fleet_control.v1", "repository": "example/instance",
             "repository_owner": "example", "runner": {},
             "schedule": {"service_id": "example.fleet"},
             "workflow_projection": {
                 "flagship_node_id": "fictional-gpu-a",
-                "source_agents_sha256": hashlib.sha256(self.current.encode()).hexdigest(),
-                "flow_commit": self.revision,
+                "source_agents_sha256": hashlib.sha256(b"Validated new workflow.\n").hexdigest(),
+                "flow_commit": cls._template_revision,
             },
         }
-        self.publish_control()
+        (control / "nodes.json").write_text(json.dumps(reg))
+        (control / "fleet.json").write_text(json.dumps(spec))
+        git(instance, "add", "."); git(instance, "commit", "--allow-empty", "-m", "fixture"); git(instance, "fetch", "origin", "main")
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls._template_dir is not None:
+            cls._template_dir.cleanup()
+            cls._template_dir = None
+        super().tearDownClass()
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        root = Path(self.temp.name).resolve()
+        troot = Path(self._template_dir.name).resolve()
+        for name in ("flow", "instance"):
+            shutil.copytree(troot / name, root / name)
+            cfg = root / name / ".git" / "config"
+            cfg.write_text(cfg.read_text().replace(str(troot), str(root)))
+        self.flow = root / "flow"
+        self.instance = root / "instance"
+        self.control = self.instance / "fleet"
+        self.codex = root / "codex"
+        self.codex.mkdir()
+        self.agents = self.codex / "AGENTS.md"
+        self.old = "Validated previous workflow.\n"
+        self.current = "Validated new workflow.\n"
+        self.revision = self._template_revision
+        self.registry = json.loads((self.control / "nodes.json").read_text())
+        self.spec = json.loads((self.control / "fleet.json").read_text())
         self.agents.write_text(self.old)
         for name, value in (("FLOW_ROOT", self.flow), ("CONTROL_ROOT", self.control)):
             patch = mock.patch.object(common, name, value)

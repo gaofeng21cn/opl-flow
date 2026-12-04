@@ -31,6 +31,7 @@ FLOW_ROOT = fleet_common.FLOW_ROOT
 CONFIG_PATH = fleet_common.CONFIG_PATH
 ROUTES_PATH = fleet_common.ROUTES_PATH
 STATE_ROOT = fleet_common.STATE_ROOT
+DEFAULT_INSTANCE_POINTER_PATH = fleet_common.DEFAULT_INSTANCE_POINTER_PATH
 INSTANCE_POINTER_PATH = fleet_common.INSTANCE_POINTER_PATH
 RUNNER_PATH = fleet_common.RUNNER_PATH
 NODE_ID_PATTERN = fleet_common.NODE_ID_PATTERN
@@ -65,23 +66,24 @@ _INSTANCE_OWNER = fleet_common._INSTANCE_OWNER
 FleetError = fleet_common.FleetError
 
 from fleet.fleet_common import (
-    configure_instance, install_fleet_command, write_instance_pointer, run, read_json, sha256_file, atomic_json, effective_codex_home,
-    normalize_node_id, node_identity, utc_now, parse_utc, parse_requirements, dispatch_adapter,
+    configure_instance, effective_instance_pointer_path, effective_routes_source, effective_state_root,
+    install_fleet_command, runtime_path_overrides, write_instance_pointer, run, read_json, sha256_file,
+    atomic_json, effective_codex_home, normalize_node_id, node_identity, utc_now, parse_utc, parse_requirements, dispatch_adapter,
 )
 
 from fleet.fleet_control import (
-    manifest, managed_repository_owner, node_registry, control_commit, checkout_commit, update_checkout, update_checkout_best_effort, update_flow, update_control, github_repository_from_remote, git_value, restart_after_flow_update, github_head,
+    manifest, managed_repository_owner, node_registry, control_commit, checkout_commit, update_checkout, update_checkout_best_effort, update_control, github_repository_from_remote, git_value, github_head, fetch_state_file, remote_asset_catalog,
 )
 
 from fleet.fleet_reconcile import (
-    pet_manifest, pet_files_match, reconcile_pets, workspace_root, reconcile_repository,
+    update_flow, restart_after_flow_update, pet_manifest, pet_files_match, reconcile_pets, workspace_root, reconcile_repository,
     reconcile_workspace_repositories, fleet_repositories, validated_control_checkout,
     install_runner, fetch_skill_reference, reconcile_flow_experience_baseline,
     codex_plugin_skill_roots, skill_present, install_missing_owner_skills, runner_call,
     build_receipt, validate_receipt, render_status, format_bytes, markdown_text,
     build_asset_catalog, render_assets, write_asset_catalog, record_receipt, report_receipt,
     install_macos_schedule, install_wsl_schedule, install_linux_schedule, install_schedule,
-    reconcile, join, fetch_state_file, remote_asset_catalog,
+    reconcile, join,
 )
 
 from fleet.fleet_workspace import (
