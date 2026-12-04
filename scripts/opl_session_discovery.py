@@ -186,7 +186,8 @@ def _load_antigravity_summary_index(gemini_home: Path) -> dict[str, dict[str, An
     summaries: dict[str, dict[str, Any]] = {}
     conn: sqlite3.Connection | None = None
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.5)
+        db_uri = f"{db_path.resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(db_uri, uri=True, timeout=0.5)
         rows = conn.execute(
             "SELECT conversation_id, title, workspace_uris, status, parent_conversation_id, nesting_depth, not_fully_idle, killed "
             "FROM conversation_summaries"
