@@ -99,7 +99,7 @@ def fleet_select(args: argparse.Namespace) -> int:
         for item in str(args.requires or "").split(",")
         if item.strip()
     }
-    if any(not re.fullmatch(r"[a-z0-9-]{1,40}", item) for item in required):
+    if any(not re.fullmatch(r"[a-z0-9_-]{1,40}", item) for item in required):
         raise FleetError("select requirements are invalid")
     prefer = parse_requirements(getattr(args, "prefer", "") or "")
     if args.gpu_api not in GPU_APIS or args.min_gpu_memory_gb < 0:
@@ -294,6 +294,8 @@ def fleet_lease_acquire(args: argparse.Namespace) -> int:
         doctor,
         required=required,
         min_memory_gb=args.min_memory_gb,
+        allow_drifted=bool(getattr(args, "allow_drifted", False)),
+        allow_interactive=bool(getattr(args, "allow_interactive", False)),
     )
     admission = build_admission_receipt(
         doctor,
@@ -865,7 +867,10 @@ def _cmd_lease_acquire(
     ctx: typer.Context, node_id: str, owner_task: ReqStr, workload_class: Annotated[WorkloadChoice, typer.Option()],
     priority: ReqInt, owner_thread: str | None = None, owner_run: str | None = None, role: str | None = None,
     preemptible: Annotated[bool, typer.Option("--preemptible")] = False, phase: PhaseChoice = "interruptible",
-    ttl_seconds: int = 3600, requires: str = "", min_memory_gb: int = 0, preempt_lease_id: str | None = None,
+    ttl_seconds: int = 3600, requires: str = "", min_memory_gb: int = 0,
+    allow_drifted: Annotated[bool, typer.Option("--allow-drifted")] = False,
+    allow_interactive: Annotated[bool, typer.Option("--allow-interactive")] = False,
+    preempt_lease_id: str | None = None,
     preempt_generation: int | None = None, preempt_nonce: str | None = None,
 ) -> argparse.Namespace:
     return _ns(ctx, "lease", lease_action="acquire")

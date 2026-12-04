@@ -472,6 +472,6 @@ def dispatch_adapter(adapter: str) -> dict[str, Any]:
 
 def parse_requirements(value: str) -> set[str]:
     required = {item.strip() for item in value.split(",") if item.strip()}
-    if any(not re.fullmatch(r"[a-z0-9-]{1,40}", item) for item in required):
+    if any(not re.fullmatch(r"[a-z0-9_-]{1,40}", item) for item in required):
         raise FleetError("lease requirements are invalid")
     return required
