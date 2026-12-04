@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import datetime as dt
 import hashlib
+import importlib
 import json
 import os
 import plistlib
@@ -206,8 +207,8 @@ except (ModuleNotFoundError, ImportError):
                         import msvcrt  # type: ignore[import-not-found]
                         msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
                     else:
-                        import fcntl
-                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        _fcntl = importlib.import_module("fcntl")
+                        _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
                     self._fd = fd
                     return self
                 except OSError as exc:
@@ -230,9 +231,9 @@ except (ModuleNotFoundError, ImportError):
                     except OSError:
                         pass
                 else:
-                    import fcntl
+                    _fcntl = importlib.import_module("fcntl")
                     try:
-                        fcntl.flock(fd, fcntl.LOCK_UN)
+                        _fcntl.flock(fd, _fcntl.LOCK_UN)
                     except OSError:
                         pass
             finally:
