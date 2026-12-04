@@ -40,9 +40,24 @@ build_worker_output_schema = bridge_common.build_worker_output_schema
 validate_control_receipt = bridge_common.validate_control_receipt
 
 
+AGY_GUI_FALLBACK_PATHS = (
+    "/Applications/Antigravity.app/Contents/Resources/app/bin/agy",
+    "~/.local/bin/agy",
+    "~/.bun/bin/agy",
+    "/opt/homebrew/bin/agy",
+    "/usr/local/bin/agy",
+)
+
+
 def resolve_agy_bin(explicit: str | None = None) -> str:
     """Resolve executable path for the Antigravity CLI (`agy`)."""
     candidate = explicit or os.environ.get("OPL_AGY_BIN") or shutil.which("agy")
+    if not candidate and os.environ.get("OPL_DISABLE_GUI_PATH_FALLBACK") != "1":
+        for fallback in AGY_GUI_FALLBACK_PATHS:
+            expanded = Path(fallback).expanduser()
+            if expanded.is_file() and os.access(expanded, os.X_OK):
+                candidate = str(expanded)
+                break
     if not candidate:
         raise BridgeError("agy CLI is unavailable")
     path = Path(candidate).expanduser()
@@ -371,24 +386,26 @@ def run_worker_slice(
             wt_info = _prepare_worktree(resolved_cwd, validated_handoff["attempt_id"])
             exec_cwd = wt_info[1]
 
+        wt_cleaned = True
         try:
             proc = _run_agy_exec(argv, cwd=exec_cwd, timeout_seconds=effective_timeout)
         finally:
             if wt_info is not None:
-                _cleanup_worktree_if_clean(*wt_info)
+                wt_cleaned = _cleanup_worktree_if_clean(*wt_info)
 
+        wt_note = f" (preserved dirty worktree at {wt_info[1]})" if (wt_info is not None and not wt_cleaned) else ""
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
-            raise BridgeError(f"agy worker failed: {detail}")
+            raise BridgeError(f"agy worker failed: {detail}{wt_note}")
 
-        structured, telemetry = parse_agy_json_envelope(proc.stdout)
-        cleaned = bridge_common.strip_null_worker_optionals(structured)
-        with_budget = merge_runtime_budget(cleaned, telemetry)
         try:
+            structured, telemetry = parse_agy_json_envelope(proc.stdout)
+            cleaned = bridge_common.strip_null_worker_optionals(structured)
+            with_budget = merge_runtime_budget(cleaned, telemetry)
             validated_result = opl_execution.validate_result(with_budget, validated_handoff)
             opl_execution.evaluate_budget_usage(validated_handoff, validated_result)
-        except opl_execution.ExecutionError as exc:
-            raise BridgeError(str(exc)) from exc
+        except (BridgeError, opl_execution.ExecutionError) as exc:
+            raise BridgeError(f"{exc}{wt_note}") from exc
         return validated_result
 
 
