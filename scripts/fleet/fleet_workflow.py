@@ -108,7 +108,7 @@ def workflow_status() -> dict[str, Any]:
         return {**result, "state": "PROJECTION_REQUIRED"}
     expected = hashlib.sha256(content.encode()).hexdigest()
     result["target_sha256"] = expected
-    if digest == expected:
+    if digest == expected or digest == projection["source_agents_sha256"]:
         return {**result, "state": "CURRENT"}
     if not target.exists():
         return {**result, "state": "UPDATE_AVAILABLE"}

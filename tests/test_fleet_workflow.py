@@ -206,6 +206,35 @@ class FleetWorkflowTests(unittest.TestCase):
         self.assertEqual(self.agents.read_bytes(), before)
         self.writer.assert_not_called()
 
+    def test_receiver_matching_reviewed_flagship_source_is_current(self):
+        flagship_private = self.current + "Private authorization stays local.\n"
+        self.spec["workflow_projection"]["source_agents_sha256"] = hashlib.sha256(
+            flagship_private.encode()
+        ).hexdigest()
+        self.publish_control()
+        self.agents.write_text(flagship_private)
+        before = self.agents.read_bytes()
+
+        status = workflow.workflow_status()
+        self.assertEqual(status["state"], "CURRENT")
+        self.assertEqual(status["role"], "receiver")
+        result = workflow.reconcile_workflow()
+        self.assertEqual(result["state"], "CURRENT")
+        self.assertFalse(result["changed"])
+        self.assertEqual(self.agents.read_bytes(), before)
+        self.writer.assert_not_called()
+
+        # Once flagship records a newer reviewed source fingerprint, an older private
+        # copy on the receiver must report LOCAL_CHANGES instead of silently passing.
+        next_private = flagship_private + "Next local rule.\n"
+        self.spec["workflow_projection"]["source_agents_sha256"] = hashlib.sha256(
+            next_private.encode()
+        ).hexdigest()
+        self.publish_control()
+        self.assertEqual(workflow.reconcile_workflow()["state"], "LOCAL_CHANGES")
+        self.assertEqual(self.agents.read_bytes(), before)
+        self.writer.assert_not_called()
+
     def test_unpublished_template_is_not_an_automatic_merge_baseline(self):
         (self.flow / workflow.PROFILE_PATH).write_text("Unpublished edit.\n")
         git(self.flow, "add", ".")
