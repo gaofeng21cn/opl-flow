@@ -6,9 +6,15 @@ import json
 from pathlib import Path
 import re
 import subprocess
+try:
+    import tomllib
+except ModuleNotFoundError:  # pragma: no cover - Python < 3.11 degrades safely.
+    tomllib = None
 from typing import Any
 
 from .fleet_common import effective_codex_home, run
+
+CODEX_PLUGIN_LIST_TIMEOUT_SECONDS = 8
 
 
 def _json_record(text: str) -> dict:
@@ -19,11 +25,79 @@ def _json_record(text: str) -> dict:
     return value if isinstance(value, dict) else {}
 
 
-def _probe(args: list[str]) -> subprocess.CompletedProcess | None:
+def _probe(args: list[str], *, timeout: float = 15) -> subprocess.CompletedProcess | None:
     try:
-        return run(args, check=False, timeout=15)
+        return run(args, check=False, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired):
         return None
+
+
+def _configured_local_marketplaces() -> tuple[str, ...]:
+    if tomllib is None:
+        return ()
+    config_path = effective_codex_home() / "config.toml"
+    try:
+        if config_path.is_symlink() or not config_path.is_file():
+            return ()
+        config = tomllib.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError):
+        return ()
+    marketplaces = config.get("marketplaces")
+    if not isinstance(marketplaces, dict):
+        return ()
+    valid: list[str] = []
+    for marketplace_id, entry in marketplaces.items():
+        if (
+            not isinstance(marketplace_id, str)
+            or not marketplace_id
+            or not isinstance(entry, dict)
+            or entry.get("source_type") != "local"
+            or not isinstance(entry.get("source"), str)
+        ):
+            continue
+        root = Path(entry["source"]).expanduser()
+        if (
+            root.is_absolute()
+            and not root.is_symlink()
+            and root.is_dir()
+            and (root / ".agents/plugins/marketplace.json").is_file()
+        ):
+            valid.append(marketplace_id)
+    return tuple(sorted(valid))
+
+
+def _probe_codex_plugins(preferred_marketplaces: tuple[str, ...]) -> dict:
+    ordered: list[str] = []
+    for marketplace in (*preferred_marketplaces, *_configured_local_marketplaces()):
+        if marketplace and marketplace not in ordered:
+            ordered.append(marketplace)
+    merged: list[dict] = []
+    seen_ids: set[str] = set()
+    any_succeeded = False
+    for marketplace in ordered:
+        result = _probe(["codex", "plugin", "list", "-m", marketplace, "--json"])
+        payload = _json_record(result.stdout) if result and result.returncode == 0 else {}
+        entries = payload.get("installed")
+        if not isinstance(entries, list):
+            continue
+        any_succeeded = True
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            plugin_id = entry.get("pluginId")
+            if isinstance(plugin_id, str) and plugin_id:
+                if plugin_id in seen_ids:
+                    continue
+                seen_ids.add(plugin_id)
+            merged.append(entry)
+    if any_succeeded:
+        return {"installed": merged}
+    native = _probe(
+        ["codex", "plugin", "list", "--json"],
+        timeout=CODEX_PLUGIN_LIST_TIMEOUT_SECONDS,
+    )
+    payload = _json_record(native.stdout) if native and native.returncode == 0 else {}
+    return payload if isinstance(payload.get("installed"), list) else {}
 
 
 def _failure_code(result: subprocess.CompletedProcess) -> str | None:
@@ -111,11 +185,11 @@ def read_v2_baseline(opl: str, receipt: dict[str, Any], plugin_skill_roots) -> d
     if installed and not installed["enabled"]:
         return {**receipt, "reason": "framework_package_disabled"}
 
-    native = _probe(["codex", "plugin", "list", "--json"])
-    plugins = _json_record(native.stdout) if native and native.returncode == 0 else {}
+    allowed = {"opl-flow@opl-local"} if managed else {"opl-flow@opl-flow", "opl-flow@opl-local"}
+    preferred = ("opl-local",) if managed else ("opl-local", "opl-flow")
+    plugins = _probe_codex_plugins(preferred)
     if not isinstance(plugins.get("installed"), list):
         return {**receipt, "reason": "codex_plugin_readback_unavailable"}
-    allowed = {"opl-flow@opl-local"} if managed else {"opl-flow@opl-flow", "opl-flow@opl-local"}
     matches = [entry for entry in plugins["installed"] if isinstance(entry, dict)
                and entry.get("pluginId") in allowed and entry.get("installed") is True
                and entry.get("enabled") is True]

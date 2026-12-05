@@ -3545,10 +3545,98 @@ class CodexFleetTests(unittest.TestCase):
             )
             with (
                 mock.patch.object(fleet.shutil, "which", return_value="/usr/bin/codex"),
-                patch_fleet("run", return_value=completed),
+                patch_fleet("effective_codex_home", return_value=Path(temp_dir) / "codex"),
+                patch_fleet("run", return_value=completed) as command,
             ):
                 roots = fleet.codex_plugin_skill_roots()
+        fleet_reconcile = sys.modules["fleet"].fleet_reconcile
         self.assertEqual(roots, (skill_root,))
+        command.assert_called_once_with(
+            ["codex", "plugin", "list", "--json"],
+            check=False,
+            timeout=fleet_reconcile.CODEX_PLUGIN_LIST_TIMEOUT_SECONDS,
+        )
+
+    def test_codex_plugin_skill_roots_scopes_queries_to_valid_local_marketplaces(self) -> None:
+        fleet_reconcile = sys.modules["fleet"].fleet_reconcile
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            codex_home = root / "codex"
+            marketplace = root / "marketplace"
+            plugin_root = marketplace / "plugins/opl-flow"
+            skill_root = plugin_root / "skills"
+            (marketplace / ".agents/plugins").mkdir(parents=True)
+            (plugin_root / ".codex-plugin").mkdir(parents=True)
+            (skill_root / "opl-flow").mkdir(parents=True)
+            (plugin_root / ".codex-plugin/plugin.json").write_text(
+                json.dumps({"name": "opl-flow", "version": "0.1.31"}),
+                encoding="utf-8",
+            )
+            (skill_root / "opl-flow/SKILL.md").write_text("# OPL Flow\n", encoding="utf-8")
+            (marketplace / ".agents/plugins/marketplace.json").write_text(
+                json.dumps({
+                    "name": "fixture",
+                    "plugins": [{
+                        "name": "opl-flow",
+                        "source": {"source": "local", "path": "./plugins/opl-flow"},
+                    }],
+                }),
+                encoding="utf-8",
+            )
+            codex_home.mkdir()
+            (codex_home / "config.toml").write_text(
+                "\n".join([
+                    "[marketplaces.fixture]",
+                    'source_type = "local"',
+                    f"source = {json.dumps(str(marketplace))}",
+                    "[marketplaces.stale]",
+                    'source_type = "local"',
+                    f"source = {json.dumps(str(root / 'missing'))}",
+                    '[plugins."opl-flow@fixture"]',
+                    "enabled = true",
+                    '[plugins."old@stale"]',
+                    "enabled = true",
+                ]),
+                encoding="utf-8",
+            )
+            completed = fleet.subprocess.CompletedProcess(
+                ["codex", "plugin", "list", "-m", "fixture", "--json"],
+                0,
+                json.dumps({"installed": []}),
+                "",
+            )
+            with (
+                mock.patch.object(fleet.shutil, "which", return_value="/usr/bin/codex"),
+                patch_fleet("effective_codex_home", return_value=codex_home),
+                patch_fleet("run", return_value=completed) as command,
+            ):
+                roots = fleet.codex_plugin_skill_roots()
+        self.assertEqual(roots, (skill_root.resolve(),))
+        command.assert_called_once_with(
+            ["codex", "plugin", "list", "-m", "fixture", "--json"],
+            check=False,
+            timeout=fleet_reconcile.CODEX_PLUGIN_LIST_TIMEOUT_SECONDS,
+        )
+
+    def test_codex_plugin_skill_roots_falls_back_to_local_sources_on_timeout(self) -> None:
+        fleet_reconcile = sys.modules["fleet"].fleet_reconcile
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            codex_home = root / "codex"
+            codex_home.mkdir()
+            expected = root / "fallback/skills"
+            with (
+                mock.patch.object(fleet.shutil, "which", return_value="/usr/bin/codex"),
+                patch_fleet("effective_codex_home", return_value=codex_home),
+                patch_fleet("run", side_effect=subprocess.TimeoutExpired(["codex"], 8)),
+                mock.patch.object(
+                    fleet_reconcile,
+                    "_configured_local_plugin_skill_roots",
+                    return_value=(expected,),
+                ),
+            ):
+                roots = fleet.codex_plugin_skill_roots()
+        self.assertEqual(roots, (expected,))
 
     def test_codex_plugin_skill_roots_reads_safe_local_sources_without_codex(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
