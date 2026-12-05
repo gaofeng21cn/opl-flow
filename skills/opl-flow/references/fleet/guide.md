@@ -145,9 +145,11 @@ Do not finish an optimization task with an unrecorded reusable improvement or
 introduce a periodic AI publisher to compensate for incomplete delivery.
 
 The existing scheduled `reconcile` invokes this same workflow sync. Receivers
-read the reviewed immutable Flow commit and only upgrade a missing file or an
-exact historical template in that commit's ancestry. Unknown or customized
-content reports `LOCAL_CHANGES` and is preserved for semantic review. The
+read the reviewed immutable Flow commit: files matching either that published
+template or the projection's reviewed `source_agents_sha256` are `CURRENT`
+without mutation; missing files or exact historical templates in that commit's
+ancestry auto-upgrade. Other unknown or customized content reports
+`LOCAL_CHANGES` and is preserved for semantic review. The
 Framework `codex_user_instructions_set` action owns the expected-hash check,
 backup and atomic write to the single global `AGENTS.md`. Fleet does not create
 an override file, a second writer, or a separate schedule. A targeted

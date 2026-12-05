@@ -22,8 +22,11 @@ The generic engine validates identity and published source ancestry, while the
 authoring Agent judges semantics and removes private content from public rules.
 
 The flagship's global instructions are never replaced by reconciliation.
-Receivers automatically advance only missing files or exact historical Flow
-templates; customized files remain intact and report a semantic-review need.
+Receivers matching either the published Flow template or the projection's
+reviewed `source_agents_sha256` are `CURRENT` without overwriting local private
+policies; receivers automatically advance only missing files or exact historical
+Flow templates, and other customized files remain intact and report a
+semantic-review need.
 Fleet invokes Framework's existing user-instructions action for backup,
 expected-hash checking and atomic writing. The node reconciler observes local
 instructions and continues capability maintenance. All machines retain one
