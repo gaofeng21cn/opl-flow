@@ -27,6 +27,8 @@ from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
 from . import fleet_common, fleet_flow_baseline
 from .fleet_common import CONFIG_PATH, FLOW_ROOT, FleetError, NODE_ID_PATTERN, PET_FILES, RECEIPT_FIELDS, REPORT_FIELDS, REPOSITORY_FETCH_TIMEOUT_SECONDS, RUNNER_PATH, SKILL_REFERENCE_SCHEMA, STATE_ROOT, _INSTANCE_OWNER, atomic_json, effective_codex_home, node_identity, normalize_node_id, read_json, run, sha256_file, utc_now
 
+CODEX_PLUGIN_LIST_TIMEOUT_SECONDS = 8
+
 
 from .fleet_control import (
     manifest, managed_repository_owner, node_registry, checkout_commit, update_checkout, update_control, github_repository_from_remote, git_value, fetch_state_file, remote_asset_catalog,
@@ -567,21 +569,22 @@ def _safe_local_plugin_root(marketplace_root: Path, relative_source: str) -> Pat
         return None
     return plugin_root
 
-def _configured_local_plugin_skill_roots() -> tuple[Path, ...]:
+def _enabled_local_marketplace_configs() -> dict[str, tuple[Path, dict[str, Any], list[str]]]:
     if tomllib is None:
-        return ()
+        return {}
     config_path = effective_codex_home() / "config.toml"
     try:
         if config_path.is_symlink() or not config_path.is_file():
-            return ()
+            return {}
         config = tomllib.loads(config_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, tomllib.TOMLDecodeError):
-        return ()
+        return {}
     marketplaces = config.get("marketplaces")
     plugins = config.get("plugins")
     if not isinstance(marketplaces, dict) or not isinstance(plugins, dict):
-        return ()
-    roots: set[Path] = set()
+        return {}
+    grouped: dict[str, tuple[Path, dict[str, Any], list[str]]] = {}
+    manifests_by_id: dict[str, tuple[Path, dict[str, Any]] | None] = {}
     for plugin_id, plugin_config in plugins.items():
         if (
             not isinstance(plugin_id, str)
@@ -591,60 +594,112 @@ def _configured_local_plugin_skill_roots() -> tuple[Path, ...]:
         ):
             continue
         plugin_name, marketplace_id = plugin_id.rsplit("@", 1)
-        marketplace = marketplaces.get(marketplace_id)
-        if (
-            not plugin_name
-            or not marketplace_id
-            or not isinstance(marketplace, dict)
-            or marketplace.get("source_type") != "local"
-            or not isinstance(marketplace.get("source"), str)
-        ):
+        if not plugin_name or not marketplace_id:
             continue
-        marketplace_root = Path(marketplace["source"]).expanduser()
-        if not marketplace_root.is_absolute():
+        if marketplace_id not in manifests_by_id:
+            marketplace = marketplaces.get(marketplace_id)
+            if (
+                not isinstance(marketplace, dict)
+                or marketplace.get("source_type") != "local"
+                or not isinstance(marketplace.get("source"), str)
+            ):
+                manifests_by_id[marketplace_id] = None
+            else:
+                raw_root = Path(marketplace["source"]).expanduser()
+                marketplace_root = _real_directory(raw_root) if raw_root.is_absolute() else None
+                manifest = (
+                    _safe_json_record(marketplace_root / ".agents/plugins/marketplace.json", marketplace_root)
+                    if marketplace_root is not None
+                    else None
+                )
+                manifests_by_id[marketplace_id] = (
+                    (marketplace_root, manifest)
+                    if marketplace_root is not None
+                    and manifest is not None
+                    and isinstance(manifest.get("plugins"), list)
+                    else None
+                )
+        resolved = manifests_by_id[marketplace_id]
+        if resolved is None:
             continue
-        marketplace_root = _real_directory(marketplace_root)
-        if marketplace_root is None:
-            continue
-        manifest = _safe_json_record(
-            marketplace_root / ".agents/plugins/marketplace.json",
-            marketplace_root,
-        )
-        entries = manifest.get("plugins") if manifest else None
+        marketplace_root, manifest = resolved
+        _, _, names = grouped.setdefault(marketplace_id, (marketplace_root, manifest, []))
+        if plugin_name not in names:
+            names.append(plugin_name)
+    return grouped
+
+
+def _configured_local_plugin_marketplaces() -> tuple[str, ...]:
+    return tuple(sorted(_enabled_local_marketplace_configs()))
+
+
+def _configured_local_plugin_skill_roots() -> tuple[Path, ...]:
+    roots: set[Path] = set()
+    for marketplace_root, manifest, plugin_names in _enabled_local_marketplace_configs().values():
+        entries = manifest.get("plugins")
         if not isinstance(entries, list):
             continue
-        matches = [
-            entry for entry in entries
-            if isinstance(entry, dict) and entry.get("name") == plugin_name
-        ]
-        if len(matches) != 1 or not isinstance(matches[0].get("source"), dict):
-            continue
-        source = matches[0]["source"]
-        relative_source = source.get("path")
-        if source.get("source") != "local" or not isinstance(relative_source, str):
-            continue
-        plugin_root = _safe_local_plugin_root(marketplace_root, relative_source)
-        if plugin_root is None:
-            continue
-        plugin_manifest = _safe_json_record(
-            plugin_root / ".codex-plugin/plugin.json",
-            plugin_root,
-        )
-        skill_root = _real_directory(plugin_root / "skills", owner_root=plugin_root)
-        if plugin_manifest and plugin_manifest.get("name") == plugin_name and skill_root:
-            roots.add(skill_root)
+        for plugin_name in plugin_names:
+            matches = [
+                entry for entry in entries
+                if isinstance(entry, dict) and entry.get("name") == plugin_name
+            ]
+            if len(matches) != 1 or not isinstance(matches[0].get("source"), dict):
+                continue
+            source = matches[0]["source"]
+            relative_source = source.get("path")
+            if source.get("source") != "local" or not isinstance(relative_source, str):
+                continue
+            plugin_root = _safe_local_plugin_root(marketplace_root, relative_source)
+            if plugin_root is None:
+                continue
+            plugin_manifest = _safe_json_record(
+                plugin_root / ".codex-plugin/plugin.json",
+                plugin_root,
+            )
+            skill_root = _real_directory(plugin_root / "skills", owner_root=plugin_root)
+            if plugin_manifest and plugin_manifest.get("name") == plugin_name and skill_root:
+                roots.add(skill_root)
     return tuple(sorted(roots))
 
+
 def codex_plugin_skill_roots() -> tuple[Path, ...]:
+    local_roots = _configured_local_plugin_skill_roots()
     if shutil.which("codex"):
-        result = run(["codex", "plugin", "list", "--json"], check=False)
+        local_marketplaces = _configured_local_plugin_marketplaces()
+        if local_marketplaces:
+            roots: set[Path] = set(local_roots)
+            for marketplace in local_marketplaces:
+                try:
+                    result = run(
+                        ["codex", "plugin", "list", "-m", marketplace, "--json"],
+                        check=False,
+                        timeout=CODEX_PLUGIN_LIST_TIMEOUT_SECONDS,
+                    )
+                except (OSError, subprocess.TimeoutExpired):
+                    continue
+                if result.returncode:
+                    continue
+                try:
+                    roots.update(_plugin_skill_roots_from_payload(json.loads(result.stdout)))
+                except json.JSONDecodeError:
+                    continue
+            return tuple(sorted(roots))
+        try:
+            result = run(
+                ["codex", "plugin", "list", "--json"],
+                check=False,
+                timeout=CODEX_PLUGIN_LIST_TIMEOUT_SECONDS,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return local_roots
         if result.returncode:
-            return ()
+            return local_roots
         try:
             return _plugin_skill_roots_from_payload(json.loads(result.stdout))
         except json.JSONDecodeError:
-            return ()
-    return _configured_local_plugin_skill_roots()
+            return local_roots
+    return local_roots
 
 def skill_present(
     reference: dict[str, Any],

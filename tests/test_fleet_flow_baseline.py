@@ -80,8 +80,21 @@ class V2FlowBaselineTests(TestCase):
                                                   "origin": origin, "install_path": str(native_root)}}) if origin else error("PACK_NOT_FOUND")
                         native = reply({"installed": [{"pluginId": plugin_id, "enabled": True, "installed": True,
                                                       "version": "1.2.3", "source": {"path": str(native_root)}}]})
+                        if origin == "opl":
+                            probe_replies = [cli, native]
+                            expected_calls = [
+                                mock.call(["opl", "pack", "inspect", "opl-flow", "--json"]),
+                                mock.call(["codex", "plugin", "list", "-m", "opl-local", "--json"]),
+                            ]
+                        else:
+                            probe_replies = [cli, native, reply({"installed": []})]
+                            expected_calls = [
+                                mock.call(["opl", "pack", "inspect", "opl-flow", "--json"]),
+                                mock.call(["codex", "plugin", "list", "-m", "opl-local", "--json"]),
+                                mock.call(["codex", "plugin", "list", "-m", "opl-flow", "--json"]),
+                            ]
                         with (mock.patch.object(baseline, "effective_codex_home", return_value=root),
-                              mock.patch.object(baseline, "_probe", side_effect=[cli, native]) as calls):
+                              mock.patch.object(baseline, "_probe", side_effect=probe_replies) as calls):
                             receipt = reconcile_flow_experience_baseline(opl_command="opl")
                         self.assertEqual(receipt["status"], "current" if ready else "degraded")
                         self.assertEqual(receipt["framework_registered"], origin is not None)
@@ -89,8 +102,7 @@ class V2FlowBaselineTests(TestCase):
                         self.assertEqual(receipt["carrier_id"], plugin_id)
                         self.assertEqual(receipt["failure_ids"], [] if ready else ["test-flow-baseline-capability"])
                         self.assertFalse(receipt["repair_attempted"])
-                        self.assertEqual(calls.call_args_list, [mock.call(["opl", "pack", "inspect", "opl-flow", "--json"]),
-                                                               mock.call(["codex", "plugin", "list", "--json"])])
+                        self.assertEqual(calls.call_args_list, expected_calls)
 
     def test_disabled_package_or_failed_inspection_do_not_inherit_native_status(self):
         for inspect, reason in [(reply({"installed": {"package_id": "opl-flow", "enabled": False}}),
@@ -103,6 +115,36 @@ class V2FlowBaselineTests(TestCase):
 
     def test_other_native_plugin_does_not_verify_flow(self):
         native = reply({"installed": [{"pluginId": "opl-flow@other", "enabled": True, "installed": True}]})
-        with mock.patch.object(baseline, "_probe", side_effect=[error("PACK_NOT_FOUND"), native]):
+        with (tempfile.TemporaryDirectory() as temp,
+              mock.patch.object(baseline, "effective_codex_home", return_value=Path(temp)),
+              mock.patch.object(baseline, "_probe", side_effect=[error("PACK_NOT_FOUND"), native, reply({"installed": []})])):
             receipt = baseline.read_v2_baseline("opl", {"status": "unavailable"}, lambda _: ())
         self.assertEqual(receipt["reason"], "codex_plugin_missing_or_disabled")
+
+    def test_probe_codex_plugins_prefers_local_marketplaces_and_falls_back_when_all_fail(self):
+        with tempfile.TemporaryDirectory() as temp:
+            codex_home = Path(temp) / "codex"
+            mp = Path(temp) / "opl-local"
+            (mp / ".agents/plugins").mkdir(parents=True)
+            (mp / ".agents/plugins/marketplace.json").write_text('{"name":"opl-local","plugins":[]}')
+            codex_home.mkdir()
+            (codex_home / "config.toml").write_text(
+                f'[marketplaces.opl-local]\nsource_type = "local"\nsource = {json.dumps(str(mp))}\n'
+                f'[marketplaces.missing]\nsource_type = "local"\nsource = {json.dumps(str(Path(temp) / "missing"))}\n'
+            )
+            scoped_ok = reply({"installed": [{"pluginId": "opl-flow@opl-local", "enabled": True, "installed": True}]})
+            with (mock.patch.object(baseline, "effective_codex_home", return_value=codex_home),
+                  mock.patch.object(baseline, "_probe", return_value=scoped_ok) as probe):
+                result = baseline._probe_codex_plugins(("opl-local",))
+            self.assertEqual(result["installed"][0]["pluginId"], "opl-flow@opl-local")
+            probe.assert_called_once_with(["codex", "plugin", "list", "-m", "opl-local", "--json"])
+
+            unscoped = reply({"installed": [{"pluginId": "opl-flow@opl-local", "enabled": True, "installed": True}]})
+            with (mock.patch.object(baseline, "effective_codex_home", return_value=codex_home),
+                  mock.patch.object(baseline, "_probe", side_effect=[None, unscoped]) as probe):
+                fallback = baseline._probe_codex_plugins(("opl-local",))
+            self.assertEqual(fallback["installed"][0]["pluginId"], "opl-flow@opl-local")
+            self.assertEqual(probe.call_args_list, [
+                mock.call(["codex", "plugin", "list", "-m", "opl-local", "--json"]),
+                mock.call(["codex", "plugin", "list", "--json"], timeout=baseline.CODEX_PLUGIN_LIST_TIMEOUT_SECONDS),
+            ])

@@ -7,6 +7,7 @@ from typing import Annotated, Any, Literal
 import argparse
 import datetime as dt
 import json
+import os
 import re
 import sys
 import typer
@@ -1048,7 +1049,21 @@ def writes_instance_state(args: argparse.Namespace) -> bool:
     return getattr(args, field, None) in actions
 
 
+def _ensure_standard_tool_paths() -> None:
+    """Append standard user/Homebrew bin directories for non-interactive shells without overriding caller PATH."""
+    existing = [item for item in os.environ.get("PATH", "").split(os.pathsep) if item]
+    candidates = (
+        str(Path.home() / ".local/bin"),
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+    )
+    additions = [item for item in candidates if item not in existing and os.path.isdir(item)]
+    if additions:
+        os.environ["PATH"] = os.pathsep.join([*existing, *additions])
+
+
 def main(argv: list[str] | None = None) -> int:
+    _ensure_standard_tool_paths()
     args = parse_args(argv)
     with runtime_path_overrides(
         instance_pointer_path=getattr(args, "instance_pointer", None),
