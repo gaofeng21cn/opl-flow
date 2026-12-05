@@ -23,6 +23,9 @@ import tempfile
 from pathlib import Path
 from typing import Any, Callable, Iterator, TypeVar
 
+sys.modules.setdefault("opl_runtime", sys.modules[__name__])
+sys.modules.setdefault("scripts.opl_runtime", sys.modules[__name__])
+
 T = TypeVar("T")
 
 _REQUIRED_THIRD_PARTY_MODULES = ("filelock", "frontmatter", "pydantic", "tenacity", "typer")

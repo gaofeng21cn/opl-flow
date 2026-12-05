@@ -16,7 +16,13 @@ import shutil
 import subprocess
 from typing import Annotated, Any
 
-from pydantic import BaseModel, ConfigDict, Field, StrictStr
+try:
+    from pydantic import BaseModel, ConfigDict, Field, StrictStr
+except (ModuleNotFoundError, ImportError):
+    try:
+        from ..opl_runtime import BaseModel, ConfigDict, Field, StrictStr  # type: ignore[attr-defined]
+    except (ImportError, ValueError):
+        from opl_runtime import BaseModel, ConfigDict, Field, StrictStr  # type: ignore[attr-defined]
 from . import fleet_common as common
 from . import fleet_control as control
 
