@@ -278,6 +278,11 @@ def fleet_run_record_command(args: argparse.Namespace) -> int:
         score=getattr(args, "score", None),
         requires=getattr(args, "requires", "") or "",
         prefer=getattr(args, "prefer", "") or "",
+        origin_node=getattr(args, "origin_node", None),
+        origin_carrier=getattr(args, "origin_carrier", None),
+        origin_context=getattr(args, "origin_context", None),
+        route_channel=getattr(args, "route_channel", None),
+        woken=bool(getattr(args, "woken", False)),
         state_root=_active_cli_state_root(),
     )
     if getattr(args, "json", False):
@@ -730,6 +735,11 @@ def _cmd_run_record(
     score: int | None = None,
     requires: str = "",
     prefer: str = "",
+    origin_node: str | None = None,
+    origin_carrier: str | None = None,
+    origin_context: str | None = None,
+    route_channel: str | None = None,
+    woken: Annotated[bool, typer.Option("--woken")] = False,
     json_output: Annotated[bool, typer.Option("--json")] = False,
 ) -> argparse.Namespace:
     return _ns(ctx, "run-record")

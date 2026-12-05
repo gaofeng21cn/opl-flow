@@ -65,6 +65,7 @@ CORE_TEST_MODULES = (
     "tests/test_github_ssot_patrol.py",
     "tests/test_package_descriptor.py",
     "tests/test_record_browser_gif.py",
+    "tests/test_fleet_bridge_provenance.py",
 )
 
 

@@ -540,8 +540,14 @@ def _sanitize_run_record(raw: dict[str, Any]) -> dict[str, Any]:
     return {
         "run_id": _clean_text(str(raw.get("run_id") or ""), max_len=64),
         "dispatch_id": _clean_text(str(raw.get("dispatch_id") or ""), max_len=64) or None,
+        "source": _clean_text(str(raw.get("source") or ""), max_len=40) or None,
+        "origin_node": _clean_text(str(raw.get("origin_node") or ""), max_len=64) or None,
+        "origin_carrier": _clean_text(str(raw.get("origin_carrier") or ""), max_len=32) or None,
+        "origin_context": _clean_text(str(raw.get("origin_context") or ""), max_len=80) or None,
         "status": _clean_text(str(raw.get("status") or ""), max_len=32),
         "executed_on": _clean_text(str(raw.get("executed_on") or ""), max_len=64) or None,
+        "route_channel": _clean_text(str(raw.get("route_channel") or ""), max_len=32) or None,
+        "woken": bool(raw.get("woken", False)),
         "fallback": bool(raw.get("fallback", False)),
         "command_summary": _clean_text(str(raw.get("command_summary") or ""), max_len=160),
         "cwd_label": _clean_text(str(raw.get("cwd_label") or ""), max_len=80) or None,
@@ -555,6 +561,32 @@ def _sanitize_run_record(raw: dict[str, Any]) -> dict[str, Any]:
         "timed_out": bool(raw.get("timed_out", False)),
         "skipped": skipped,
     }
+
+
+def _load_live_probes(
+    state_root: Path,
+    now_dt: dt.datetime,
+    *,
+    max_age_seconds: int = 180,
+) -> dict[str, dict[str, Any]]:
+    payload = _read_json_dict(state_root / "live_probes.json")
+    if not payload or not isinstance(payload.get("nodes"), dict):
+        return {}
+    probes: dict[str, dict[str, Any]] = {}
+    for nid, item in payload["nodes"].items():
+        if not isinstance(item, dict):
+            continue
+        probed_at = _clean_text(str(item.get("probed_at") or ""), max_len=64)
+        probed_dt = _parse_ts_utc(probed_at)
+        if probed_dt is None or (now_dt - probed_dt).total_seconds() > max_age_seconds:
+            continue
+        probes[str(nid)] = {
+            "online": bool(item.get("online", False)),
+            "channel": _clean_text(str(item.get("channel") or ""), max_len=32) or None,
+            "tailscale_online": item.get("tailscale_online") if isinstance(item.get("tailscale_online"), bool) else None,
+            "probed_at": probed_at,
+        }
+    return probes
 
 
 def _build_fleet_overview(
@@ -690,6 +722,7 @@ def _build_fleet_overview(
     except Exception:
         raw_runs = []
     recent_runs = [_sanitize_run_record(item) for item in raw_runs if isinstance(item, dict)]
+    live_probes = _load_live_probes(state_root, now_dt)
 
     nodes_out: list[dict[str, Any]] = []
     status_counts = {"ready": 0, "running": 0, "on_demand": 0, "drift": 0, "offline": 0}
@@ -765,8 +798,16 @@ def _build_fleet_overview(
 
         active_lease = leases_by_node.get(node_id)
         active_attempt = attempts_by_node.get(node_id)
+        live_probe = live_probes.get(node_id)
         if active_lease is not None or active_attempt is not None:
             runner_status = "running"
+        elif live_probe is not None:
+            if live_probe["online"]:
+                runner_status = "drift" if receipt_state in ("UPDATE_REQUIRED", "EXTERNAL_BLOCKER") else "ready"
+            elif wake_capable or availability == "on_demand":
+                runner_status = "on_demand"
+            else:
+                runner_status = "offline"
         elif receipt_state == "CURRENT" and inventory_fresh:
             runner_status = "ready"
         elif availability == "on_demand" and receipt_state != "NO_RECEIPT":
@@ -801,6 +842,7 @@ def _build_fleet_overview(
                 "inventory_fresh": inventory_fresh,
                 "wake_capable": wake_capable,
                 "has_lan_route": has_lan_route,
+                "live_probe": live_probe,
                 "active_lease": active_lease,
                 "active_attempt": active_attempt,
                 "runner_status": runner_status,

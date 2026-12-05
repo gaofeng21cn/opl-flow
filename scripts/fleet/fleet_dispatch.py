@@ -1108,6 +1108,48 @@ def _duration_ms(started_at: str, finished_at: str) -> int:
         return 0
 
 
+def _clean_provenance_token(value: Any, *, max_len: int = 64) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = re.sub(r"[^A-Za-z0-9._:@/-]", "-", value.strip())[:max_len].strip("-")
+    return cleaned or None
+
+
+def _detect_origin_provenance(
+    *,
+    origin_node: str | None = None,
+    origin_carrier: str | None = None,
+    origin_context: str | None = None,
+    cwd: str | None = None,
+) -> tuple[str | None, str, str | None]:
+    resolved_node = _clean_provenance_token(origin_node)
+    if not resolved_node:
+        try:
+            resolved_node = _clean_provenance_token(fleet_common.node_identity())
+        except Exception:
+            resolved_node = None
+
+    resolved_carrier = _clean_provenance_token(
+        origin_carrier or os.environ.get("OPL_ORIGIN_CARRIER"),
+        max_len=32,
+    )
+    if not resolved_carrier:
+        if os.environ.get("CODEX_THREAD_ID") or os.environ.get("CODEX_SANDBOX"):
+            resolved_carrier = "codex"
+        elif os.environ.get("ANTIGRAVITY_CLI") or os.environ.get("AGY_SESSION_ID"):
+            resolved_carrier = "antigravity"
+        elif os.environ.get("GEMINI_WORKSPACE_DIR"):
+            resolved_carrier = "gemini"
+        else:
+            resolved_carrier = "cli"
+
+    raw_ctx = origin_context or os.environ.get("OPL_ORIGIN_CONTEXT")
+    if not raw_ctx and cwd:
+        raw_ctx = Path(os.path.expanduser(str(cwd))).name
+    resolved_ctx = _clean_provenance_token(raw_ctx, max_len=80)
+    return resolved_node, resolved_carrier, resolved_ctx
+
+
 def _record_fleet_run_history(
     *,
     state_root: Path | None,
@@ -1126,13 +1168,22 @@ def _record_fleet_run_history(
     exit_code: int | None,
     timed_out: bool,
     skipped: list[str],
+    route_channel: str | None = None,
+    woken: bool = False,
 ) -> None:
+    origin_node, origin_carrier, origin_context = _detect_origin_provenance(cwd=cwd)
     record = {
         "schema": "opl_fleet_run_record.v1",
         "run_id": run_id,
         "dispatch_id": dispatch_id,
+        "source": "opl-fleet",
+        "origin_node": origin_node,
+        "origin_carrier": origin_carrier,
+        "origin_context": origin_context,
         "status": status,
         "executed_on": executed_on,
+        "route_channel": _clean_provenance_token(route_channel, max_len=32),
+        "woken": bool(woken),
         "fallback": bool(fallback),
         "command_summary": _summarize_run_argv(argv),
         "cwd_label": Path(os.path.expanduser(cwd)).name if cwd else None,
@@ -1176,6 +1227,11 @@ def record_external_run_history(
     score: int | None = None,
     requires: str = "",
     prefer: str = "",
+    origin_node: str | None = None,
+    origin_carrier: str | None = None,
+    origin_context: str | None = None,
+    route_channel: str | None = None,
+    woken: bool = False,
     state_root: Path | None = None,
 ) -> dict[str, Any]:
     """Append a sanitized external execution record (e.g. Remote Compute MCP) to run history."""
@@ -1194,13 +1250,23 @@ def record_external_run_history(
     cleaned_dispatch = (str(dispatch_id).strip()[:128] or None) if dispatch_id is not None else None
     parsed_requires = sorted(parse_requirements(requires)) if requires else []
     parsed_prefer = sorted(parse_requirements(prefer)) if prefer else []
+    resolved_origin_node, resolved_carrier, resolved_ctx = _detect_origin_provenance(
+        origin_node=origin_node,
+        origin_carrier=origin_carrier,
+        origin_context=origin_context or cleaned_cwd,
+    )
     record = {
         "schema": "opl_fleet_run_record.v1",
         "run_id": str(run_id or f"ext-{uuid.uuid4().hex[:8]}")[:64],
         "dispatch_id": cleaned_dispatch,
         "source": cleaned_source,
+        "origin_node": resolved_origin_node,
+        "origin_carrier": resolved_carrier,
+        "origin_context": resolved_ctx,
         "status": normalized_status,
         "executed_on": normalized_node,
+        "route_channel": _clean_provenance_token(route_channel, max_len=32),
+        "woken": bool(woken),
         "fallback": False,
         "command_summary": _sanitize_command_summary(command_summary),
         "cwd_label": cleaned_cwd or None,
