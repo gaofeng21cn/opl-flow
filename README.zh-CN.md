@@ -102,7 +102,8 @@ OPL Flow 只聚焦于你的个人跨载体控制面与工作流基线——应�
 | OPL Flow | 单仓双层个人控制面：Profile/Skill 基线、零 Token 多载体事件路由、Beads/Dolt 总账适配、Fleet 引擎、Worktree 托管与吸收审计、单一 `decision-dashboard` MCP App |
 | OPL Framework (`one-person-lab`) | 通用 `opl pack` 生命周期、`opld` / `Runway` / 应用级 refs-only `packages/ledger`、Profile 模板回读与 Full 构建期能力锁编译 |
 | OPL App (`one-person-lab-app`) 与 Studio / DSH 宿主 | 桌面产品真值、Auto 默认模型权威、Full 离线组装，以及挂载 Flow MCP App 的薄宿主槽位 |
-| OPL Fleet Agent (`app/opl-fleet-agent`) | 本机只读 token 吞吐监测、脱敏遥测与健康探针（无节点准入、租约或调度权） |
+| OPL Fleet Host 与 Fleet Link (`app/opl-fleet-host`, `app/opl-fleet-link`) | 宿主机特权守护、1 号顺位主舰桥状态栏（`OPL Fleet Bridge`）、45s 免 SSH 探活（`live_probes.json`）、远端 Job 自动收口与电脑端多 Harness 加密远控伴侣 |
+| OPL Fleet Agent (`app/opl-fleet-agent`) | 本机只读 token 吞吐监测、可插拔 Fail-Open 三池双轨燃料官、脱敏遥测与健康探针（无节点准入、租约或调度权） |
 | OPL Release 与 Catalog (`opl-release`, `opl-catalog`) | 全家族水平发布编排、标准回执观测与软件目录信任根 |
 | Standard Agents (`mas`, `mag`, `rca`, `oma`, `obf`, `med-autocast`) | 各自领域的事实真相、质量裁决、产物权威、owner 回执与人工门禁 |
 | OPL 总账 / Beads + Obsidian + Linear | 私人持久目标真值（Beads/Dolt）、完整人读任务档案（Obsidian + Bases）与可选活跃目标门户（Linear） |

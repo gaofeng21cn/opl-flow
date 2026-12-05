@@ -384,7 +384,7 @@ dependency boundary** (verified by the AST static import gate in
    [Worker exchange](reusable-workflow-architecture.md#worker-handoff-and-return)
    for `--handoff-json` payload/lease boundaries.
 
-External consumers such as `opl-gemini-companion` (`Remote Compute` MCP) invoke
+External consumers such as `OPL Fleet Host` (`opl-fleet-host`, `Remote Compute` MCP) invoke
 the standalone `opl-fleet` CLI contract directly without importing internal
 Python modules or hardcoding repository source paths:
 
