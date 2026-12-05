@@ -23,7 +23,13 @@ try:
 except ModuleNotFoundError:  # pragma: no cover - Python < 3.11 degrades safely.
     tomllib = None
 from fleet_inventory import collect_inventory, validate_inventory
-from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
+try:
+    from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
+except (ModuleNotFoundError, ImportError):
+    try:
+        from ..opl_runtime import BaseModel, ConfigDict, Field, StrictStr, field_validator  # type: ignore[attr-defined]
+    except (ImportError, ValueError):
+        from opl_runtime import BaseModel, ConfigDict, Field, StrictStr, field_validator  # type: ignore[attr-defined]
 from . import fleet_common, fleet_flow_baseline
 from .fleet_common import CONFIG_PATH, FLOW_ROOT, FleetError, NODE_ID_PATTERN, PET_FILES, RECEIPT_FIELDS, REPORT_FIELDS, REPOSITORY_FETCH_TIMEOUT_SECONDS, RUNNER_PATH, SKILL_REFERENCE_SCHEMA, STATE_ROOT, _INSTANCE_OWNER, atomic_json, effective_codex_home, node_identity, normalize_node_id, read_json, run, sha256_file, utc_now
 

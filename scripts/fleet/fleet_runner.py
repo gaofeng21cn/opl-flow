@@ -23,7 +23,10 @@ from .fleet_common import COMMIT_PATTERN, FleetError, GPU_APIS, LEASE_PHASES, LE
 try:
     from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, field_validator
 except (ModuleNotFoundError, ImportError):
-    from opl_runtime import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, field_validator  # type: ignore[attr-defined]
+    try:
+        from ..opl_runtime import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, field_validator  # type: ignore[attr-defined]
+    except (ImportError, ValueError):
+        from opl_runtime import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, field_validator  # type: ignore[attr-defined]
 from .fleet_features import MAX_FUTURE_CLOCK_SKEW_SECONDS, gpu_profiles, inventory_age_seconds, node_features
 from .fleet_control import control_commit, manifest, node_registry, remote_asset_catalog
 from .fleet_lease import acquire_lease_record, active_lease_map, public_lease, release_lease_record, renew_lease_record, validate_admission, validate_lease, validate_owner_id, validate_role, validate_ttl
@@ -1137,16 +1140,17 @@ def runner_control_call(
     if not local and not ssh_alias:
         raise FleetError(f"runner control route has no transport: {node_id}")
     if local:
-        invocation = (
-            ["bash", "-lc", command]
-            if control["shell"] == "posix"
-            else ["powershell", "-NoProfile", "-NonInteractive", "-Command", command]
-        )
+        if control["shell"] == "posix":
+            invocation = ["bash", "-lc", command]
+        else:
+            encoded = base64.b64encode(command.encode("utf-16le")).decode("ascii")
+            invocation = ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
         input_text = None
     else:
         if not re.fullmatch(r"[A-Za-z0-9._-]{1,120}", str(ssh_alias)):
             raise FleetError("SSH route alias is invalid")
         if control["shell"] == "powershell":
+            encoded = base64.b64encode(command.encode("utf-16le")).decode("ascii")
             invocation = [
                 "ssh",
                 "-o",
@@ -1157,8 +1161,8 @@ def runner_control_call(
                 "powershell.exe",
                 "-NoProfile",
                 "-NonInteractive",
-                "-Command",
-                command,
+                "-EncodedCommand",
+                encoded,
             ]
             input_text = None
         else:

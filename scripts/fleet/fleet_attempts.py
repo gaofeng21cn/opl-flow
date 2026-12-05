@@ -7,7 +7,13 @@ from copy import deepcopy
 from pathlib import Path
 import re
 from typing import Annotated, Any, Iterator
-from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt
+try:
+    from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt
+except (ModuleNotFoundError, ImportError):
+    try:
+        from ..opl_runtime import BaseModel, ConfigDict, Field, StrictFloat, StrictInt  # type: ignore[attr-defined]
+    except (ImportError, ValueError):
+        from opl_runtime import BaseModel, ConfigDict, Field, StrictFloat, StrictInt  # type: ignore[attr-defined]
 
 from . import fleet_common
 from .fleet_common import FleetError, normalize_node_id, parse_utc, utc_now
