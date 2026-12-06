@@ -367,6 +367,15 @@ class OplStateStoreAndRuntimeTests(unittest.TestCase):
             rows = state_store.read_run_history_sqlite(state_root, limit=10)
             self.assertEqual([row["run_id"] for row in rows], ["run-5", "run-4", "run-3"])
 
+            archive_file = state_store.run_history_archive_dir(state_root) / "2026-12.jsonl"
+            self.assertTrue(archive_file.is_file())
+            self.assertEqual(archive_file.stat().st_mode & 0o777, 0o600)
+            with_archive = state_store.read_run_history_sqlite(state_root, limit=10, include_archive=True)
+            self.assertEqual(
+                [row["run_id"] for row in with_archive],
+                ["run-5", "run-4", "run-3", "run-2", "run-1"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

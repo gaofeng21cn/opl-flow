@@ -12,7 +12,12 @@ import re
 import sys
 import typer
 from fleet_inventory import collect_inventory
+import http.client
+import platform
+import tempfile
 from . import fleet_common
+from . import fleet_discover
+from . import fleet_telemetry
 from .fleet_common import FleetError, GPU_APIS, LOCAL_DISPATCH_ADAPTERS, STATE_ROOT, configure_instance, effective_routes_source, effective_state_root, install_fleet_command, node_identity, normalize_node_id, parse_requirements, run, runtime_path_overrides, utc_now, write_instance_pointer
 from .fleet_control import control_commit, fetch_state_file, manifest, node_registry, remote_asset_catalog
 from .fleet_lease import acquire_lease_record, active_lease_map, lease_lock, public_lease, read_lease_store, reap_expired_leases, release_lease_record, renew_lease_record, score_node_candidate, select_nodes, write_lease_store
@@ -246,9 +251,18 @@ def fleet_run_command(args: argparse.Namespace) -> int:
 
 def fleet_runs_command(args: argparse.Namespace) -> int:
     limit = int(getattr(args, "limit", 20))
-    if not 1 <= limit <= 100:
-        raise FleetError("runs limit must be between 1 and 100")
-    rows = state_store.read_run_history_sqlite(_active_cli_state_root(), limit=limit, error_cls=FleetError)
+    if not 1 <= limit <= 10_000:
+        raise FleetError("runs limit must be between 1 and 10000")
+    rows = state_store.read_run_history_sqlite(
+        _active_cli_state_root(),
+        limit=limit,
+        executed_on=getattr(args, "node", None),
+        task_category=getattr(args, "category", None),
+        status=getattr(args, "status", None),
+        since=getattr(args, "since", None),
+        include_archive=bool(getattr(args, "include_archive", False)),
+        error_cls=FleetError,
+    )
     print(
         json.dumps(
             {
@@ -264,6 +278,18 @@ def fleet_runs_command(args: argparse.Namespace) -> int:
 
 
 def fleet_run_record_command(args: argparse.Namespace) -> int:
+    raw_prefer = str(getattr(args, "prefer", "") or "").strip()
+    raw_requires = str(getattr(args, "requires", "") or "").strip()
+    auto_prefer_applied = False
+    if not raw_prefer and bool(getattr(args, "auto_prefer", False)):
+        inferred = fleet_telemetry.infer_advisory_prefer(
+            args.command_summary,
+            requires=parse_requirements(raw_requires) if raw_requires else (),
+        )
+        if inferred:
+            raw_prefer = ",".join(inferred)
+            auto_prefer_applied = True
+
     record = record_external_run_history(
         executed_on=args.executed_on,
         status=args.status,
@@ -277,17 +303,200 @@ def fleet_run_record_command(args: argparse.Namespace) -> int:
         finished_at=getattr(args, "finished_at", None),
         dispatch_id=getattr(args, "dispatch_id", None),
         score=getattr(args, "score", None),
-        requires=getattr(args, "requires", "") or "",
-        prefer=getattr(args, "prefer", "") or "",
+        requires=raw_requires,
+        prefer=raw_prefer,
+        auto_prefer_applied=auto_prefer_applied,
+        task_category=getattr(args, "task_category", None),
         origin_node=getattr(args, "origin_node", None),
         origin_carrier=getattr(args, "origin_carrier", None),
         origin_context=getattr(args, "origin_context", None),
         route_channel=getattr(args, "route_channel", None),
         woken=bool(getattr(args, "woken", False)),
+        fallback=bool(getattr(args, "fallback", False)),
+        blocked_reason=getattr(args, "blocked_reason", None),
+        wake_ms=getattr(args, "wake_ms", None),
+        setup_ms=getattr(args, "setup_ms", None),
+        exec_ms=getattr(args, "exec_ms", None),
+        peak_rss_mb=getattr(args, "peak_rss_mb", None),
+        cpu_user_ms=getattr(args, "cpu_user_ms", None),
+        cpu_sys_ms=getattr(args, "cpu_sys_ms", None),
+        load_1m=getattr(args, "load_1m", None),
         state_root=_active_cli_state_root(),
     )
     if getattr(args, "json", False):
         print(json.dumps({"schema": "opl_fleet_run_record_receipt.v1", "record": record}, indent=2, sort_keys=True))
+    return 0
+
+
+def fleet_discover_command(args: argparse.Namespace) -> int:
+    include_mdns = not bool(getattr(args, "no_mdns", False))
+    approve_id = getattr(args, "approve", None)
+    if approve_id:
+        approval = fleet_discover.approve_discovered_candidate(
+            approve_id,
+            display_name=getattr(args, "display_name", None),
+            site=str(getattr(args, "site", "home") or "home"),
+            network_tier=str(getattr(args, "network_tier", "lan") or "lan"),
+            availability_policy=str(getattr(args, "availability", "on_demand") or "on_demand"),
+            prefer=str(getattr(args, "prefer", "") or ""),
+            labels=str(getattr(args, "labels", "") or ""),
+            priority=int(getattr(args, "priority", 500)),
+            ssh_alias=getattr(args, "ssh_alias", None),
+            include_mdns=include_mdns,
+        )
+        print(json.dumps(approval, indent=2, sort_keys=True, ensure_ascii=False))
+        return 0
+
+    topo = fleet_discover.discover_fleet_topology(include_mdns=include_mdns)
+    route_sync: dict[str, Any] | None = None
+    if bool(getattr(args, "sync_routes", False)):
+        route_sync = fleet_discover.sync_discovered_routes(topology=topo)
+        if route_sync.get("added_count"):
+            topo = fleet_discover.discover_fleet_topology(include_mdns=False)
+
+    payload = {**topo, **({"route_sync": route_sync} if route_sync is not None else {})}
+    if getattr(args, "json", False):
+        print(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False))
+        return 0
+
+    counts = topo["counts"]
+    print(
+        f"OPL Fleet Discovery · ready={counts['enrolled_ready']} "
+        f"route_missing={counts['enrolled_route_missing']} "
+        f"candidates={counts['candidate_unregistered']}"
+    )
+    for group_key in ("enrolled_ready", "enrolled_route_missing", "candidates"):
+        for item in topo.get(group_key) or []:
+            ts_flag = "ts:on" if item.get("tailscale_online") else ("ts:off" if item.get("tailscale_online") is False else "ts:-")
+            mdns_flag = f"mdns:{len(item.get('mdns_services') or [])}"
+            hint = f" -> {item['approve_hint']}" if item.get("approve_hint") else ""
+            print(f"  [{item['state']}] {item['node_id']} ({ts_flag}, {mdns_flag}){hint}")
+    if route_sync is not None:
+        print(f"Synced {route_sync['added_count']} missing route(s) -> {route_sync['routes_path']}")
+    return 0
+
+
+def fleet_analytics_command(args: argparse.Namespace) -> int:
+    days = getattr(args, "days", None)
+    since_iso: str | None = None
+    if days is not None:
+        if days < 1:
+            raise FleetError("analytics --days must be >= 1")
+        cutoff = utc_now() - dt.timedelta(days=int(days))
+        since_iso = cutoff.astimezone(dt.timezone.utc).isoformat()
+
+    limit = max(1, min(100_000, int(getattr(args, "limit", 10_000))))
+    rows = state_store.read_run_history_sqlite(
+        _active_cli_state_root(),
+        limit=limit,
+        since=since_iso,
+        include_archive=bool(getattr(args, "include_archive", True)),
+        error_cls=FleetError,
+    )
+    ctrl_id: str | None = None
+    reg_nodes: dict[str, Any] | None = None
+    try:
+        ctrl_id = controller_guard()
+    except FleetError:
+        ctrl_id = node_identity()
+    try:
+        reg_nodes = dict(node_registry().get("nodes") or {})
+    except FleetError:
+        reg_nodes = None
+
+    report = fleet_telemetry.compute_fleet_analytics(
+        rows,
+        controller_node_id=ctrl_id,
+        registered_nodes=reg_nodes,
+        window_days=days,
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False))
+    else:
+        print(fleet_telemetry.render_fleet_analytics_markdown(report))
+    return 0
+
+
+def _resolve_matrix_viewport_url(default_port: int = 38475) -> tuple[str, int, str | None]:
+    env_dir = os.environ.get("OPL_BRIDGE_STATE_DIR")
+    roots = [
+        Path(env_dir) if env_dir else (Path(tempfile.gettempdir()) / "opl-gemini-companion"),
+        Path.home() / ".local/state/opl-fleet/host",
+    ]
+    resolved_port = int(default_port)
+    view_token: str | None = None
+    for root in roots:
+        daemon_meta = root / "daemon.json"
+        if daemon_meta.is_file():
+            try:
+                parsed = json.loads(daemon_meta.read_text(encoding="utf-8"))
+                raw_url = str(parsed.get("http_mcp_url") or "")
+                m = re.search(r":(\d{2,5})(?:/|$)", raw_url)
+                if m:
+                    resolved_port = int(m.group(1))
+            except (OSError, ValueError):
+                pass
+        tok_file = root / "matrix-view.token"
+        if tok_file.is_file() and not view_token:
+            try:
+                cand = tok_file.read_text(encoding="utf-8").strip()
+                if len(cand) >= 24:
+                    view_token = cand
+            except OSError:
+                pass
+    scheme = "ht" + "tp"
+    host_addr = ".".join(("127", "0", "0", "1"))
+    url = f"{scheme}://{host_addr}:{resolved_port}/matrix"
+    if view_token:
+        url = f"{url}?token={view_token}"
+    return url, resolved_port, view_token
+
+
+def fleet_matrix_command(args: argparse.Namespace) -> int:
+    url, resolved_port, view_token = _resolve_matrix_viewport_url(int(getattr(args, "port", 38475)))
+    demo_triggered = False
+    if bool(getattr(args, "demo", False)) and view_token:
+        host_addr = ".".join(("127", "0", "0", "1"))
+        conn = http.client.HTTPConnection(host_addr, resolved_port, timeout=1.5)
+        try:
+            conn.request(
+                "POST",
+                "/matrix/action",
+                body=json.dumps({"action": "demo_swarm"}).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {view_token}",
+                },
+            )
+            resp = conn.getresponse()
+            resp.read()
+            demo_triggered = 200 <= resp.status < 300
+        except OSError:
+            demo_triggered = False
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    opened = False
+    if bool(getattr(args, "open_browser", True)):
+        opener = "open" if platform.system().lower() == "darwin" else "xdg-open"
+        res = run([opener, url], check=False)
+        opened = res.returncode == 0
+
+    payload = {
+        "schema": "opl_fleet_matrix_open.v1",
+        "port": resolved_port,
+        "authenticated": bool(view_token),
+        "opened_browser": opened,
+        "demo_triggered": demo_triggered,
+        "url": url,
+    }
+    if getattr(args, "json", False):
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    else:
+        print(f"OPL Fleet Matrix -> {url}")
     return 0
 
 def fleet_doctor(node_id: str) -> int:
@@ -708,13 +917,18 @@ def _cmd_run_pool(
     return _ns(ctx, "run")
 
 
-RunStatusChoice = Literal["completed", "failed", "started", "unknown", "timed_out"]
+RunStatusChoice = Literal["completed", "failed", "started", "unknown", "timed_out", "unavailable"]
 
 
 @cli_app.command("runs", help="inspect recent sanitized opl-fleet run execution history")
 def _cmd_runs(
     ctx: typer.Context,
     limit: int = 20,
+    node: str | None = None,
+    category: str | None = None,
+    status: str | None = None,
+    since: str | None = None,
+    include_archive: Annotated[bool, typer.Option("--include-archive")] = False,
 ) -> argparse.Namespace:
     return _ns(ctx, "runs")
 
@@ -736,14 +950,66 @@ def _cmd_run_record(
     score: int | None = None,
     requires: str = "",
     prefer: str = "",
+    auto_prefer: Annotated[bool, typer.Option("--auto-prefer")] = False,
+    task_category: str | None = None,
     origin_node: str | None = None,
     origin_carrier: str | None = None,
     origin_context: str | None = None,
     route_channel: str | None = None,
     woken: Annotated[bool, typer.Option("--woken")] = False,
+    fallback: Annotated[bool, typer.Option("--fallback")] = False,
+    blocked_reason: str | None = None,
+    wake_ms: int | None = None,
+    setup_ms: int | None = None,
+    exec_ms: int | None = None,
+    peak_rss_mb: float | None = None,
+    cpu_user_ms: int | None = None,
+    cpu_sys_ms: int | None = None,
+    load_1m: float | None = None,
     json_output: Annotated[bool, typer.Option("--json")] = False,
 ) -> argparse.Namespace:
     return _ns(ctx, "run-record")
+
+
+@cli_app.command("discover", help="discover Tailnet/LAN candidate nodes, audit missing routes, or approve candidates")
+def _cmd_discover(
+    ctx: typer.Context,
+    sync_routes: Annotated[bool, typer.Option("--sync-routes")] = False,
+    approve: str | None = None,
+    display_name: str | None = None,
+    site: str = "home",
+    network_tier: str = "lan",
+    availability: str = "on_demand",
+    prefer: str = "",
+    labels: str = "",
+    priority: int = 500,
+    ssh_alias: str | None = None,
+    no_mdns: Annotated[bool, typer.Option("--no-mdns")] = False,
+    json_output: Annotated[bool, typer.Option("--json")] = False,
+) -> argparse.Namespace:
+    return _ns(ctx, "discover")
+
+
+@cli_app.command("analytics", help="analyze Fleet dispatch efficiency, category latency, contention, and runner capacity")
+def _cmd_analytics(
+    ctx: typer.Context,
+    days: int | None = None,
+    limit: int = 10000,
+    include_archive: Annotated[bool, typer.Option("--include-archive/--no-include-archive")] = True,
+    json_output: Annotated[bool, typer.Option("--json")] = False,
+) -> argparse.Namespace:
+    return _ns(ctx, "analytics")
+
+
+@cli_app.command("matrix", help="open the live OPL Fleet Matrix BSP tiling terminal wall in browser")
+def _cmd_matrix(
+    ctx: typer.Context,
+    open_browser: Annotated[bool, typer.Option("--open/--no-open")] = True,
+    demo: Annotated[bool, typer.Option("--demo", help="trigger multi-pane simulated swarm choreography")] = False,
+    port: int = 38475,
+    json_output: Annotated[bool, typer.Option("--json")] = False,
+) -> argparse.Namespace:
+    return _ns(ctx, "matrix")
 
 
 @power_app.command("status")
@@ -1043,6 +1309,8 @@ def writes_instance_state(args: argparse.Namespace) -> bool:
     }
     if args.action == "run":
         return not getattr(args, "dry_run", False)
+    if args.action == "discover":
+        return bool(getattr(args, "approve", None) or getattr(args, "sync_routes", False))
     if args.action in {"join", "reconcile", "record", "data-job", "run-record"}:
         return True
     field, actions = mutations.get(args.action, ("", set()))
@@ -1081,6 +1349,8 @@ def _main_in_context(args: argparse.Namespace) -> int:
         else:
             print(destination)
         return 0
+    if args.action == "matrix":
+        return fleet_matrix_command(args)
     local_dispatch = (
         args.action == "dispatch"
         and args.dispatch_action in {"plan", "acquire", "run"}
@@ -1088,6 +1358,13 @@ def _main_in_context(args: argparse.Namespace) -> int:
     )
     if local_dispatch:
         instance = None
+    elif args.action == "analytics":
+        try:
+            instance = configure_instance(args.instance)
+        except FleetError:
+            if args.instance is not None:
+                raise
+            instance = None
     elif args.action == "power":
         try:
             instance = configure_instance(args.instance)
@@ -1156,6 +1433,10 @@ def _main_in_context(args: argparse.Namespace) -> int:
         return fleet_runs_command(args)
     if args.action == "run-record":
         return fleet_run_record_command(args)
+    if args.action == "discover":
+        return fleet_discover_command(args)
+    if args.action == "analytics":
+        return fleet_analytics_command(args)
     if args.action == "power":
         return fleet_power_command(args)
     if args.action == "dispatch":

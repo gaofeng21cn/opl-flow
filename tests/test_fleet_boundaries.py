@@ -168,6 +168,8 @@ class FleetBoundaryTests(unittest.TestCase):
             fleet_pkg / "fleet_control.py",
             fleet_pkg / "fleet_lease.py",
             fleet_pkg / "fleet_runner.py",
+            fleet_pkg / "fleet_telemetry.py",
+            fleet_pkg / "fleet_discover.py",
             fleet_pkg / "fleet_dispatch.py",
             fleet_pkg / "fleet_attempts.py",
             fleet_pkg / "fleet_queue.py",

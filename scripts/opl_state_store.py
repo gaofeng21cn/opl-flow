@@ -773,10 +773,22 @@ def sha256_file_if_exists(path: Path) -> str | None:
 
 
 # ---------------------------------------------------------------------------
-# Fleet Run History Store (controller/run_history.sqlite3)
+# Fleet Run History Store (controller/run_history.sqlite3 + cold JSONL archive)
 # ---------------------------------------------------------------------------
 
-RUN_HISTORY_SCHEMA = "opl_fleet_run_history.v1"
+RUN_HISTORY_SCHEMA = "opl_fleet_run_history.v2"
+LEGACY_RUN_HISTORY_SCHEMAS = frozenset({"opl_fleet_run_history.v1"})
+DEFAULT_RUN_HISTORY_MAX_RETAINED = 10_000
+MAX_RUN_HISTORY_RETENTION_CAP = 100_000
+
+_RUN_HISTORY_EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("task_category", "TEXT"),
+    ("origin_carrier", "TEXT"),
+    ("route_channel", "TEXT"),
+    ("duration_ms", "INTEGER NOT NULL DEFAULT 0"),
+    ("woken", "INTEGER NOT NULL DEFAULT 0"),
+    ("blocked_reason", "TEXT"),
+)
 
 
 def _init_run_history_schema(conn: sqlite3.Connection) -> None:
@@ -794,9 +806,29 @@ def _init_run_history_schema(conn: sqlite3.Connection) -> None:
             executed_on TEXT,
             status TEXT NOT NULL,
             fallback INTEGER NOT NULL DEFAULT 0,
+            task_category TEXT,
+            origin_carrier TEXT,
+            route_channel TEXT,
+            duration_ms INTEGER NOT NULL DEFAULT 0,
+            woken INTEGER NOT NULL DEFAULT 0,
+            blocked_reason TEXT,
             record_json TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_run_history_started ON run_history(started_at DESC);
+        """
+    )
+    existing_cols = {
+        str(row[1])
+        for row in conn.execute("PRAGMA table_info(run_history)").fetchall()
+    }
+    for col_name, col_type in _RUN_HISTORY_EXTRA_COLUMNS:
+        if col_name not in existing_cols:
+            conn.execute(f"ALTER TABLE run_history ADD COLUMN {col_name} {col_type}")
+    conn.executescript(
+        """
+        CREATE INDEX IF NOT EXISTS idx_run_history_node ON run_history(executed_on);
+        CREATE INDEX IF NOT EXISTS idx_run_history_category ON run_history(task_category);
+        CREATE INDEX IF NOT EXISTS idx_run_history_status ON run_history(status);
         """
     )
 
@@ -808,21 +840,61 @@ def run_history_db_paths(state_root: Path) -> tuple[Path, Path]:
     )
 
 
+def run_history_archive_dir(state_root: Path) -> Path:
+    return state_root / "controller/run_history_archive"
+
+
+def _archive_month_bucket(started_at: str) -> str:
+    candidate = str(started_at or "").strip()
+    if len(candidate) >= 7 and candidate[4] == "-" and candidate[:4].isdigit() and candidate[5:7].isdigit():
+        return candidate[:7]
+    return "unknown"
+
+
+def _append_cold_archive_records(state_root: Path, raw_json_rows: list[tuple[str, str]]) -> None:
+    if not raw_json_rows:
+        return
+    archive_dir = run_history_archive_dir(state_root)
+    runtime.ensure_private_dir(archive_dir)
+    grouped: dict[str, list[str]] = {}
+    for started_at, raw_json in raw_json_rows:
+        bucket = _archive_month_bucket(started_at)
+        grouped.setdefault(bucket, []).append(raw_json)
+    for bucket, lines in grouped.items():
+        archive_file = archive_dir / f"{bucket}.jsonl"
+        fd = os.open(archive_file, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
+        try:
+            with os.fdopen(fd, "a", encoding="utf-8") as handle:
+                for line in lines:
+                    handle.write(line.rstrip("\n") + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            raise
+        runtime.chmod_best_effort(archive_file, 0o600)
+
+
 def append_run_history_sqlite(
     state_root: Path,
     record: dict[str, Any],
     *,
-    max_retained: int = 100,
+    max_retained: int = DEFAULT_RUN_HISTORY_MAX_RETAINED,
+    archive_evicted: bool = True,
     error_cls: type[Exception] = RuntimeError,
 ) -> None:
-    """Append one sanitized opl-fleet run record into ACID SQLite WAL store."""
+    """Append one sanitized opl-fleet run record into ACID SQLite WAL store with cold JSONL rollover."""
     if not isinstance(record, dict) or not record.get("run_id"):
         raise error_cls("run history record is invalid")
     db_path, lock_path = run_history_db_paths(state_root)
-    retention = max(1, min(1000, int(max_retained)))
+    retention = max(1, min(MAX_RUN_HISTORY_RETENTION_CAP, int(max_retained)))
     serialized = json.dumps(record, ensure_ascii=False, sort_keys=True)
+    evicted_payloads: list[tuple[str, str]] = []
 
     def _do_append() -> None:
+        nonlocal evicted_payloads
+        evicted_payloads = []
         with sqlite_transaction(
             db_path, write=True, private_dir=True, init_schema=_init_run_history_schema
         ) as conn:
@@ -830,11 +902,14 @@ def append_run_history_sqlite(
                 "INSERT OR REPLACE INTO run_history_meta(key, value) VALUES('schema', ?)",
                 (RUN_HISTORY_SCHEMA,),
             )
+            duration_val = record.get("duration_ms")
+            safe_duration = int(duration_val) if isinstance(duration_val, int) and not isinstance(duration_val, bool) else 0
             conn.execute(
                 """
                 INSERT OR REPLACE INTO run_history(
-                    run_id, started_at, finished_at, executed_on, status, fallback, record_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    run_id, started_at, finished_at, executed_on, status, fallback,
+                    task_category, origin_carrier, route_channel, duration_ms, woken, blocked_reason, record_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     str(record["run_id"]),
@@ -843,18 +918,33 @@ def append_run_history_sqlite(
                     str(record["executed_on"]) if record.get("executed_on") is not None else None,
                     str(record.get("status") or ""),
                     1 if record.get("fallback") else 0,
+                    str(record["task_category"]) if record.get("task_category") else None,
+                    str(record["origin_carrier"]) if record.get("origin_carrier") else None,
+                    str(record["route_channel"]) if record.get("route_channel") else None,
+                    max(0, safe_duration),
+                    1 if record.get("woken") else 0,
+                    str(record["blocked_reason"]) if record.get("blocked_reason") else None,
                     serialized,
                 ),
             )
-            conn.execute(
+            overflow = conn.execute(
                 """
-                DELETE FROM run_history
+                SELECT seq, started_at, record_json FROM run_history
                 WHERE seq NOT IN (
                     SELECT seq FROM run_history ORDER BY seq DESC LIMIT ?
                 )
+                ORDER BY seq ASC
                 """,
                 (retention,),
-            )
+            ).fetchall()
+            if overflow:
+                evicted_payloads = [(str(r["started_at"]), str(r["record_json"])) for r in overflow]
+                if archive_evicted:
+                    _append_cold_archive_records(state_root, evicted_payloads)
+                conn.executemany(
+                    "DELETE FROM run_history WHERE seq = ?",
+                    [(int(r["seq"]),) for r in overflow],
+                )
 
     with runtime.file_lock(lock_path, private_dir=True, mode=0o600):
         try:
@@ -867,33 +957,103 @@ def read_run_history_sqlite(
     state_root: Path,
     *,
     limit: int = 20,
+    executed_on: str | None = None,
+    task_category: str | None = None,
+    status: str | None = None,
+    since: str | None = None,
+    include_archive: bool = False,
     error_cls: type[Exception] = RuntimeError,
 ) -> list[dict[str, Any]]:
     """Read newest sanitized opl-fleet run records without creating missing DB files."""
     db_path, _ = run_history_db_paths(state_root)
-    if not db_path.is_file():
-        return []
-    _check_mode_0600(db_path, error_cls=error_cls, label="run history store")
-    capped = max(1, min(200, int(limit)))
+    capped = max(1, min(MAX_RUN_HISTORY_RETENTION_CAP, int(limit)))
+    hot_rows: list[dict[str, Any]] = []
 
-    def _do_read() -> list[dict[str, Any]]:
+    if db_path.is_file():
+        _check_mode_0600(db_path, error_cls=error_cls, label="run history store")
+
+        def _do_read() -> list[dict[str, Any]]:
+            try:
+                with sqlite_transaction(
+                    db_path, write=False, private_dir=True, init_schema=_init_run_history_schema
+                ) as conn:
+                    meta = conn.execute(
+                        "SELECT value FROM run_history_meta WHERE key = 'schema'"
+                    ).fetchone()
+                    if meta is not None and meta["value"] not in {RUN_HISTORY_SCHEMA, *LEGACY_RUN_HISTORY_SCHEMAS}:
+                        raise error_cls(f"run history store schema is invalid: {db_path}")
+                    clauses: list[str] = []
+                    params: list[Any] = []
+                    if executed_on:
+                        clauses.append("executed_on = ?")
+                        params.append(executed_on)
+                    if status:
+                        clauses.append("status = ?")
+                        params.append(status)
+                    if since:
+                        clauses.append("started_at >= ?")
+                        params.append(since)
+                    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+                    rows = conn.execute(
+                        f"SELECT record_json FROM run_history {where_sql} ORDER BY seq DESC LIMIT ?",
+                        (*params, capped if not task_category else MAX_RUN_HISTORY_RETENTION_CAP),
+                    ).fetchall()
+                    parsed = [json.loads(row["record_json"]) for row in rows]
+                    if task_category:
+                        parsed = [
+                            item for item in parsed
+                            if str(item.get("task_category") or "") == task_category
+                        ][:capped]
+                    return parsed
+            except (sqlite3.DatabaseError, json.JSONDecodeError) as exc:
+                if isinstance(exc, sqlite3.OperationalError) and "locked" in str(exc).lower():
+                    raise
+                raise error_cls(f"run history store is unreadable: {db_path}") from exc
+
+        hot_rows = runtime.run_with_retry(_do_read)
+
+    if not include_archive or len(hot_rows) >= capped:
+        return hot_rows[:capped]
+
+    archive_dir = run_history_archive_dir(state_root)
+    if not archive_dir.is_dir():
+        return hot_rows
+
+    seen_ids = {str(item.get("run_id") or "") for item in hot_rows}
+    remaining = capped - len(hot_rows)
+    archived_matches: list[dict[str, Any]] = []
+    for archive_file in sorted(archive_dir.glob("*.jsonl"), reverse=True):
         try:
-            with sqlite_transaction(
-                db_path, write=False, private_dir=True, init_schema=_init_run_history_schema
-            ) as conn:
-                meta = conn.execute(
-                    "SELECT value FROM run_history_meta WHERE key = 'schema'"
-                ).fetchone()
-                if meta is not None and meta["value"] != RUN_HISTORY_SCHEMA:
-                    raise error_cls(f"run history store schema is invalid: {db_path}")
-                rows = conn.execute(
-                    "SELECT record_json FROM run_history ORDER BY seq DESC LIMIT ?",
-                    (capped,),
-                ).fetchall()
-                return [json.loads(row["record_json"]) for row in rows]
-        except (sqlite3.DatabaseError, json.JSONDecodeError) as exc:
-            if isinstance(exc, sqlite3.OperationalError) and "locked" in str(exc).lower():
-                raise
-            raise error_cls(f"run history store is unreadable: {db_path}") from exc
+            raw_lines = archive_file.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for line in reversed(raw_lines):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                rec = json.loads(stripped)
+            except json.JSONDecodeError:
+                continue
+            rid = str(rec.get("run_id") or "")
+            if not rid or rid in seen_ids:
+                continue
+            if executed_on and rec.get("executed_on") != executed_on:
+                continue
+            if status and rec.get("status") != status:
+                continue
+            if since and str(rec.get("started_at") or "") < since:
+                continue
+            if task_category and str(rec.get("task_category") or "") != task_category:
+                continue
+            seen_ids.add(rid)
+            archived_matches.append(rec)
+            if len(archived_matches) >= remaining:
+                break
+        if len(archived_matches) >= remaining:
+            break
 
-    return runtime.run_with_retry(_do_read)
+    combined = [*hot_rows, *archived_matches]
+    combined.sort(key=lambda item: str(item.get("started_at") or ""), reverse=True)
+    return combined[:capped]
+

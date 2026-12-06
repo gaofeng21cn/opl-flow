@@ -137,9 +137,19 @@ from fleet.fleet_adapter import (
     dispatch_group_plan, dispatch_group_run, dispatch_group_status,
 )
 
+from fleet.fleet_telemetry import (
+    RUN_RECORD_SCHEMA, ANALYTICS_SCHEMA, TASK_CATEGORIES,
+    classify_task_category, infer_advisory_prefer, compute_fleet_analytics, render_fleet_analytics_markdown,
+)
+
+from fleet.fleet_discover import (
+    DISCOVERY_SCHEMA, discover_fleet_topology, sync_discovered_routes, approve_discovered_candidate,
+)
+
 from fleet.fleet_cli import (
     fleet_status, fleet_assets, fleet_nodes, fleet_select, fleet_doctor, fleet_data_job_run, fleet_lease_show, fleet_lease_acquire, fleet_lease_verify,
-    fleet_lease_renew, fleet_lease_release, fleet_lease_reap, fleet_power_command, fleet_run_command, fleet_run_record_command, fleet_runs_command, parse_args, main,
+    fleet_lease_renew, fleet_lease_release, fleet_lease_reap, fleet_power_command, fleet_run_command, fleet_run_record_command, fleet_runs_command,
+    fleet_discover_command, fleet_analytics_command, fleet_matrix_command, parse_args, main,
 )
 
 

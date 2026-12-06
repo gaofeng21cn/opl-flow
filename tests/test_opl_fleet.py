@@ -42,6 +42,8 @@ FLEET_PART_MODULES = (
     "fleet_lease",
     "fleet_reconcile",
     "fleet_runner",
+    "fleet_telemetry",
+    "fleet_discover",
     "fleet_dispatch",
     "fleet_workspace",
     "fleet_workflow",
@@ -4862,7 +4864,7 @@ class WorkspaceProfileTests(unittest.TestCase):
                     code = fleet_cli.fleet_runs_command(args)
                 self.assertEqual(code, 0)
                 history_payload = json.loads(cli_out.getvalue())
-                self.assertEqual(history_payload["schema"], "opl_fleet_run_history.v1")
+                self.assertEqual(history_payload["schema"], "opl_fleet_run_history.v2")
                 # dry_run did NOT record, so 5 actual non-dry runs recorded (res, secret_run, fb, woken, unavail)
                 self.assertEqual(history_payload["count"], 5)
                 newest = history_payload["runs"][0]
@@ -5754,6 +5756,118 @@ class OplFleetFacadeTests(unittest.TestCase):
                     )
             finally:
                 set_fleet("STATE_ROOT", previous_state)
+
+    def test_v2_telemetry_classification_advisory_prefer_and_analytics(self) -> None:
+        self.assertEqual(fleet.classify_task_category("pytest tests/test_opl_fleet.py"), "test")
+        self.assertEqual(fleet.classify_task_category("npm run typecheck"), "lint_typecheck")
+        self.assertEqual(fleet.classify_task_category("swift build -c release"), "build")
+        self.assertEqual(fleet.classify_task_category("torchrun --nproc_per_node=2 train.py"), "gpu_ml")
+        self.assertEqual(fleet.classify_task_category("ffmpeg -i a.mp4 b.mp4"), "media_render")
+        self.assertEqual(fleet.classify_task_category("docker compose up -d"), "docker_container")
+        self.assertEqual(fleet.classify_task_category("git fetch --prune"), "git_sync")
+        self.assertEqual(fleet.classify_task_category("uname -m"), "probe_diag")
+
+        self.assertEqual(fleet.infer_advisory_prefer("pytest -q"), ["general"])
+        self.assertEqual(fleet.infer_advisory_prefer("xcodebuild -scheme App"), ["apple-gui"])
+        self.assertEqual(fleet.infer_advisory_prefer("nvidia-smi"), ["gpu"])
+
+        with tempfile.TemporaryDirectory() as td:
+            previous_state = fleet.STATE_ROOT
+            set_fleet("STATE_ROOT", Path(td))
+            try:
+                with patch_fleet("controller_guard", return_value="fictional-ctrl"), patch_fleet("configure_instance", return_value=None):
+                    for idx in range(6):
+                        rc = fleet.main([
+                            "run-record",
+                            "--run-id", f"ana-{idx}",
+                            "--executed-on", "fictional-ctrl" if idx < 5 else "fictional-worker",
+                            "--status", "completed",
+                            "--source", "remote-compute",
+                            "--origin-carrier", "gemini",
+                            "--route-channel", "local" if idx < 5 else "lan",
+                            "--command-summary", "pytest -q" if idx < 4 else "npm run build",
+                            "--auto-prefer",
+                            "--started-at", f"2026-12-05T10:0{idx}:00+00:00",
+                            "--finished-at", f"2026-12-05T10:0{idx}:02+00:00",
+                            "--setup-ms", "120",
+                            "--exec-ms", "1880",
+                            "--peak-rss-mb", "256.5",
+                        ])
+                        self.assertEqual(rc, 0)
+
+                    out = io.StringIO()
+                    with patch_fleet("node_registry", return_value={"nodes": {"fictional-ctrl": {"approved": True, "availability_policy": "always_on"}, "fictional-worker": {"approved": True, "availability_policy": "always_on"}}}), contextlib.redirect_stdout(out):
+                        self.assertEqual(fleet.main(["analytics", "--json"]), 0)
+                    report = json.loads(out.getvalue())
+                    self.assertEqual(report["schema"], "opl_fleet_analytics.v1")
+                    self.assertEqual(report["window"]["total_runs"], 6)
+                    self.assertEqual(report["summary"]["prefer_coverage_pct"], 100.0)
+                    rec_ids = {r["id"] for r in report["recommendations"]}
+                    self.assertIn("offload_controller_compute", rec_ids)
+            finally:
+                set_fleet("STATE_ROOT", previous_state)
+
+    def test_discover_topology_route_sync_and_candidate_approval(self) -> None:
+        parts = sys.modules["fleet"]
+        discover_mod = parts.fleet_discover
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            control = root / "fleet"
+            control.mkdir()
+            reg = fictional_registry()
+            (control / "nodes.json").write_text(json.dumps(reg), encoding="utf-8")
+            routes_path = root / "routes.json"
+            routes_path.write_text(
+                json.dumps({"schema": "codex_fleet_routes.v1", "routes": {"fictional-gpu-a": {"ssh": "fictional-gpu-a"}}}),
+                encoding="utf-8",
+            )
+            routes_path.chmod(0o600)
+            fake_ts = {
+                "fictional-gpu-a": {"node_id": "fictional-gpu-a", "is_self": False, "tailscale_host": "fictional-gpu-a", "os": "windows", "online": True},
+                "fictional-gpu-b": {"node_id": "fictional-gpu-b", "is_self": False, "tailscale_host": "fictional-gpu-b", "os": "windows", "online": True},
+                "fictional-mac-new": {"node_id": "fictional-mac-new", "is_self": False, "tailscale_host": "fictional-mac-new", "os": "macos", "online": True},
+            }
+            prev_ctrl = fleet.CONTROL_ROOT
+            prev_routes = fleet.ROUTES_PATH
+            try:
+                set_fleet("CONTROL_ROOT", control)
+                set_fleet("ROUTES_PATH", routes_path)
+                with (
+                    mock.patch.object(parts.fleet_common, "DEFAULT_ROUTES_PATH", routes_path),
+                    patch_fleet("effective_routes_source", return_value=(routes_path, False)),
+                    patch_fleet("node_identity", return_value="fictional-ctrl"),
+                    mock.patch.object(discover_mod, "_probe_tailscale_peers", return_value=fake_ts),
+                    mock.patch.object(discover_mod, "_probe_mdns_services", return_value={"fictional-mac-new": {"_opl-fleet-agent._tcp"}}),
+                    mock.patch.object(discover_mod, "_ssh_config_aliases", return_value={"fictional-gpu-a", "fictional-gpu-b"}),
+                ):
+                    topo = fleet.discover_fleet_topology()
+                    self.assertEqual(topo["counts"]["enrolled_ready"], 1)
+                    self.assertEqual(topo["counts"]["enrolled_route_missing"], 1)
+                    self.assertEqual(topo["counts"]["candidate_unregistered"], 1)
+                    self.assertTrue(topo["candidates"][0]["fleet_agent_beacon"])
+
+                    synced = fleet.sync_discovered_routes(topology=topo)
+                    self.assertEqual(synced["added_routes"], ["fictional-gpu-b"])
+                    self.assertEqual(routes_path.stat().st_mode & 0o777, 0o600)
+
+                    approved = fleet.approve_discovered_candidate(
+                        "fictional-mac-new",
+                        display_name="Fictional Mac Studio",
+                        site="home",
+                        network_tier="lan",
+                        availability_policy="always_on",
+                        prefer="apple-gui",
+                        priority=650,
+                    )
+                    self.assertTrue(approved["approved"])
+                    updated_reg = fleet.node_registry(control_root=control)
+                    self.assertIn("fictional-mac-new", updated_reg["nodes"])
+                    self.assertEqual(updated_reg["nodes"]["fictional-mac-new"]["scheduling"]["preferred_for"], ["apple-gui"])
+                    updated_routes = json.loads(routes_path.read_text(encoding="utf-8"))["routes"]
+                    self.assertIn("fictional-mac-new", updated_routes)
+            finally:
+                set_fleet("CONTROL_ROOT", prev_ctrl)
+                set_fleet("ROUTES_PATH", prev_routes)
 
 
 if __name__ == "__main__":

@@ -161,7 +161,11 @@ MAX_EXECUTION_OUTPUT_BYTES = 64 * 1024
 REMOTE_EXECUTION_TIMEOUT_SECONDS = 3_600
 
 REMOTE_EXECUTOR = r'''
-import datetime, json, os, subprocess, sys
+import datetime, json, os, platform, subprocess, sys, time
+try:
+    import resource
+except ImportError:
+    resource = None
 
 def now():
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -185,10 +189,21 @@ def executor_env():
     env["PATH"] = os.pathsep.join(merged)
     return env
 
+def child_rusage_snapshot():
+    if resource is None:
+        return None
+    try:
+        ru = resource.getrusage(resource.RUSAGE_CHILDREN)
+        return (float(ru.ru_utime), float(ru.ru_stime), int(ru.ru_maxrss))
+    except Exception:
+        return None
+
 payload = json.load(sys.stdin)
 argv = payload["argv"]
 stdin_text = payload.get("stdin_text")
 started = now()
+t0 = time.monotonic()
+ru_before = child_rusage_snapshot()
 timed_out = False
 try:
     completed = subprocess.run(
@@ -212,6 +227,24 @@ except OSError as error:
     exit_code = 127
     stdout, stdout_truncated = "", False
     stderr, stderr_truncated = bounded(str(error), payload["output_limit"])
+exec_ms = max(0, int(round((time.monotonic() - t0) * 1000)))
+ru_after = child_rusage_snapshot()
+peak_rss_mb = None
+cpu_user_ms = None
+cpu_sys_ms = None
+if ru_before is not None and ru_after is not None:
+    cpu_user_ms = max(0, int(round((ru_after[0] - ru_before[0]) * 1000)))
+    cpu_sys_ms = max(0, int(round((ru_after[1] - ru_before[1]) * 1000)))
+    raw_rss = max(0, ru_after[2])
+    if raw_rss > 0:
+        divisor = (1024.0 * 1024.0) if platform.system().lower() == "darwin" else 1024.0
+        peak_rss_mb = round(raw_rss / divisor, 2)
+load_1m = None
+if hasattr(os, "getloadavg"):
+    try:
+        load_1m = round(float(os.getloadavg()[0]), 2)
+    except OSError:
+        load_1m = None
 print(json.dumps({
     "schema": "codex_fleet_ssh_execution_result.v1",
     "started_at": started,
@@ -222,6 +255,11 @@ print(json.dumps({
     "stderr": stderr,
     "stdout_truncated": stdout_truncated,
     "stderr_truncated": stderr_truncated,
+    "exec_ms": exec_ms,
+    "peak_rss_mb": peak_rss_mb,
+    "cpu_user_ms": cpu_user_ms,
+    "cpu_sys_ms": cpu_sys_ms,
+    "load_1m": load_1m,
 }, ensure_ascii=False))
 '''
 

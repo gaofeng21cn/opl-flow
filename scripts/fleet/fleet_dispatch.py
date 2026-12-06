@@ -18,10 +18,17 @@ import os
 import re
 import shlex
 import shutil
+import platform
 import subprocess
 import tempfile
+import time
 import uuid
+try:
+    import resource as _resource_mod
+except ImportError:
+    _resource_mod = None  # type: ignore[assignment]
 from . import fleet_common
+from . import fleet_telemetry
 from .fleet_common import EXECUTION_REQUIREMENTS_SCHEMA, FleetError, GPU_APIS, LEASE_PHASES, LEASE_WORKLOAD_CLASSES, MAX_EXECUTION_OUTPUT_BYTES, MAX_EXECUTION_REQUIREMENTS_BYTES, PREEMPTIBLE_WORKLOAD_CLASSES, REMOTE_EXECUTION_TIMEOUT_SECONDS, REMOTE_EXECUTOR, dispatch_adapter, normalize_node_id, parse_requirements, parse_utc, run, utc_now
 from .fleet_control import control_commit, manifest, node_registry, remote_asset_catalog
 from .fleet_features import gpu_profiles
@@ -943,6 +950,16 @@ def fleet_dispatch_release(args: argparse.Namespace) -> int:
     return 0
 
 
+def _child_rusage() -> tuple[float, float, int] | None:
+    if _resource_mod is None:
+        return None
+    try:
+        ru = _resource_mod.getrusage(_resource_mod.RUSAGE_CHILDREN)
+        return (float(ru.ru_utime), float(ru.ru_stime), int(ru.ru_maxrss))
+    except Exception:
+        return None
+
+
 def _run_local_argv(
     argv: list[str],
     *,
@@ -951,6 +968,8 @@ def _run_local_argv(
 ) -> dict[str, Any]:
     started_at = utc_now().astimezone(dt.timezone.utc).isoformat()
     resolved_cwd = os.path.expanduser(cwd) if cwd else None
+    t0 = time.monotonic()
+    ru_before = _child_rusage()
     try:
         completed = subprocess.run(
             argv,
@@ -971,6 +990,23 @@ def _run_local_argv(
         exit_code = None
         raw_out = (exc.stdout or "") if isinstance(exc.stdout, str) else ((exc.stdout or b"").decode("utf-8", errors="replace"))
         raw_err = (exc.stderr or "") if isinstance(exc.stderr, str) else ((exc.stderr or b"").decode("utf-8", errors="replace"))
+    exec_ms = max(0, int(round((time.monotonic() - t0) * 1000)))
+    ru_after = _child_rusage()
+    peak_rss_mb: float | None = None
+    cpu_user_ms: int | None = None
+    cpu_sys_ms: int | None = None
+    if ru_before is not None and ru_after is not None:
+        cpu_user_ms = max(0, int(round((ru_after[0] - ru_before[0]) * 1000)))
+        cpu_sys_ms = max(0, int(round((ru_after[1] - ru_before[1]) * 1000)))
+        if ru_after[2] > 0:
+            div = (1024.0 * 1024.0) if platform.system().lower() == "darwin" else 1024.0
+            peak_rss_mb = round(ru_after[2] / div, 2)
+    load_1m: float | None = None
+    if hasattr(os, "getloadavg"):
+        try:
+            load_1m = round(float(os.getloadavg()[0]), 2)
+        except OSError:
+            load_1m = None
     limit = MAX_EXECUTION_OUTPUT_BYTES
     return {
         "schema": "codex_fleet_ssh_execution_result.v1",
@@ -982,6 +1018,11 @@ def _run_local_argv(
         "stderr": raw_err[:limit],
         "stdout_truncated": len(raw_out.encode("utf-8")) > limit,
         "stderr_truncated": len(raw_err.encode("utf-8")) > limit,
+        "exec_ms": exec_ms,
+        "peak_rss_mb": peak_rss_mb,
+        "cpu_user_ms": cpu_user_ms,
+        "cpu_sys_ms": cpu_sys_ms,
+        "load_1m": load_1m,
     }
 
 
@@ -1036,118 +1077,10 @@ def _doctor_matches_run_requirements(
     return True, None
 
 
-_SECRET_FLAG_NAMES = frozenset(
-    {"--token", "--api-key", "--apikey", "--password", "--pass", "--secret", "--auth", "--bearer", "-t", "-p"}
-)
-_SECRET_VALUE_RE = re.compile(
-    r"(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|AKIA[0-9A-Z]{16})"
-)
-_SECRET_ASSIGN_RE = re.compile(
-    r"^([A-Za-z0-9_.-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|APIKEY|AUTH|BEARER)[A-Za-z0-9_.-]*)=(.+)$",
-    re.IGNORECASE,
-)
-
-
-def _summarize_run_argv(argv: list[str]) -> str:
-    if not argv:
-        return ""
-    tokens: list[str] = [Path(str(argv[0])).name or str(argv[0])]
-    redact_next = False
-    for raw in argv[1:7]:
-        token = str(raw)
-        lowered = token.casefold()
-        if redact_next:
-            tokens.append("***")
-            redact_next = False
-            continue
-        if lowered in _SECRET_FLAG_NAMES:
-            tokens.append(token)
-            redact_next = True
-            continue
-        if "=" in token:
-            flag_part, _, val_part = token.partition("=")
-            if flag_part.casefold() in _SECRET_FLAG_NAMES:
-                tokens.append(f"{flag_part}=***")
-                continue
-            assign_match = _SECRET_ASSIGN_RE.match(token)
-            if assign_match:
-                tokens.append(f"{assign_match.group(1)}=***")
-                continue
-            if _SECRET_VALUE_RE.search(val_part):
-                tokens.append(f"{flag_part}=***")
-                continue
-        if _SECRET_VALUE_RE.search(token):
-            tokens.append("***")
-            continue
-        tokens.append(token)
-    if len(argv) > 7:
-        tokens.append("…")
-    joined = " ".join(tokens)
-    return joined if len(joined) <= 160 else joined[:159] + "…"
-
-
-def _sanitize_command_summary(summary: str) -> str:
-    """Redact credentials/secrets from an external command summary and bound length."""
-    cleaned = str(summary or "").strip()
-    if not cleaned:
-        return ""
-    try:
-        tokens = shlex.split(cleaned)
-    except ValueError:
-        tokens = cleaned.split()
-    if not tokens:
-        return ""
-    return _summarize_run_argv(tokens)
-
-
-def _duration_ms(started_at: str, finished_at: str) -> int:
-    try:
-        delta = parse_utc(finished_at) - parse_utc(started_at)
-        return max(0, int(round(delta.total_seconds() * 1000)))
-    except Exception:
-        return 0
-
-
-def _clean_provenance_token(value: Any, *, max_len: int = 64) -> str | None:
-    if not isinstance(value, str):
-        return None
-    cleaned = re.sub(r"[^A-Za-z0-9._:@/-]", "-", value.strip())[:max_len].strip("-")
-    return cleaned or None
-
-
-def _detect_origin_provenance(
-    *,
-    origin_node: str | None = None,
-    origin_carrier: str | None = None,
-    origin_context: str | None = None,
-    cwd: str | None = None,
-) -> tuple[str | None, str, str | None]:
-    resolved_node = _clean_provenance_token(origin_node)
-    if not resolved_node:
-        try:
-            resolved_node = _clean_provenance_token(fleet_common.node_identity())
-        except Exception:
-            resolved_node = None
-
-    resolved_carrier = _clean_provenance_token(
-        origin_carrier or os.environ.get("OPL_ORIGIN_CARRIER"),
-        max_len=32,
-    )
-    if not resolved_carrier:
-        if os.environ.get("CODEX_THREAD_ID") or os.environ.get("CODEX_SANDBOX"):
-            resolved_carrier = "codex"
-        elif os.environ.get("ANTIGRAVITY_CLI") or os.environ.get("AGY_SESSION_ID"):
-            resolved_carrier = "antigravity"
-        elif os.environ.get("GEMINI_WORKSPACE_DIR"):
-            resolved_carrier = "gemini"
-        else:
-            resolved_carrier = "cli"
-
-    raw_ctx = origin_context or os.environ.get("OPL_ORIGIN_CONTEXT")
-    if not raw_ctx and cwd:
-        raw_ctx = Path(os.path.expanduser(str(cwd))).name
-    resolved_ctx = _clean_provenance_token(raw_ctx, max_len=80)
-    return resolved_node, resolved_carrier, resolved_ctx
+EXTERNAL_RUN_STATUSES = fleet_telemetry.EXTERNAL_RUN_STATUSES
+record_external_run_history = fleet_telemetry.record_external_run_history
+_summarize_run_argv = fleet_telemetry.summarize_run_argv
+_sanitize_command_summary = fleet_telemetry.sanitize_command_summary
 
 
 def _record_fleet_run_history(
@@ -1162,6 +1095,7 @@ def _record_fleet_run_history(
     cwd: str | None,
     requires: set[str],
     prefer: set[str],
+    auto_prefer_applied: bool,
     score: int | None,
     started_at: str,
     finished_at: str,
@@ -1170,33 +1104,42 @@ def _record_fleet_run_history(
     skipped: list[str],
     route_channel: str | None = None,
     woken: bool = False,
-) -> None:
-    origin_node, origin_carrier, origin_context = _detect_origin_provenance(cwd=cwd)
-    record = {
-        "schema": "opl_fleet_run_record.v1",
-        "run_id": run_id,
-        "dispatch_id": dispatch_id,
-        "source": "opl-fleet",
-        "origin_node": origin_node,
-        "origin_carrier": origin_carrier,
-        "origin_context": origin_context,
-        "status": status,
-        "executed_on": executed_on,
-        "route_channel": _clean_provenance_token(route_channel, max_len=32),
-        "woken": bool(woken),
-        "fallback": bool(fallback),
-        "command_summary": _summarize_run_argv(argv),
-        "cwd_label": Path(os.path.expanduser(cwd)).name if cwd else None,
-        "requires": sorted(requires),
-        "prefer": sorted(prefer),
-        "score": score,
-        "started_at": started_at,
-        "finished_at": finished_at,
-        "duration_ms": _duration_ms(started_at, finished_at),
-        "exit_code": exit_code,
-        "timed_out": bool(timed_out),
-        "skipped": [str(item)[:80] for item in skipped[:8]],
-    }
+    wake_ms: int | None = None,
+    exec_result: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    origin_node, origin_carrier, origin_context = fleet_telemetry.detect_origin_provenance(cwd=cwd)
+    summary = fleet_telemetry.summarize_run_argv(argv)
+    cwd_label = Path(os.path.expanduser(cwd)).name if cwd else None
+    record = fleet_telemetry.build_run_record_v2(
+        run_id=run_id,
+        dispatch_id=dispatch_id,
+        source="opl-fleet",
+        origin_node=origin_node,
+        origin_carrier=origin_carrier,
+        origin_context=origin_context,
+        status=status,
+        executed_on=executed_on,
+        route_channel=route_channel,
+        woken=woken,
+        fallback=fallback,
+        command_summary=summary,
+        cwd_label=cwd_label,
+        requires=requires,
+        prefer=prefer,
+        auto_prefer_applied=auto_prefer_applied,
+        score=score,
+        started_at=started_at,
+        finished_at=finished_at,
+        exit_code=exit_code,
+        timed_out=timed_out,
+        skipped=skipped,
+        wake_ms=wake_ms,
+        exec_ms=(exec_result or {}).get("exec_ms"),
+        peak_rss_mb=(exec_result or {}).get("peak_rss_mb"),
+        cpu_user_ms=(exec_result or {}).get("cpu_user_ms"),
+        cpu_sys_ms=(exec_result or {}).get("cpu_sys_ms"),
+        load_1m=(exec_result or {}).get("load_1m"),
+    )
     try:
         state_store.append_run_history_sqlite(
             state_root or fleet_common.effective_state_root(),
@@ -1206,85 +1149,15 @@ def _record_fleet_run_history(
     except (OSError, FleetError):
         # History recording must not mask a completed dispatch outcome.
         pass
-
-
-EXTERNAL_RUN_STATUSES = frozenset({"completed", "failed", "started", "unknown", "timed_out"})
-
-
-def record_external_run_history(
-    *,
-    executed_on: str,
-    status: str,
-    command_summary: str,
-    run_id: str | None = None,
-    source: str = "external",
-    cwd_label: str | None = None,
-    exit_code: int | None = None,
-    timed_out: bool = False,
-    started_at: str | None = None,
-    finished_at: str | None = None,
-    dispatch_id: str | None = None,
-    score: int | None = None,
-    requires: str = "",
-    prefer: str = "",
-    origin_node: str | None = None,
-    origin_carrier: str | None = None,
-    origin_context: str | None = None,
-    route_channel: str | None = None,
-    woken: bool = False,
-    state_root: Path | None = None,
-) -> dict[str, Any]:
-    """Append a sanitized external execution record (e.g. Remote Compute MCP) to run history."""
-    controller_guard()
-    normalized_node = normalize_node_id(executed_on)
-    normalized_status = str(status or "").strip()
-    if normalized_status not in EXTERNAL_RUN_STATUSES:
-        raise FleetError(f"unsupported run-record status: {normalized_status}")
-    if score is not None and (not isinstance(score, int) or isinstance(score, bool)):
-        raise FleetError("run-record score must be an integer")
-    now_iso = utc_now().astimezone(dt.timezone.utc).isoformat()
-    resolved_started = str(started_at or now_iso)
-    resolved_finished = str(finished_at or resolved_started)
-    cleaned_source = re.sub(r"[^A-Za-z0-9._-]", "-", str(source or "external").strip())[:40] or "external"
-    cleaned_cwd = Path(os.path.expanduser(str(cwd_label))).name[:80] if cwd_label else None
-    cleaned_dispatch = (str(dispatch_id).strip()[:128] or None) if dispatch_id is not None else None
-    parsed_requires = sorted(parse_requirements(requires)) if requires else []
-    parsed_prefer = sorted(parse_requirements(prefer)) if prefer else []
-    resolved_origin_node, resolved_carrier, resolved_ctx = _detect_origin_provenance(
-        origin_node=origin_node,
-        origin_carrier=origin_carrier,
-        origin_context=origin_context or cleaned_cwd,
-    )
-    record = {
-        "schema": "opl_fleet_run_record.v1",
-        "run_id": str(run_id or f"ext-{uuid.uuid4().hex[:8]}")[:64],
-        "dispatch_id": cleaned_dispatch,
-        "source": cleaned_source,
-        "origin_node": resolved_origin_node,
-        "origin_carrier": resolved_carrier,
-        "origin_context": resolved_ctx,
-        "status": normalized_status,
-        "executed_on": normalized_node,
-        "route_channel": _clean_provenance_token(route_channel, max_len=32),
-        "woken": bool(woken),
-        "fallback": False,
-        "command_summary": _sanitize_command_summary(command_summary),
-        "cwd_label": cleaned_cwd or None,
-        "requires": parsed_requires,
-        "prefer": parsed_prefer,
-        "score": score,
-        "started_at": resolved_started,
-        "finished_at": resolved_finished,
-        "duration_ms": _duration_ms(resolved_started, resolved_finished),
-        "exit_code": exit_code,
-        "timed_out": bool(timed_out or normalized_status == "timed_out"),
-        "skipped": [],
-    }
-    state_store.append_run_history_sqlite(
-        state_root or fleet_common.effective_state_root(),
-        record,
-        error_cls=FleetError,
-    )
+    if executed_on and exec_result is not None:
+        fleet_telemetry.push_matrix_ingest_best_effort(
+            {
+                "event": "complete",
+                "record": record,
+                "stdout": str(exec_result.get("stdout") or "")[:16384],
+                "stderr": str(exec_result.get("stderr") or "")[:16384],
+            }
+        )
     return record
 
 
@@ -1321,7 +1194,14 @@ def fleet_run_pool(
         required_set.update({gpu_api, "gpu"})
     elif min_gpu_memory_gb or gpu_model:
         required_set.add("gpu")
-    prefer_set = parse_requirements(prefer)
+    explicit_prefer = parse_requirements(prefer)
+    auto_prefer = (
+        set(fleet_telemetry.infer_advisory_prefer("", argv=argv, requires=required_set))
+        if not explicit_prefer and not node_id
+        else set()
+    )
+    prefer_set = explicit_prefer or auto_prefer
+    auto_prefer_applied = bool(not explicit_prefer and auto_prefer)
 
     catalog = remote_asset_catalog()
     route_map = read_routes()["routes"]
@@ -1346,6 +1226,10 @@ def fleet_run_pool(
         candidates = [item for item in candidates if item["node_id"] == pinned]
 
     skipped: list[str] = []
+    for nid_leased in leases:
+        if not node_id or nid_leased == normalize_node_id(node_id):
+            skipped.append(f"{nid_leased}:active-lease")
+
     for cand in candidates:
         cid = str(cand["node_id"])
         route = route_map.get(cid) or {}
@@ -1374,6 +1258,17 @@ def fleet_run_pool(
                     "score_breakdown": cand["score_breakdown"],
                     "skipped": skipped,
                 }
+            fleet_telemetry.push_matrix_ingest_best_effort(
+                {
+                    "event": "start",
+                    "run_id": run_id,
+                    "executed_on": cid,
+                    "route_channel": "local",
+                    "command_summary": fleet_telemetry.summarize_run_argv(argv),
+                    "task_category": fleet_telemetry.classify_task_category("", argv=argv, requires=required_set),
+                    "started_at": run_started_at,
+                }
+            )
             execution = _run_local_argv(argv, cwd=cwd, timeout_seconds=timeout_seconds)
             status = "completed" if execution["exit_code"] == 0 and not execution["timed_out"] else "failed"
             _record_fleet_run_history(
@@ -1387,12 +1282,15 @@ def fleet_run_pool(
                 cwd=cwd,
                 requires=required_set,
                 prefer=prefer_set,
+                auto_prefer_applied=auto_prefer_applied,
                 score=cand["score"],
                 started_at=str(execution.get("started_at") or run_started_at),
                 finished_at=str(execution.get("finished_at") or utc_now().astimezone(dt.timezone.utc).isoformat()),
                 exit_code=execution.get("exit_code"),
                 timed_out=bool(execution.get("timed_out")),
                 skipped=skipped,
+                route_channel="local",
+                exec_result=execution,
             )
             return {
                 "schema": "opl_fleet_run.v1",
@@ -1408,10 +1306,15 @@ def fleet_run_pool(
             }
 
         reach = probe_route_reachability(route, timeout_seconds=5)
+        woken = False
+        wake_ms: int | None = 0
         if not reach["reachable"]:
             if allow_wake and route.get("power_control"):
+                w_t0 = time.monotonic()
                 try:
                     power_wake(cid, routes=route_map)
+                    woken = True
+                    wake_ms = max(0, int(round((time.monotonic() - w_t0) * 1000)))
                 except FleetError as exc:
                     skipped.append(f"{cid}:wake-failed:{str(exc)[:80]}")
                     continue
@@ -1419,6 +1322,7 @@ def fleet_run_pool(
                 skipped.append(f"{cid}:offline")
                 continue
 
+        resolved_channel = "lan" if reach.get("channel") == "lan" else "tailscale_or_ssh"
         doctor = doctor_result(cid, catalog=catalog, routes=route_map, state_root=state_root)
         ok, reason = _doctor_matches_run_requirements(
             doctor,
@@ -1470,6 +1374,19 @@ def fleet_run_pool(
             dispatch_adapter_name="ssh-session",
             state_root=state_root,
         )
+        fleet_telemetry.push_matrix_ingest_best_effort(
+            {
+                "event": "start",
+                "run_id": run_id,
+                "executed_on": cid,
+                "route_channel": resolved_channel,
+                "command_summary": fleet_telemetry.summarize_run_argv(argv),
+                "task_category": fleet_telemetry.classify_task_category("", argv=argv, requires=required_set),
+                "started_at": run_started_at,
+                "woken": woken,
+                "wake_ms": wake_ms,
+            }
+        )
         execution = execute_ssh_session(
             cid,
             argv=argv,
@@ -1489,12 +1406,16 @@ def fleet_run_pool(
                 cwd=cwd,
                 requires=required_set,
                 prefer=prefer_set,
+                auto_prefer_applied=auto_prefer_applied,
                 score=cand["score"],
                 started_at=run_started_at,
                 finished_at=finished_at,
                 exit_code=None,
                 timed_out=False,
                 skipped=skipped,
+                route_channel=resolved_channel,
+                woken=woken,
+                wake_ms=wake_ms,
             )
             return {
                 "schema": "opl_fleet_run.v1",
@@ -1530,12 +1451,17 @@ def fleet_run_pool(
             cwd=cwd,
             requires=required_set,
             prefer=prefer_set,
+            auto_prefer_applied=auto_prefer_applied,
             score=cand["score"],
             started_at=str(res.get("started_at") or run_started_at),
             finished_at=str(res.get("finished_at") or utc_now().astimezone(dt.timezone.utc).isoformat()),
             exit_code=res.get("exit_code"),
             timed_out=bool(res.get("timed_out")),
             skipped=skipped,
+            route_channel=resolved_channel,
+            woken=woken,
+            wake_ms=wake_ms,
+            exec_result=res,
         )
         return {
             "schema": "opl_fleet_run.v1",
@@ -1573,12 +1499,15 @@ def fleet_run_pool(
             cwd=cwd,
             requires=required_set,
             prefer=prefer_set,
+            auto_prefer_applied=auto_prefer_applied,
             score=None,
             started_at=str(execution.get("started_at") or run_started_at),
             finished_at=str(execution.get("finished_at") or utc_now().astimezone(dt.timezone.utc).isoformat()),
             exit_code=execution.get("exit_code"),
             timed_out=bool(execution.get("timed_out")),
             skipped=skipped,
+            route_channel="local",
+            exec_result=execution,
         )
         return {
             "schema": "opl_fleet_run.v1",
@@ -1602,6 +1531,7 @@ def fleet_run_pool(
             cwd=cwd,
             requires=required_set,
             prefer=prefer_set,
+            auto_prefer_applied=auto_prefer_applied,
             score=None,
             started_at=run_started_at,
             finished_at=utc_now().astimezone(dt.timezone.utc).isoformat(),

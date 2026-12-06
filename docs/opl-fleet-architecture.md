@@ -367,7 +367,8 @@ dependency boundary** (verified by the AST static import gate in
    `scripts/fleet_inventory.py`, `scripts/fleet/workspace_inventory.py`,
    `scripts/fleet/fleet_common.py`, `scripts/fleet/fleet_features.py`,
    `scripts/fleet/fleet_control.py`, `scripts/fleet/fleet_lease.py`,
-   `scripts/fleet/fleet_runner.py`, `scripts/fleet/fleet_dispatch.py`,
+   `scripts/fleet/fleet_runner.py`, `scripts/fleet/fleet_telemetry.py`,
+   `scripts/fleet/fleet_discover.py`, `scripts/fleet/fleet_dispatch.py`,
    `scripts/fleet/fleet_attempts.py`, `scripts/fleet/fleet_queue.py`, and
    `scripts/fleet/fleet_cli.py` depend only on standard libraries, Pydantic/Typer,
    and shared low-level primitives (`opl_runtime.py`, `opl_state_store.py`).
@@ -395,6 +396,8 @@ Python modules or hardcoding repository source paths:
   (`OPL_FLEET_STATE_ROOT`).
 - Standalone lifecycle & Runner operations: `opl-fleet install-cli [--json]`,
   `opl-fleet select`, `opl-fleet run`, `opl-fleet runs`, `opl-fleet run-record`,
+  `opl-fleet discover [--sync-routes] [--approve <id>] [--json]`,
+  `opl-fleet analytics [--days N] [--json]`, `opl-fleet matrix [--demo]`,
   `opl-fleet lease acquire|renew|release|show`, `opl-fleet power status|wake|sleep [--json]`
   (returning structured `opl_fleet_error.v1` codes such as `active_lease`), and
   optional `--binding-sha256` digest binding on `dispatch acquire|execute`.
@@ -403,6 +406,51 @@ Local node identity, routes, leases and receipts share one Instance binding on
 canonical node paths. The existing private Instance pointer is checked even for
 explicit Instance arguments; a conflicting Instance fails before it can use
 that node's state.
+
+## Semi-Automatic Zero-Trust Node Discovery (`discover`)
+
+Fleet intentionally separates **automatic network discovery** from **explicit
+admission approval** (analogous to Tailscale Machine Approval combined with
+LAN mDNS presence):
+
+- `opl-fleet discover` (and MCP `discover_fleet_nodes`) merges `tailscale status --json`
+  peers with bounded non-blocking LAN mDNS browsing (`_opl-fleet-agent._tcp`,
+  `_ambient-ops._tcp`, `_ssh._tcp`) and cross-audits against `fleet/nodes.json`
+  plus local `routes.json` (`0600`), classifying machines into `enrolled_ready`,
+  `enrolled_route_missing`, and `candidate_unregistered` without exposing raw
+  IPs or MACs in sanitized output.
+- `--sync-routes` atomically heals missing local `routes.json` entries for
+  already-approved Instance nodes; `--approve <candidate_id>` performs one-step
+  enrollment into `fleet/nodes.json` + local `routes.json` while never granting
+  execution rights to unapproved LAN/Tailnet peers automatically.
+
+## Lossless Run Telemetry v2, Capacity Analytics & Matrix Viewport
+
+1. **Lossless Tiered Run Ledger (`opl_fleet_run_history.v2`)**:
+   `opl_state_store.py` retains `10,000` hot rows in `controller/run_history.sqlite3`
+   and rolls older rows losslessly into monthly `0600` JSONL archives under
+   `controller/run_history_archive/YYYY-MM.jsonl`. Every dispatch from
+   `opl-fleet run` and `opl-remote-compute` records `opl_fleet_run_record.v2`
+   including deterministic 10-bucket `task_category`, advisory `auto_prefer_applied`,
+   phase durations (`wake_ms`, `setup_ms`, `exec_ms`), `rusage` peaks
+   (`peak_rss_mb`, `cpu_user_ms`, `cpu_sys_ms`, `load_1m`), and contention
+   attribution (`blocked_reason`). When callers omit `prefer`, both planes infer
+   advisory specialty tags (`gpu`, `apple-gui`, `linux`, `general`) without
+   overriding explicit caller preferences.
+2. **Capacity Analytics (`opl-fleet analytics` / MCP `fleet_dispatch_analytics`)**:
+   Aggregates hot SQLite and cold monthly JSONL records to quantify controller
+   local-overload share, per-node & per-category P50/P95 latency, wake/worktree
+   overhead, contention bottlenecks, and concrete Runner pool expansion or
+   policy-tuning recommendations.
+3. **Matrix Live Dispatch Wall (`opl-fleet matrix` / `OPL Fleet Host` `/matrix`)**:
+   `opl-agent-daemon` serves a zero-idle-overhead SSE + pure aspect-aware BSP
+   (Binary Space Partitioning) Web terminal viewport on loopback (`127.0.0.1:38475/matrix`),
+   protected by an isolated read-only `matrix-view.token` (`0600`) that cannot
+   invoke `/mcp` or `/matrix/ingest`. Active CLI, Remote Compute, and Agent
+   Runner streams dynamically split the viewport, render 60fps ANSI output with
+   `\r` progress-bar overwrite, linger for 5s (success) or 8s (failure, pausing
+   on pointer hover or 📌 pin), and smoothly collapse back to the Ambient Fleet
+   Bridge Radar.
 
 ## Runner Pool Scheduling (Filter -> Score -> Reserve/Bind + On-Demand Power)
 
