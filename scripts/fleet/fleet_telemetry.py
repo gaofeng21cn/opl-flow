@@ -16,7 +16,7 @@ from pathlib import Path
 import re
 import shlex
 import tempfile
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 from urllib.parse import urlparse
 import uuid
 
@@ -485,11 +485,13 @@ def record_external_run_history(
     cpu_sys_ms: int | None = None,
     load_1m: float | None = None,
     state_root: Path | None = None,
+    _controller_guard: Callable[[], str] | None = None,
 ) -> dict[str, Any]:
     """Append a sanitized external execution record (e.g. Remote Compute MCP) to run history."""
-    from .fleet_runner import controller_guard
+    if _controller_guard is None:
+        from .fleet_runner import controller_guard as _controller_guard
 
-    controller_guard()
+    _controller_guard()
     normalized_node = normalize_node_id(executed_on) if executed_on and executed_on != "none" else None
     normalized_status = str(status or "").strip()
     if normalized_status not in EXTERNAL_RUN_STATUSES:
