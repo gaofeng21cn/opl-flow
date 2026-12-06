@@ -1078,7 +1078,9 @@ def _doctor_matches_run_requirements(
 
 
 EXTERNAL_RUN_STATUSES = fleet_telemetry.EXTERNAL_RUN_STATUSES
-record_external_run_history = fleet_telemetry.record_external_run_history
+def record_external_run_history(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    kwargs.setdefault("_controller_guard", controller_guard)
+    return fleet_telemetry.record_external_run_history(*args, **kwargs)
 _summarize_run_argv = fleet_telemetry.summarize_run_argv
 _sanitize_command_summary = fleet_telemetry.sanitize_command_summary
 
