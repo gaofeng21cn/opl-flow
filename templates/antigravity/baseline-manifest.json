@@ -18,14 +18,6 @@
       "target_rel": "GEMINI.md",
       "merge_mode": "managed_block_preserve_user",
       "required": true
-    },
-    {
-      "id": "agy_fast_local_overrides",
-      "template_path": "templates/antigravity/agy-fast-AGENTS.local.md",
-      "target_rel": "config/plugins/agy-fast/rules/AGENTS.local.md",
-      "merge_mode": "managed_block_preserve_user",
-      "requires_plugin": "agy-fast",
-      "required": false
     }
   ],
   "plugins": [

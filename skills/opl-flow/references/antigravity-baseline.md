@@ -54,12 +54,6 @@ The machine-readable AntiGravity baseline lives in `templates/antigravity/`:
   skill, rule, budget, duplicate-avoidance, and optional weekly-audit
   specification.
 - `templates/antigravity/GEMINI.md` — reusable global AntiGravity rules block.
-- `templates/antigravity/agy-fast-AGENTS.local.md` — empirically tuned
-  `agy-fast` local overrides (`apply_edits` <=5 files + fresh read before
-  large/compacted edits, routing read-only `git`/`rg` probes to `batch_search`,
-  `run_checks` strictly for `>=2` checks with `compact` default, single commands on
-  `run_command`, `<=60`-line bounded `gh`/`git`/`python3`/`ssh` stdout, and shared
-  state-file concurrency guards).
 - `templates/antigravity/agy-pretool-guard.mjs` — optional deterministic `PreToolUse`
   guard installed with `--with-pretool-guard` to block non-interactive hangs and
   enforce `compact` mode on pass/fail build/test/typecheck `run_checks` calls.
@@ -115,7 +109,7 @@ python3 scripts/opl_workflow.py antigravity apply --with-weekly-audit --tz Asia/
 
 ## Safety Boundaries
 
-- Never overwrite an existing unmarked `GEMINI.md` or `AGENTS.local.md` with
+- Never overwrite an existing unmarked `GEMINI.md` with
   overlapping sections; when `sync_status` is `merge_required`, review and merge
   semantically while preserving every user preference.
 - Never auto-enable scheduled automations in `~/.gemini/config/config.json` or
