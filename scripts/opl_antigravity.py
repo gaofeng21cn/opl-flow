@@ -636,7 +636,6 @@ def _inspect_rule_budgets(gemini_home: Path, cap: int, warn: int) -> list[dict[s
     items: list[tuple[str, Path]] = [
         ("global:GEMINI.md", gemini_home / "GEMINI.md"),
         ("agy-fast:AGENTS.md", gemini_home / "config/plugins/agy-fast/rules/AGENTS.md"),
-        ("agy-fast:AGENTS.local.md", gemini_home / "config/plugins/agy-fast/rules/AGENTS.local.md"),
     ]
     projects_dir = gemini_home / "config" / "projects"
     if projects_dir.is_dir():
@@ -915,9 +914,12 @@ def antigravity_doctor(
     elif not agy_fast_enabled:
         findings.append("Core plugin 'agy-fast' is installed but disabled in config.json.")
         recommended_actions.append("Enable 'agy-fast' in AntiGravity Plugins Manager or `agy plugin enable agy-fast`.")
-    elif not rules_state["agy_fast_local_overrides"]["present"]:
-        findings.append("Missing agy-fast empirical overrides (rules/AGENTS.local.md).")
-        recommended_actions.append("Run `python3 scripts/opl_workflow.py antigravity apply --json` to materialize AGENTS.local.md.")
+    elif (ghome / "config/plugins/agy-fast/rules/AGENTS.local.md").is_file() and (
+        manifest["managed_markers"]["start"]
+        in (ghome / "config/plugins/agy-fast/rules/AGENTS.local.md").read_text(encoding="utf-8", errors="ignore")
+    ):
+        findings.append("Retired managed agy-fast rules/AGENTS.local.md is still present (now consolidated into GEMINI.md).")
+        recommended_actions.append("Run `python3 scripts/opl_workflow.py antigravity apply --json` to retire managed rules/AGENTS.local.md.")
 
     if not rules_state["global_gemini_rules"]["present"]:
         findings.append("Global GEMINI.md baseline is missing.")
@@ -987,7 +989,6 @@ def antigravity_doctor(
         not agy_fast_enabled
         or not rules_state["global_gemini_rules"]["present"]
         or bool(missing_bundled_skills)
-        or (agy_fast_installed and not rules_state["agy_fast_local_overrides"]["present"])
         or bool(duplicates)
     )
 
@@ -1164,7 +1165,6 @@ def _build_weekly_audit_sidecar(
     mcp_config_json = gemini_home / "config/mcp_config.json"
     baseline_json = gemini_home / BASELINE_STATE_REL
     agy_rules = gemini_home / "config/plugins/agy-fast/rules/AGENTS.md"
-    agy_local = gemini_home / "config/plugins/agy-fast/rules/AGENTS.local.md"
     prompt = (
         "Run a strictly read-only weekly AntiGravity environment audit and community practice review. "
         "Do NOT modify local configuration, rules, or plugins, and do NOT open GitHub issues/PRs automatically. "
@@ -1175,7 +1175,7 @@ def _build_weekly_audit_sidecar(
         f"2. `node {doctor_script} doctor`\n"
         f"3. `node {bench_script} analyze --local --recent 40 --split-usage`\n"
         "4. `gh release list -R INK-Q/agy-fast --limit 5`\n"
-        f"5. Read `{gemini_md}`, `{config_json}`, `{mcp_config_json}`, `{baseline_json}`, and `{agy_local}` (if present) to verify rule budgets (<24KB) and active plugins.\n"
+        f"5. Read `{gemini_md}`, `{config_json}`, `{mcp_config_json}`, `{baseline_json}`, and `{agy_rules}` (if present) to verify rule budgets (<24KB) and active plugins.\n"
         "6. Search the web for recent official Google Antigravity and agy-fast updates, filtering out outdated hacks.\n"
         "Output a concise scorecard and at most 3-5 prioritized proposals (keep / tune / remove / upstream) awaiting user approval. "
         "Keep any historical session cleanup proposal routed through a unified restorable archive (e.g., agent-session-vault, never ad-hoc per-client tarballs or deletion), "
@@ -1207,7 +1207,6 @@ def _build_weekly_audit_sidecar(
                 f"read_file({mcp_config_json})",
                 f"read_file({baseline_json})",
                 f"read_file({agy_rules})",
-                f"read_file({agy_local})",
             ]
         },
     }
@@ -1307,7 +1306,7 @@ def antigravity_apply(
                 res = {"status": "failed", "reason": str(exc)}
             actions.append({**entry, "action": res["status"], "detail": res})
 
-    # 2. Rules (GEMINI.md + agy-fast AGENTS.local.md when plugin installed)
+    # 2. Rules (GEMINI.md + retire legacy managed agy-fast AGENTS.local.md)
     for rule in manifest["rules"]:
         req_plugin = rule.get("requires_plugin")
         if req_plugin:
@@ -1344,6 +1343,30 @@ def antigravity_apply(
             maybe_backup(target)
             atomic_write_text(target, candidate)
         actions.append(entry)
+
+    legacy_local = ghome / "config/plugins/agy-fast/rules/AGENTS.local.md"
+    if legacy_local.is_file():
+        legacy_text = legacy_local.read_text(encoding="utf-8")
+        if markers["start"] in legacy_text and markers["end"] in legacy_text:
+            s_idx = legacy_text.index(markers["start"])
+            e_idx = legacy_text.index(markers["end"]) + len(markers["end"])
+            stripped = (legacy_text[:s_idx] + legacy_text[e_idx:]).strip()
+            stripped_no_fm = stripped
+            if stripped_no_fm.startswith("---"):
+                parts = stripped_no_fm.split("---", 2)
+                if len(parts) == 3 and parts[1].strip() == "trigger: always_on":
+                    stripped_no_fm = parts[2].strip()
+            if not stripped_no_fm:
+                if not dry_run:
+                    maybe_backup(legacy_local)
+                    legacy_local.unlink()
+                actions.append({"target": "rule:agy_fast_local_overrides", "action": "removed_retired", "path": str(legacy_local)})
+            else:
+                cleaned = stripped + "\n"
+                if not dry_run:
+                    maybe_backup(legacy_local)
+                    atomic_write_text(legacy_local, cleaned)
+                actions.append({"target": "rule:agy_fast_local_overrides", "action": "stripped_retired_block", "path": str(legacy_local)})
 
     # 3. Skills (bundled swarm-code-worker-brief + optional impeccable symlink)
     for skill in manifest["skills"]:

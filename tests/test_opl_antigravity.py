@@ -115,9 +115,8 @@ class OplAntigravityTests(unittest.TestCase):
             self.assertTrue(cfg["plugins"][pid]["enabled"])
         gemini_md = (self.gemini_home / "GEMINI.md").read_text(encoding="utf-8")
         self.assertIn("<!-- OPL_FLOW_AGY_BASELINE_START -->", gemini_md)
-        local_md = (self.gemini_home / "config/plugins/agy-fast/rules/AGENTS.local.md").read_text(encoding="utf-8")
-        self.assertTrue(local_md.startswith("---\ntrigger: always_on\n---\n"))
-        self.assertIn("<!-- OPL_FLOW_AGY_BASELINE_START -->", local_md)
+        self.assertIn("高频终端与批量编辑微基线", gemini_md)
+        self.assertFalse((self.gemini_home / "config/plugins/agy-fast/rules/AGENTS.local.md").exists())
         self.assertTrue((self.gemini_home / "config/skills/swarm-code-worker-brief/SKILL.md").is_file())
         self.assertTrue((self.gemini_home / "config/skills/third-party-audit-triage/SKILL.md").is_file())
         self.assertTrue((self.gemini_home / "config/skills/project-vision-and-gap-review/SKILL.md").is_file())
@@ -162,10 +161,10 @@ class OplAntigravityTests(unittest.TestCase):
         gemini_path = self.gemini_home / "GEMINI.md"
         gemini_path.write_text(custom_intro, encoding="utf-8")
 
-        # Case 2: Existing unmarked AGENTS.local.md with overlapping heading (different parenthetical suffix) -> merge_required, untouched!
+        # Case 2: Unmarked user AGENTS.local.md stays untouched, while retired managed AGENTS.local.md is removed
         local_path = self.gemini_home / "config/plugins/agy-fast/rules/AGENTS.local.md"
-        unmarked_overlap = "---\ntrigger: always_on\n---\n# Local agy-fast Overrides (Empirically Tuned)\nCustom text.\n"
-        local_path.write_text(unmarked_overlap, encoding="utf-8")
+        unmarked_user = "---\ntrigger: always_on\n---\n# My Personal agy-fast Notes\nCustom text.\n"
+        local_path.write_text(unmarked_user, encoding="utf-8")
 
         receipt = opl_antigravity.antigravity_apply(
             gemini_home=self.gemini_home,
@@ -176,15 +175,44 @@ class OplAntigravityTests(unittest.TestCase):
         )
         actions = {a["target"]: a for a in receipt["actions"]}
         self.assertEqual(actions["rule:global_gemini_rules"]["action"], "append_managed_block")
-        self.assertEqual(actions["rule:agy_fast_local_overrides"]["action"], "merge_required")
+        self.assertNotIn("rule:agy_fast_local_overrides", actions)
         self.assertTrue(receipt["backups"])
         self.assertTrue(Path(receipt["backups"][0]).is_file())
 
         updated_gemini = gemini_path.read_text(encoding="utf-8")
         self.assertIn("Keep my custom preference intact.", updated_gemini)
         self.assertIn("<!-- OPL_FLOW_AGY_BASELINE_START -->", updated_gemini)
-        # Unmarked overlapping file must remain byte-for-byte untouched
-        self.assertEqual(local_path.read_text(encoding="utf-8"), unmarked_overlap)
+        self.assertEqual(local_path.read_text(encoding="utf-8"), unmarked_user)
+
+        # Case 3: Legacy managed-only AGENTS.local.md is cleanly retired and backed up
+        local_path.write_text(
+            "---\ntrigger: always_on\n---\n<!-- OPL_FLOW_AGY_BASELINE_START -->\nOld overrides\n<!-- OPL_FLOW_AGY_BASELINE_END -->\n",
+            encoding="utf-8",
+        )
+        retire_receipt = opl_antigravity.antigravity_apply(
+            gemini_home=self.gemini_home,
+            agents_home=self.agents_home,
+            root=REPO_ROOT,
+            dry_run=False,
+            run_plugin_doctor=False,
+        )
+        retire_actions = {a["target"]: a for a in retire_receipt["actions"]}
+        self.assertEqual(retire_actions["rule:agy_fast_local_overrides"]["action"], "removed_retired")
+        self.assertFalse(local_path.exists())
+
+        # Case 4: Existing unmarked GEMINI.md with overlapping section -> merge_required, untouched!
+        overlap_gemini = "## AntiGravity 执行进度与工具摘要规范 (Custom)\nMy custom rule.\n"
+        gemini_path.write_text(overlap_gemini, encoding="utf-8")
+        overlap_receipt = opl_antigravity.antigravity_apply(
+            gemini_home=self.gemini_home,
+            agents_home=self.agents_home,
+            root=REPO_ROOT,
+            dry_run=False,
+            run_plugin_doctor=False,
+        )
+        overlap_actions = {a["target"]: a for a in overlap_receipt["actions"]}
+        self.assertEqual(overlap_actions["rule:global_gemini_rules"]["action"], "merge_required")
+        self.assertEqual(gemini_path.read_text(encoding="utf-8"), overlap_gemini)
 
     def test_weekly_audit_sidecar_is_readonly_no_wildcards_and_never_auto_enabled(self) -> None:
         self._seed_agy_fast_plugin()
