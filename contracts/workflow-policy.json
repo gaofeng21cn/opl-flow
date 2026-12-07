@@ -3,7 +3,7 @@
   "schema": "opl_flow_workflow_policy.v4",
   "package": {
     "id": "opl-flow",
-    "version": "0.1.109",
+    "version": "0.1.110",
     "owner": "opl-flow",
     "kind": "workflow_profile"
   },
@@ -318,6 +318,81 @@
       "source": "https://github.com/opendatalab/MinerU-Ecosystem"
     },
     {
+      "id": "xberg",
+      "kind": "cli",
+      "owner": "xberg",
+      "bundle_id": "document-extraction",
+      "install_source": "owner_release",
+      "lifecycle_owner": "opl-framework",
+      "online_install_default": true,
+      "offline_bundle": "full",
+      "activation": "task_routed",
+      "readiness_adapter": "binary_version",
+      "conflict_policy": "managed_reconcile",
+      "credential_policy": "none",
+      "source": "https://github.com/xberg-io/xberg"
+    },
+    {
+      "id": "rg",
+      "kind": "cli",
+      "owner": "burntsushi",
+      "bundle_id": "shell-and-search-primitives",
+      "install_source": "owner_release",
+      "lifecycle_owner": "opl-framework",
+      "online_install_default": true,
+      "offline_bundle": "full",
+      "activation": "task_routed",
+      "readiness_adapter": "binary_version",
+      "conflict_policy": "managed_reconcile",
+      "credential_policy": "none",
+      "source": "https://github.com/BurntSushi/ripgrep"
+    },
+    {
+      "id": "fd",
+      "kind": "cli",
+      "owner": "sharkdp",
+      "bundle_id": "shell-and-search-primitives",
+      "install_source": "owner_release",
+      "lifecycle_owner": "opl-framework",
+      "online_install_default": true,
+      "offline_bundle": "full",
+      "activation": "task_routed",
+      "readiness_adapter": "binary_version",
+      "conflict_policy": "managed_reconcile",
+      "credential_policy": "none",
+      "source": "https://github.com/sharkdp/fd"
+    },
+    {
+      "id": "jq",
+      "kind": "cli",
+      "owner": "jqlang",
+      "bundle_id": "shell-and-search-primitives",
+      "install_source": "owner_release",
+      "lifecycle_owner": "opl-framework",
+      "online_install_default": true,
+      "offline_bundle": "full",
+      "activation": "task_routed",
+      "readiness_adapter": "binary_version",
+      "conflict_policy": "managed_reconcile",
+      "credential_policy": "none",
+      "source": "https://github.com/jqlang/jq"
+    },
+    {
+      "id": "rtk",
+      "kind": "cli",
+      "owner": "rtk-ai",
+      "bundle_id": "shell-and-search-primitives",
+      "install_source": "owner_release",
+      "lifecycle_owner": "opl-framework",
+      "online_install_default": true,
+      "offline_bundle": "full",
+      "activation": "task_routed",
+      "readiness_adapter": "binary_version",
+      "conflict_policy": "managed_reconcile",
+      "credential_policy": "none",
+      "source": "https://github.com/rtk-ai/rtk"
+    },
+    {
       "id": "gh-stack",
       "kind": "cli",
       "owner": "github",
@@ -497,7 +572,26 @@
       "relationship": "experience_baseline",
       "member_refs": [
         "codex_skill:mineru-document-extractor",
-        "cli:mineru-open-api"
+        "cli:mineru-open-api",
+        "cli:xberg"
+      ],
+      "online_materialization": "members_marked_default",
+      "full_distribution": "members_marked_full",
+      "readiness": {
+        "aggregation": "all_members",
+        "absence_effect": "degraded_non_blocking",
+        "repair_policy": "framework_or_owner_adapter"
+      }
+    },
+    {
+      "id": "shell-and-search-primitives",
+      "label": "Fast code search, JSON filtering, and shell efficiency",
+      "relationship": "experience_baseline",
+      "member_refs": [
+        "cli:rg",
+        "cli:fd",
+        "cli:jq",
+        "cli:rtk"
       ],
       "online_materialization": "members_marked_default",
       "full_distribution": "members_marked_full",
