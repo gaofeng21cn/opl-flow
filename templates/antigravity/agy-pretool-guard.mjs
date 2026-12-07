@@ -165,20 +165,32 @@ const INSPECT_STDOUT_RE =
   /\b(git\s+(status|diff|log|branch|rev-parse|show|remote)|ls|cat|head|tail|echo|printf|ps|lsof|gh|curl|jq|find|rg|grep|wc|stat|du|df|env|printenv|which|uname|sw_vers|lipo|codesign|spctl|shasum|plutil|defaults)\b|print\(|console\.log/;
 
 const CHECK_CMD_RE =
-  /^(?:(?:\S+\/)?(?:npm|pnpm|bun|yarn)\s+(?:run\s+)?(?:test|lint|typecheck|check|build|verify|validate|fmt|format)(?::[\w:-]+)?|(?:\S+\/)?(?:npx|bunx)\s+(?:tsc|vitest|jest|eslint|biome)|(?:\S+\/)?(?:tsc|vitest|jest|pytest)|(?:\S+\/)?python3?\s+-m\s+(?:unittest|pytest|py_compile)|(?:\S+\/)?python3?\s+(?:\.\/)?(?:tools|scripts)\/(?:validate|check|verify|test)[\w.-]*|(?:\S+\/)?uv\s+run\s+(?:pytest|ruff|mypy|python3?\s+-m\s+(?:unittest|pytest|py_compile))|(?:\S+\/)?node\s+(?:--test|--check|(?:\.\/)?(?:tools|scripts)\/(?:validate|check|verify|lint|test|build)[\w.-]*)|(?:\S+\/)?cargo\s+(?:test|check|clippy|build|fmt\s+--check)|(?:\S+\/)?go\s+(?:test|vet|build)|(?:\S+\/)?swift\s+(?:test|build)|xcodebuild|(?:\.\/)?gradlew?\s+(?:test|check|build|assemble[\w]*|lint[\w]*)|(?:\S+\/)?(?:eslint|ruff|mypy|flake8|shellcheck)|(?:(?:ba)?sh\s+)?(?:\.\/)?scripts\/(?:check|verify|test|validate)[\w.-]*)(?:\s|$)/;
+  /^(?:(?:\S+\/)?(?:npm|pnpm|bun|yarn)\s+(?:(?:--prefix|--filter|-C)\s+\S+\s+)?(?:run\s+)?(?:test|lint|typecheck|check|build|verify|validate|fmt|format)(?::[\w:-]+)?|(?:\S+\/)?bun\s+test|(?:\S+\/)?make\s+(?:test|check|lint|build|verify|validate)|(?:\S+\/)?(?:npx|bunx)\s+(?:tsc|vitest|jest|eslint|biome)|(?:\S+\/)?(?:tsc|vitest|jest|pytest)|(?:\S+\/)?(?:python3?|\.venv\/bin\/python3?)\s+-m\s+(?:unittest|pytest|py_compile)|(?:\S+\/)?python3?\s+(?:\.\/)?(?:tools|scripts)\/(?:validate|check|verify|test)[\w.-]*|(?:\S+\/)?uv\s+run\s+(?:--\S+\s+)*(?:pytest|ruff|mypy|(?:python3?\s+-m\s+)?(?:unittest|pytest|py_compile))|(?:\S+\/)?node\s+(?:--test|--check|(?:\.\/)?(?:tools|scripts)\/(?:validate|check|verify|lint|test|build)[\w.-]*)|(?:\S+\/)?cargo\s+(?:test|check|clippy|build|fmt\s+--check)|(?:\S+\/)?go\s+(?:test|vet|build)|(?:\S+\/)?swift\s+(?:test|build)|xcodebuild|(?:\.\/)?gradlew?\s+(?:test|check|build|assemble[\w]*|lint[\w]*)|(?:\S+\/)?(?:eslint|ruff|mypy|flake8|shellcheck)|(?:(?:ba)?sh\s+)?(?:\.\/)?scripts\/(?:check|verify|test|validate)[\w.-]*)(?:\s|$)/;
 
 function stripCdAndEnv(raw) {
   let s = String(raw || "").trim();
   let changed = true;
   while (changed) {
     changed = false;
-    const mCd = s.match(/^cd\s+[^&;]+(?:&&|;)\s*(.*)$/);
+    const mCd = s.match(/^cd\s+[^&;\n]+(?:&&|;|\n)\s*(.*)$/s);
     if (mCd) {
       s = mCd[1].trim();
       changed = true;
       continue;
     }
-    const mEnv = s.match(/^[A-Za-z_]\w*=\S*\s+(.*)$/);
+    const mSet = s.match(/^set\s+-[euo]+(?:\s+pipefail)?\s*(?:&&|;|\n)\s*(.*)$/s);
+    if (mSet) {
+      s = mSet[1].trim();
+      changed = true;
+      continue;
+    }
+    const mExport = s.match(/^export\s+(?:[A-Za-z_]\w*=\S*\s+)*(?:[A-Za-z_]\w*=\S*)(?:\s*(?:&&|;|\n)\s*)(.*)$/s);
+    if (mExport) {
+      s = mExport[1].trim();
+      changed = true;
+      continue;
+    }
+    const mEnv = s.match(/^[A-Za-z_]\w*=\S*\s+(.*)$/s);
     if (mEnv) {
       s = mEnv[1].trim();
       changed = true;
@@ -223,9 +235,9 @@ function inspectRunChecks(args) {
     if (!raw.trim()) return allow();
     const cleaned = stripCdAndEnv(raw);
     const parts = cleaned
-      .split(/(?:&&|;)/)
+      .split(/(?:&&|;|\n)+/)
       .map((p) => stripTrailingOutputLimiter(stripCdAndEnv(p)))
-      .filter((p) => p && !/^cd(?:\s|$)/.test(p));
+      .filter((p) => p && !/^(?:cd|set\s+-[euo]+|export\s+[A-Za-z_])(?:\s|$)/.test(p));
     if (
       parts.length === 0 ||
       parts.some((p) => INSPECT_STDOUT_RE.test(p)) ||

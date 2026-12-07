@@ -3,12 +3,12 @@
 - **可读工具摘要**：填写 `toolSummary` 等任务摘要字段时使用简洁自然语言（中文会话优先简洁中文），便于折叠视图下快速识别当前步骤。
 
 ## 受分支保护自有仓库的 PR 合并原则
-- 开启分支保护的自有仓库在已获提交/推送/对齐 `main` 授权时，分支保护禁止直推 `main` 但不禁止 owner 合入 PR。
-- 实操前先回读远端分支保护细则（`gh api .../branches/main/protection`）与 PR 状态（`gh pr view`）：切分支提 PR 并等待必选 CI 全绿（`mergeStateStatus: CLEAN`）；当 `required_approving_review_count == 0` 时直接通过 `gh pr merge --merge --delete-branch`（严禁 `--admin`）合入并切回 `main` 执行 `git pull --ff-only`。仅在需要他人审批、必选检查未通过或用户要求停在待审 PR 时暂停。
+- 开启分支保护的自有仓库在已获提交/推送/对齐 `main` 授权时，分支保护禁止直推 `main` 但不禁止 owner 合入 PR；线上发版与生产部署工作流（如 `release-*`、`install-upgrade.yml`）仍遵守各自独立授权边界，不因合入 PR 连带触发。
+- 实操时切分支提 PR 并等待必选 CI 全部通过，经 `gh pr view` 确认 `mergeStateStatus: CLEAN`（同时覆盖传统分支保护与 Repository Rulesets，不再强依赖可能 404 的旧 `/branches/main/protection` 接口）后，直接执行 `gh pr merge --merge --delete-branch`（严禁 `--admin`）合入；合入后拉齐本地 `main`（`git pull --ff-only origin main`）并清理本地临时分支与隔离 `git worktree`（主工作区若有无关脏改动保持不动并如实告知）。仅在必选检查未通过、存在冲突、需他人审批（`REVIEW_REQUIRED`）或用户明确要求停在待审 PR 时暂停。
 
 ## AntiGravity 会话与 Prompt Cache 效率纪律
-- **双模型 Plan-Execute 快切与切换频率纪律**：进出 Plan Mode 会改动系统前缀并导致规划模型冷重算（`cache_hit` 从 93.7% 跌至 51%）。简单或边界明确的跟进指令，不在规划模型多轮读文件，1～2 句直接 `exit_plan_mode` 交由执行模型连续完成；复杂方案只规划一次，大改造拆小批次或外派 Codex/子代理，避免在 `>250k` 上下文反复触发 `[plan review]` 回跳。
-- **排障截图定位后硬切换，不带图滚长会话**：长会话（>150k tokens）严禁直接 `read_file` 图片，视觉检查统一委托独立 `research` 子代理返回纯文本结论。含用户排障截图的会话一旦完成根因定位，接下来需改多文件或跨仓重构时，**先输出 <=5 行纯文本交接摘要并提示新开纯文本会话（或先 `/compact`）**。
+- **双模型 Plan-Execute 快切与切换频率纪律**：进出 Plan Mode 会改动系统前缀并导致规划模型冷重算（`cache_hit` 从 93.7% 跌至 ~50%）。简单或边界明确的跟进指令，不在规划模型多轮读文件，1～2 句直接 `exit_plan_mode` 交由执行模型连续完成；复杂方案只规划一次，主会话达到 `~200k` tokens 或完成一轮里程碑即交接新开或外派 Codex/子代理，严禁在 `>=250k` 上下文反复触发 `[plan review]` 回跳或拖到 `>=300k` 触发自动压缩循环。
+- **排障截图定位后硬切换与 >=150k 零读图纪律**：`>=150k` tokens 主会话**严格零直接 `read_file` 图片**（哪怕 1～3 张预览图/截图都会拖累后续 200+ 轮多模态上下文），所有视觉核查与生成图审阅一律委托短生命周期 `research` 子代理返回纯文本结论。含用户排障截图的会话一旦完成根因定位，接下来需改多文件或跨仓重构时，**先输出 <=5 行纯文本交接摘要并提示新开纯文本会话（或先 `/compact`）**。
 - **视觉/看图子代理短生命周期隔离**：视频帧质检与所有 UI 视觉审查子代理每次只审 1～3 帧或局部切片即返回纯文本结论并结束，绝不滚成 >100k tokens 的长上下文。
 - **按里程碑收口、交接包接力与巡检施工分离**：主会话保持轻量指挥台（尽量 `<200k～220k` tokens）；完成里程碑（一轮 PR 合入、重构阶段或 Wave）或用户切入新话题时，在汇报末尾附带 **<=6 行可复制交接 Prompt**（仓库/分支/现状/下一步），用户同意即可调 `conversations` API（`CreateConversation`）原地起新会话接力，不再硬顶到 450k～500k 触发多轮自动压缩。`Daily Repo Steward` 等定时巡检会话只做巡检与拍板，多仓施工另起新会话或派 Codex。
 - **诊断输出自聚合防溢盘**：`ssh`、`python3`、`git`、`gh` 等只读诊断命令在脚本内部先聚合并截断到 `<=60` 行摘要或精简 JSON，避免刷出 `output.txt` 溢盘再多轮回读。
