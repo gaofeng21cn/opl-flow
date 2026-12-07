@@ -1,8 +1,8 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/opl-flow-logo-dark.png" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/branding/opl-flow-logo.png" />
-    <img src="assets/branding/opl-flow-logo.png" alt="OPL Flow logo" width="132" />
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/opl-flow-logo-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/branding/opl-flow-logo.webp" />
+    <img src="assets/branding/opl-flow-logo.webp" alt="OPL Flow logo" width="132" decoding="async" />
   </picture>
 </p>
 
@@ -14,9 +14,9 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/opl-flow-coordination-dark.png" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/branding/opl-flow-coordination.png" />
-    <img src="assets/branding/opl-flow-coordination.png" alt="OPL Flow 由 Router 接收目标与事件，交给 Worker 形成成果；Ledger 保存持续工作的进展，Fleet 按需提供执行支持" width="100%" />
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/opl-flow-coordination-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/branding/opl-flow-coordination.webp" />
+    <img src="assets/branding/opl-flow-coordination.webp" alt="OPL Flow 由 Router 接收目标与事件，交给 Worker 形成成果；Ledger 保存持续工作的进展，Fleet 按需提供执行支持" width="100%" decoding="async" loading="lazy" />
   </picture>
 </p>
 
