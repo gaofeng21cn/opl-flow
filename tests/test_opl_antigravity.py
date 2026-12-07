@@ -526,6 +526,42 @@ class OplAntigravityTests(unittest.TestCase):
         self.assertEqual(r5["decision"], "allow")
         self.assertEqual(r5["overwrite"]["outputMode"], "compact")
 
+        r6 = run_guard(
+            {
+                "toolCall": {
+                    "name": "mcp_agy-fast_fast_run_checks",
+                    "args": {
+                        "outputMode": "full",
+                        "commands": [
+                            {"command": "export CARGO_TARGET_DIR=/tmp/target && cargo test --workspace"},
+                            {"command": "set -euo pipefail && .venv/bin/python -m pytest -q"},
+                            {"command": "uv run ruff check ."},
+                            {"command": "make test"},
+                        ],
+                    },
+                }
+            }
+        )
+        self.assertEqual(r6["decision"], "allow")
+        self.assertEqual(r6["overwrite"]["outputMode"], "compact")
+
+        # Read-only diagnostic probes must NOT be falsely rewritten
+        for diag_cmd in (
+            "python3 - <<'PY'\nprint('ok')\nPY",
+            "gh pr view 327 --json mergeStateStatus",
+            "ssh -o BatchMode=yes host 'uname -a'",
+        ):
+            r_diag = run_guard(
+                {
+                    "toolCall": {
+                        "name": "mcp_agy-fast_fast_run_checks",
+                        "args": {"outputMode": "full", "commands": [{"command": diag_cmd}]},
+                    }
+                }
+            )
+            self.assertEqual(r_diag["decision"], "allow")
+            self.assertNotIn("overwrite", r_diag)
+
     def test_stamp_baseline_since_window_dual_model_and_mcp_drift(self) -> None:
         self._seed_agy_fast_plugin()
         cfg_dir = self.gemini_home / "config"
