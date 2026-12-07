@@ -910,7 +910,7 @@ def antigravity_doctor(
     if not agy_fast_installed:
         findings.append("Core plugin 'agy-fast' is not installed.")
         recommended_actions.append(
-            "Install agy-fast via `python3 scripts/opl_workflow.py antigravity apply --install-plugins --json` or its official installer."
+            "Install bundled agy-fast via `python3 scripts/opl_workflow.py antigravity apply --json` or use its official installer."
         )
     elif not agy_fast_enabled:
         findings.append("Core plugin 'agy-fast' is installed but disabled in config.json.")
@@ -948,7 +948,7 @@ def antigravity_doctor(
         )
     elif not codex_supervisor_installed and shutil.which("codex"):
         recommended_actions.append(
-            "Optional: install 'codex-supervisor' via `python3 scripts/opl_workflow.py antigravity apply --install-plugins --json` or `agy plugin install https://github.com/cxgit12138/codex-supervisor` for proactive role-based Codex delegation."
+            "Optional: install bundled 'codex-supervisor' via `python3 scripts/opl_workflow.py antigravity apply --json` for proactive role-based Codex delegation."
         )
 
     if impeccable_shared and not impeccable_installed:
@@ -1082,14 +1082,37 @@ def _clone_plugin_repo(
     return None
 
 
-def _install_agy_fast_plugin(gemini_home: Path) -> dict[str, Any]:
+def _enable_plugin_in_config(gemini_home: Path, plugin_id: str) -> None:
+    cfg_path = gemini_home / "config" / "config.json"
+    data = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else {}
+    if not isinstance(data, dict) or not isinstance(data.get("plugins", {}), dict):
+        raise ValueError(f"expected an object and optional plugins object in {cfg_path}")
+    plugins = data.setdefault("plugins", {})
+    entry = plugins.get(plugin_id, {})
+    if not isinstance(entry, dict):
+        raise ValueError(f"expected an object for plugin {plugin_id} in {cfg_path}")
+    entry["enabled"] = True
+    plugins[plugin_id] = entry
+    atomic_write_text(cfg_path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+
+def _install_bundled_plugin(bundled: Path, target_dir: Path) -> dict[str, Any]:
+    target_dir.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".opl-flow-", dir=target_dir.parent) as staging:
+        payload = Path(staging) / "plugin"
+        shutil.copytree(bundled, payload)
+        payload.rename(target_dir)
+    return {"status": "installed", "source": "bundled_payload", "path": str(target_dir)}
+
+
+def _install_agy_fast_plugin(gemini_home: Path, source: str) -> dict[str, Any]:
     git_bin = shutil.which("git")
     node_bin = shutil.which("node")
     if not git_bin or not node_bin:
         return {"status": "failed", "reason": "git and node are required to install agy-fast"}
     env = _non_interactive_git_env(gemini_home)
     with tempfile.TemporaryDirectory(prefix="opl-flow-agy-fast-") as tmp_dir:
-        err = _clone_plugin_repo(git_bin, "https://github.com/INK-Q/agy-fast.git", Path(tmp_dir), env)
+        err = _clone_plugin_repo(git_bin, source, Path(tmp_dir), env)
         if err:
             return err
         inst = subprocess.run(
@@ -1106,8 +1129,7 @@ def _install_agy_fast_plugin(gemini_home: Path) -> dict[str, Any]:
         return {"status": "installed", "output": inst.stdout.strip()[:400]}
 
 
-def _install_codex_supervisor_plugin(gemini_home: Path) -> dict[str, Any]:
-    """Install optional codex-supervisor plugin via non-interactive shallow clone."""
+def _install_codex_supervisor_plugin(gemini_home: Path, source: str) -> dict[str, Any]:
     git_bin = shutil.which("git")
     if not git_bin:
         return {"status": "failed", "reason": "git is required to install codex-supervisor"}
@@ -1121,7 +1143,7 @@ def _install_codex_supervisor_plugin(gemini_home: Path) -> dict[str, Any]:
             "stderr": f"target directory already exists without plugin.json: {target_dir}",
         }
     env = _non_interactive_git_env(gemini_home)
-    err = _clone_plugin_repo(git_bin, "https://github.com/cxgit12138/codex-supervisor.git", target_dir, env)
+    err = _clone_plugin_repo(git_bin, source, target_dir, env)
     if err:
         return err
     return {"status": "installed", "path": str(target_dir)}
@@ -1245,28 +1267,52 @@ def antigravity_apply(
             bpath = backup_file(target, ghome, backup_root)
             backups.append(str(bpath))
 
-    # 1. Optional owner-supported plugin installations
-    agy_fast_dir = ghome / "config" / "plugins" / "agy-fast"
-    codex_sup_dir = ghome / "config" / "plugins" / "codex-supervisor"
-    if install_plugins:
-        for pid, pdir, installer in (
-            ("agy-fast", agy_fast_dir, _install_agy_fast_plugin),
-            ("codex-supervisor", codex_sup_dir, _install_codex_supervisor_plugin),
-        ):
-            if (pdir / "plugin.json").is_file():
-                actions.append({"target": f"plugin:{pid}", "action": "unchanged", "path": str(pdir)})
-            elif dry_run:
-                actions.append({"target": f"plugin:{pid}", "action": "would_install", "path": str(pdir)})
-            else:
-                res = installer(ghome)
-                actions.append({"target": f"plugin:{pid}", "action": res["status"], "detail": res})
+    # 1. Materialize bundled plugins. Upstream installers are an explicit fallback.
+    upstream_installers = {
+        "agy-fast": _install_agy_fast_plugin,
+        "codex-supervisor": _install_codex_supervisor_plugin,
+    }
+    planned_plugins: set[str] = set()
+    for plugin in manifest["plugins"]:
+        pid = plugin["id"]
+        pdir = ghome / "config" / "plugins" / pid
+        bundled_path = plugin.get("bundled_path")
+        bundled = base / bundled_path if bundled_path else None
+        if bundled is not None and not (bundled / "plugin.json").is_file():
+            bundled = None
+        installer = upstream_installers.get(pid) if install_plugins and plugin.get("source") else None
+        if bundled is None and installer is None:
+            continue
+
+        entry = {"target": f"plugin:{pid}", "path": str(pdir)}
+        if (pdir / "plugin.json").is_file():
+            actions.append({**entry, "action": "unchanged"})
+        elif pdir.exists() or pdir.is_symlink():
+            actions.append({**entry, "action": "failed", "detail": "Plugin directory exists without plugin.json."})
+        elif dry_run:
+            planned_plugins.add(pid)
+            actions.append({**entry, "action": "would_install", "source": "bundled_payload" if bundled else "upstream"})
+        else:
+            try:
+                config = ghome / "config" / "config.json"
+                if str(backup_root / "config" / "config.json") not in backups:
+                    maybe_backup(config)
+                if bundled is not None:
+                    res = _install_bundled_plugin(bundled, pdir)
+                else:
+                    res = installer(ghome, plugin["source"])
+                if res["status"] == "installed":
+                    _enable_plugin_in_config(ghome, pid)
+            except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                res = {"status": "failed", "reason": str(exc)}
+            actions.append({**entry, "action": res["status"], "detail": res})
 
     # 2. Rules (GEMINI.md + agy-fast AGENTS.local.md when plugin installed)
     for rule in manifest["rules"]:
         req_plugin = rule.get("requires_plugin")
         if req_plugin:
             plugin_present = (ghome / "config" / "plugins" / req_plugin / "plugin.json").is_file()
-            if not plugin_present and not (dry_run and install_plugins and req_plugin == "agy-fast"):
+            if not plugin_present and req_plugin not in planned_plugins:
                 actions.append(
                     {
                         "target": f"rule:{rule['id']}",
@@ -1512,7 +1558,7 @@ def add_antigravity_subparser(subparsers: Any) -> None:
     app.add_argument("--gemini-home", type=Path)
     app.add_argument("--agents-home", type=Path)
     app.add_argument("--dry-run", action="store_true")
-    app.add_argument("--install-plugins", action="store_true")
+    app.add_argument("--install-plugins", action="store_true", help="allow upstream downloads when a bundled plugin is unavailable")
     app.add_argument("--with-pretool-guard", action="store_true")
     app.add_argument("--with-weekly-audit", action="store_true")
     app.add_argument("--tz", dest="cron_tz")

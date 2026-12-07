@@ -63,9 +63,9 @@ The machine-readable AntiGravity baseline lives in `templates/antigravity/`:
 - `templates/antigravity/agy-pretool-guard.mjs` — optional deterministic `PreToolUse`
   guard installed with `--with-pretool-guard` to block non-interactive hangs and
   enforce `compact` mode on pass/fail build/test/typecheck `run_checks` calls.
-- `templates/antigravity/swarm-code-worker-brief.md` — bundled progressive-disclosure
+- `templates/antigravity/skills/swarm-code-worker-brief/SKILL.md` — bundled progressive-disclosure
   Skill materialized into `~/.gemini/config/skills/swarm-code-worker-brief/SKILL.md`.
-- `templates/antigravity/opl-flow-dual-carrier.md` — bundled progressive-disclosure
+- `templates/antigravity/skills/opl-flow-dual-carrier/SKILL.md` — bundled progressive-disclosure
   Skill materialized into `~/.gemini/config/skills/opl-flow-dual-carrier/SKILL.md` for
   unified Codex + AntiGravity + OPL DSH Ledger coordination (`--bridge auto`,
   `opl-flow sessions`, `--executor`, `--session`), `local-antigravity` / `local-dsh`
@@ -98,8 +98,8 @@ unmarked headings):
 python3 scripts/opl_workflow.py antigravity apply --json
 ```
 
-Install the recommended `agy-fast` plugin through its official owner installer
-when absent, then materialize overrides and skills:
+Apply installs missing `agy-fast` and `codex-supervisor` from the Package.
+To allow upstream downloads for plugins whose bundled payload is unavailable:
 
 ```bash
 python3 scripts/opl_workflow.py antigravity apply --install-plugins --json

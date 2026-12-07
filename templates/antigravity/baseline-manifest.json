@@ -33,6 +33,7 @@
       "id": "agy-fast",
       "role": "core_latency_and_batching",
       "source": "https://github.com/INK-Q/agy-fast",
+      "bundled_path": "assets/antigravity-plugins/agy-fast",
       "install_command": "git clone --depth 1 https://github.com/INK-Q/agy-fast.git <tmp> && node <tmp>/scripts/install.mjs install",
       "doctor_script_rel": "config/plugins/agy-fast/scripts/install.mjs",
       "benchmark_script_rel": "config/plugins/agy-fast/dist/benchmark.mjs",
@@ -49,10 +50,12 @@
       "id": "codex-supervisor",
       "role": "proactive_codex_delegation_and_supervision",
       "source": "https://github.com/cxgit12138/codex-supervisor",
+      "bundled_path": "assets/antigravity-plugins/codex-supervisor",
       "install_command": "git clone --depth 1 https://github.com/cxgit12138/codex-supervisor.git ~/.gemini/config/plugins/codex-supervisor",
       "cli_install_command": "agy plugin install https://github.com/cxgit12138/codex-supervisor",
       "ctl_script_rel": "config/plugins/codex-supervisor/skills/codex-supervisor/scripts/codex-ctl.mjs",
       "daemon_script_rel": "config/plugins/codex-supervisor/skills/codex-supervisor/scripts/bridge-daemon.mjs",
+      "default_enabled": true,
       "required": false
     }
   ],
@@ -60,28 +63,28 @@
     {
       "id": "swarm-code-worker-brief",
       "source": "bundled_template",
-      "template_path": "templates/antigravity/swarm-code-worker-brief.md",
+      "template_path": "templates/antigravity/skills/swarm-code-worker-brief/SKILL.md",
       "target_rel": "config/skills/swarm-code-worker-brief/SKILL.md",
       "required": true
     },
     {
       "id": "third-party-audit-triage",
       "source": "bundled_template",
-      "template_path": "templates/antigravity/third-party-audit-triage.md",
+      "template_path": "templates/antigravity/skills/third-party-audit-triage/SKILL.md",
       "target_rel": "config/skills/third-party-audit-triage/SKILL.md",
       "required": true
     },
     {
       "id": "project-vision-and-gap-review",
       "source": "bundled_template",
-      "template_path": "templates/antigravity/project-vision-and-gap-review.md",
+      "template_path": "templates/antigravity/skills/project-vision-and-gap-review/SKILL.md",
       "target_rel": "config/skills/project-vision-and-gap-review/SKILL.md",
       "required": true
     },
     {
       "id": "opl-flow-dual-carrier",
       "source": "bundled_template",
-      "template_path": "templates/antigravity/opl-flow-dual-carrier.md",
+      "template_path": "templates/antigravity/skills/opl-flow-dual-carrier/SKILL.md",
       "target_rel": "config/skills/opl-flow-dual-carrier/SKILL.md",
       "required": true
     },

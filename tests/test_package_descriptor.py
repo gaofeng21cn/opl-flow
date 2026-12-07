@@ -43,17 +43,32 @@ class PackageDescriptorTests(unittest.TestCase):
         self.assertEqual(self.manifest["distribution"]["oci"].rsplit("/", 1)[-1], identity["id"])
         self.assertTrue(repository_file(identity["icon"]).is_file())
 
-    def test_profile_and_three_router_skills_are_deliverable(self) -> None:
+    def test_profile_and_dual_engine_skills_are_deliverable(self) -> None:
         skills = self.manifest["provides"]["skills"]
-        self.assertCountEqual([skill["id"] for skill in skills], ["opl-flow", "software-development", "manage-codex-tasks"])
-        for skill in skills:
-            self.assertEqual(skill["exposure"], "default")
-            self.assertTrue((repository_file(skill["path"]) / "SKILL.md").is_file())
+        default_skills = [skill["id"] for skill in skills if skill["exposure"] == "default"]
+        self.assertCountEqual(default_skills, ["opl-flow", "software-development", "manage-codex-tasks"])
+        bundled = {skill["id"]: skill for skill in skills if skill["exposure"] == "opt_in"}
+        self.assertTrue({
+            "opl-flow-dual-carrier", "swarm-code-worker-brief",
+            "project-vision-and-gap-review", "third-party-audit-triage",
+        }.issubset(bundled))
 
         profile = load_json(REPO_ROOT / "profile" / "manifest.json")
-        paths = [profile["runtime_profile"]["path"], profile["authoring_source"]["path"],
-                 *(module["path"] for module in profile["modules"])]
+        paths = [
+            profile["runtime_profile"]["path"],
+            profile["antigravity_profile"]["path"],
+            profile["antigravity_baseline_manifest"],
+            profile["authoring_source"]["path"],
+            *(module["path"] for module in profile["modules"]),
+        ]
         self.assertTrue(all(repository_file(item).is_file() for item in paths))
+        agy = load_json(repository_file(profile["antigravity_baseline_manifest"]))
+        for skill in agy["skills"]:
+            if skill["source"] == "bundled_template":
+                entry = bundled[skill["id"]]
+                self.assertEqual(repository_file(entry["path"]) / "SKILL.md", repository_file(skill["template_path"]))
+        for skill in skills:
+            self.assertTrue((repository_file(skill["path"]) / "SKILL.md").is_file())
         self.assertTrue((REPO_ROOT / "contracts" / self.policy["$schema"]).is_file())
 
     def test_descriptor_does_not_recreate_private_lifecycle_authority(self) -> None:

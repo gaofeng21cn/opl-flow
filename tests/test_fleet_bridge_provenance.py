@@ -91,7 +91,9 @@ class FleetBridgeProvenanceAndLiveProbeTests(unittest.TestCase):
                 instance_pointer_path=pointer_path,
                 routes_path=routes_path,
                 state_root=state_root,
-            ), mock.patch.object(fleet_common, "CONFIG_PATH", Path(tmp) / "node.json"):
+            ), mock.patch.object(fleet_common, "CONFIG_PATH", Path(tmp) / "node.json"), mock.patch.object(
+                fleet_common, "CONTROL_ROOT", fleet_common.CONTROL_ROOT
+            ):
                 fleet_common.configure_instance(str(root))
                 orig_guard = fleet_dispatch.controller_guard
                 fleet_dispatch.controller_guard = lambda: "mac-mini"

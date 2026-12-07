@@ -28,6 +28,12 @@
   - Tier 1（核心平台仓）：以端到端行为测试和向前兼容 Schema 校验为主，跨仓解耦遵循“先改消费端、后删生产端”，禁止源码字面量锁、缺席门禁、补丁号锁与物理行数预算。
   - Tier 2（领域/个人/P2 仓与 `app/*` 小工具）：默认零 `contracts/*.json`、零收据回执、零 `authority_handlers` 审批壳、单轻量 CI、`AGENTS.md <= 2 KB`；优先保持本地 CLI/MCP/Skill 或轻量原生分发，不强制纳入重型 Package 白名单与日更目录投影。
 
+## 双引擎协同与受托执行回执
+
+- 由 Antigravity `codex-supervisor` 或 `opl-flow` Router 带明确文件边界与验收命令委派时，只改 Brief 授权清单内的文件，禁增外挂 `preflight` / `guard` 脚本，禁越界改写未授权的前端视觉 UI。
+- 跑通指定验收命令后，仅向主控回报 `git diff --stat` 与实测摘要。
+- 遇产品意图或交互歧义，立即暂停相关改动并回报主控拍板。
+
 ## 按需入口
 
 普通小改直接完成。按实际能力选择 Skill，只读相关模式；链接、扩展名或宽泛关键词不构成调用理由，缺失可选指南不阻塞已知路径。
@@ -37,8 +43,8 @@
 | 多步开发、架构、文档、评审、CI/PR 或交付 | `$software-development`；先跑通最小可交差主链路再演进结构，真实发布、部署、迁移或破坏性边界再加载 `production-change`。 |
 | 多 Codex 任务、worktree 集成、恢复或负责人迁移 | `$manage-codex-tasks`。Git 写任务优先独立 worktree，负责登记、按授权吸收和清理。 |
 | 本机规则、模型工作流优化与 Flow 同步 | `$opl-flow` 的 `tune`；先验证本机，再于同一任务同步通用部分至 Flow 主线；已登记 Fleet 时核对旗舰并记录投影。 |
-| 网页与前端任务 | 必须先调用 `$modern-web-guidance`；涉及界面设计、评审、HTML/CSS 或客户端 JavaScript 时，按任务检索或扫描相关指南，并结合现有设计、浏览器支持与实测判断。 |
-| 界面设计、重设计、体验审查或视觉打磨 | 按需使用 `$impeccable`，选择 critique、audit、polish、adapt 等对应指引，结合已有产品与设计规范；渲染和交互验收使用对应前端或原生工具。 |
+| 网页与前端任务 | 已安装 `$modern-web-guidance` 时先按任务加载指南，结合现有设计、浏览器支持与实测判断。缺失可选指南时继续。 |
+| 界面设计、重设计、体验审查或视觉打磨 | 按需用 `$gemini-frontend-design` 进行网页设计与实现，用 `$impeccable` 进行界面审查和打磨，结合已有设计规范并实测渲染和交互。 |
 | Flow 安装、能力基线或 Fleet | `$opl-flow` 对应入口；安装与生效通过 Framework 和实际 carrier 回读，保留用户定制。 |
 | 任务档案、活跃目标或历史清理 | `$opl-flow` 的 `references/ledger-human-archive.md`：Obsidian＋Bases 保存全量，Linear 投影活跃目标，一项独立成果对应一条记录。 |
 
@@ -46,6 +52,7 @@
 
 - 独立查询可并行，依赖、共享写入和外部副作用按序执行。子代理遵守宿主委派权限，只用于写集明确、可独立验收且有实际收益的切片，父任务负责整合。
 - Shell 优先 `rtk`，精确原文、结构化输出或未支持命令用原生命令；代码检索优先使用 `rg`。浏览器优先专用 connector/API/CLI；现有会话用 Chrome，一次性网页用内置 Browser，重复回归用 Playwright，CLI/远程/Electron 用 agent-browser，原生桌面界面默认用 agent-desktop，画布或无可访问元素的视觉交互用 Computer Use；互联网调研用 agent-reach，官方文档优先专用入口。
+- 用 `officecli` 修改用户原有 `.docx`、`.xlsx`、`.pptx` 前，先在临时副本或备份上验证。日常数字版 PDF、Office、网页优先用本地 `xberg` 或 `officecli view` 等轻量工具。复杂双栏论文、密集公式和中日韩扫描件交给远端 `mineru-open-api`，客户端免装数 GB 解析包。
 - 可迁移的重型构建/全量测试（>30s，干净分支）、`x86_64` Docker、CUDA/GPU 或 Android 模拟器负载，优先通过 `opl-remote-compute` MCP（`remote_repo_run(host="auto", ...)` / `remote_exec(host="auto", ...)`）或 `opl-fleet run` 按 4 类偏好桶（`general` 通用后台/x86 容器、`linux` 重型 Linux/WSL、`gpu` GPU 计算、`apple-gui` macOS GUI/Tart）与硬件硬过滤（`--requires`）自动选机投递；无在线节点时用 `--fallback-local` 零阻塞回落本机（或按需 `allow_wake`），轻量检查（<10s）、未推送脏改动试跑与 Apple/Xcode/UI 留在本机，不在规则中硬编码主机名。
 - macOS 自动化独立启动系统 Chrome 时，优先使用已带防克隆参数的托管入口；直接启动时加入 `--disable-features=MacAppCodeSignClone`，合并已有同名参数，并在结束时正常关闭浏览器。
 - 配置按字段读取，凭据仅核对存在性和来源，不回显秘密。写入前确认精确目标和当前状态，保留无关改动及恢复路径；外部写入结果未知时先只读核对再重试，工具失败按已观察到的断点选择替代路径。
