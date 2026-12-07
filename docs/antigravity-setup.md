@@ -8,11 +8,12 @@ environment (`~/.gemini/`) using the reusable templates in
 
 | Layer | Target | Policy |
 | --- | --- | --- |
-| Global hygiene rules | `~/.gemini/GEMINI.md` | Managed marker block (`OPL_FLOW_AGY_BASELINE`), covering progress/cache hygiene, screenshot-to-coding handoff, milestone compaction, proactive role-based Codex Supervisor delegation (keeping UI frontend, docs, planning, and user interaction strictly in AntiGravity), and stall pullback; backs up and preserves all user rules outside markers; never overwrites overlapping unmarked sections. |
-| `agy-fast` empirical overrides | `~/.gemini/config/plugins/agy-fast/rules/AGENTS.local.md` | Applied when `agy-fast` is installed; enforces `apply_edits` <=5-file batches with fresh reads, routing `git`/`rg` probes to `batch_search`, `run_checks` `compact` default, bounded `gh`/`git`/`python3` stdout, and shared state-file concurrency guards. |
+| Global hygiene rules | `~/.gemini/GEMINI.md` | Managed marker block (`OPL_FLOW_AGY_BASELINE`), covering progress/cache hygiene, screenshot-to-coding handoff (`>=150k` strict zero direct image reads), `~200k` milestone compaction, `mergeStateStatus: CLEAN` PR flow, proactive role-based Codex Supervisor delegation (keeping UI frontend, docs, planning, and user interaction strictly in AntiGravity), and stall pullback; backs up and preserves all user rules outside markers; never overwrites overlapping unmarked sections. |
+| `agy-fast` empirical overrides | `~/.gemini/config/plugins/agy-fast/rules/AGENTS.local.md` | Applied when `agy-fast` is installed (recommended `v0.3.4+` with `notify` updates and CWD write boundaries); enforces `apply_edits` <=5-file batches with fresh reads, routing `git`/`rg` probes to `batch_search`, `run_checks` strictly for `>=2` checks defaulting to `compact` (single commands on `run_command`), bounded `<=60`-line `gh`/`git`/`python3`/`ssh` stdout, and shared state-file concurrency guards. |
+| Optional PreToolUse guard | `~/.gemini/config/scripts/agy-pretool-guard.mjs` + `config/hooks.json` | Enabled with `--with-pretool-guard`; fast fail-open (<15ms) deterministic guard blocking interactive terminal traps (`brew update`, `--cask` without `HOMEBREW_ASK=0`, `gh pr merge --admin`, interactive `sudo`) and auto-rewriting `run_checks` `outputMode: "full"` to `"compact"` for standard build/test/lint/typecheck commands (including `set -eu` / `export` prefixes). |
 | Progressive-disclosure Skills | `~/.gemini/config/skills/{swarm-code-worker-brief,third-party-audit-triage,project-vision-and-gap-review,opl-flow-dual-carrier}/SKILL.md` + optional `impeccable` symlink | Materializes bundled workflow & dual-carrier Skills and links `~/.agents/skills/impeccable` when present; flags duplicate `modern-web-guidance` only inside `~/.gemini/config/skills/` if the official plugin is enabled (never flagging or removing cross-harness shared skills in `~/.agents/skills/`). |
 | Core & optional plugins (opt-in install) | `agy-fast` (required) + optional `codex-supervisor` & `modern-web-guidance-plugin` | `agy-fast` and `codex-supervisor` (used proactively for pure non-UI code implementation, test loops, and mechanical deployment operations; also installable via `agy plugin install https://github.com/cxgit12138/codex-supervisor`) are installed only when `--install-plugins` is explicitly passed. |
-| Weekly read-only audit (opt-in) | `~/.gemini/config/sidecars/weekly-agy-env-audit/sidecar.json` | Created only with `--with-weekly-audit`; strict read-only permissions, never auto-enabled. |
+| Weekly read-only audit & optimization anchor (opt-in) | `~/.gemini/config/sidecars/weekly-agy-env-audit/sidecar.json` + `~/.gemini/config/agy-workflow-baseline.json` | Created only with `--with-weekly-audit`; strict read-only permissions, never auto-enabled. Anchors telemetry via `--since-last-optimization` (falling back to `--days 7`), delegates historical session archiving/pruning to a unified restorable archive (e.g., `agent-session-vault` rather than ad-hoc per-client tarballs or deletion), and feeds sanitized improvements back into `opl-flow`. |
 
 ## Commands
 
@@ -23,11 +24,11 @@ python3 scripts/opl_workflow.py antigravity doctor --json
 # 2. Preview safe template updates without writing files
 python3 scripts/opl_workflow.py antigravity apply --dry-run --json
 
-# 3. Apply templates, overrides, and bundled Swarm brief Skill (with automatic backup)
-python3 scripts/opl_workflow.py antigravity apply --json
+# 3. Apply templates, overrides, PreToolUse guard, and bundled Skills (with automatic backup)
+python3 scripts/opl_workflow.py antigravity apply --with-pretool-guard --json
 
-# 4. Full new-machine setup including agy-fast plugin install and opt-in weekly audit
-python3 scripts/opl_workflow.py antigravity apply --install-plugins --with-weekly-audit --tz Asia/Shanghai --json
+# 4. Full new-machine setup including agy-fast plugin install, PreToolUse guard, and opt-in weekly audit
+python3 scripts/opl_workflow.py antigravity apply --install-plugins --with-pretool-guard --with-weekly-audit --tz Asia/Shanghai --json
 ```
 
 Start a new AntiGravity session after applying changes so updated global rules

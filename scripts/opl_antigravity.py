@@ -1155,7 +1155,9 @@ def _build_weekly_audit_sidecar(
         "4. `gh release list -R INK-Q/agy-fast --limit 5`\n"
         f"5. Read `{gemini_md}`, `{config_json}`, `{mcp_config_json}`, `{baseline_json}`, and `{agy_local}` (if present) to verify rule budgets (<24KB) and active plugins.\n"
         "6. Search the web for recent official Google Antigravity and agy-fast updates, filtering out outdated hacks.\n"
-        "Output a concise scorecard and at most 3-5 prioritized proposals (keep / tune / remove / upstream) awaiting user approval."
+        "Output a concise scorecard and at most 3-5 prioritized proposals (keep / tune / remove / upstream) awaiting user approval. "
+        "Keep any historical session cleanup proposal routed through a unified restorable archive (e.g., agent-session-vault, never ad-hoc per-client tarballs or deletion), "
+        f"and upon approval synchronize sanitized general workflow improvements back to opl-flow before refreshing `{baseline_json}`."
     )
     return {
         "builtin": "schedule",

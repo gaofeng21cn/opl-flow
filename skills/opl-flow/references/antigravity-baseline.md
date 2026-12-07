@@ -22,19 +22,17 @@ AntiGravity imposes concrete runtime budgets and isolation boundaries:
 3. **Prompt Cache and multimodal hygiene**:
    - Avoid unnecessary Plan Mode toggling inside implementation loops (changing
      the system prefix is a primary Prompt Cache miss driver).
-   - Keep visual inspections out of long (>150k token) coding sessions by
-     delegating image reads to `research` subagents; after diagnosing a
-     user-pasted troubleshooting screenshot, output a <=5-line text handoff and
-     prompt for a fresh pure-text session (or `/compact`) before multi-file coding.
-   - Recommend `/compact` or a fresh session at major milestones (and offload
-     pure non-UI execution slices to Codex) to keep the main session `<200k`
-     tokens and prevent repeated auto-compactions.
-4. **Swarm worker isolation**: AntiGravity does not mount MCP servers,
+   - Keep visual inspections strictly out of `>=150k`-token main sessions (zero direct `read_file` on images) by delegating to short-lived `research` subagents; after diagnosing a user-pasted troubleshooting screenshot, output a <=5-line text handoff and prompt for a fresh pure-text session (or `/compact`) before multi-file coding.
+   - Recommend `/compact` or a fresh session at major milestones (and offload pure non-UI execution slices to Codex) to keep the main session `<200k` tokens and prevent repeated auto-compactions.
+4. **Unified session archival & baseline backflow**:
+   - Never delete historical sessions blindly or spin up ad-hoc per-client backup tarballs; route archival, deep verification, staging restore, and cold pruning through a unified restorable multi-client session archive (such as `agent-session-vault` backed by deduplicated `restic` snapshots and periodic deterministic scheduling).
+   - After approved weekly optimizations pass verification, synchronize sanitized, machine-agnostic rule, guard, and documentation improvements back to `opl-flow` and stamp `~/.gemini/config/agy-workflow-baseline.json` so all machines benefit on the next `apply`.
+5. **Swarm worker isolation**: AntiGravity does not mount MCP servers,
    `user_rules`, or `SessionStart` snapshots into Swarm workers. Coordinator
    briefs for coding/audit workers must include owned paths, explicit
    `agy-fast --cli` syntax (`--text`/`--regex`/`--glob`/`--git`, `outline`,
    `edit --best-effort --stdin`, `check --compact`), and acceptance commands.
-5. **Proactive role-based Codex Supervisor delegation & stall-pullback discipline**:
+6. **Proactive role-based Codex Supervisor delegation & stall-pullback discipline**:
    AntiGravity may proactively delegate well-bounded pure non-UI code
    implementation, test/fix loops, local/remote terminal operations, and
    deployments to `codex-supervisor` without waiting for explicit user opt-in.
@@ -42,7 +40,7 @@ AntiGravity imposes concrete runtime budgets and isolation boundaries:
    tradeoffs, docs/PRD/README/reports, interaction logic, **UI visual design and
    frontend UI code implementation/polish**, and final user-facing reporting in
    AntiGravity. Pass multi-line or Chinese prompts via `--prompt-file`, rely on
-   reactive `wait` + `[Codex Supervisor]` hook reminders instead of polling
+   reactive `wait` (`--timeout 0` unlimited wait) + `[Codex Supervisor]` hook reminders instead of polling
    `status` in a loop, and if progress slows markedly or stalls, send one
    concise `steer` if recoverable or `interrupt` and pull the work back into
    AntiGravity rather than waiting passively.
@@ -59,8 +57,12 @@ The machine-readable AntiGravity baseline lives in `templates/antigravity/`:
 - `templates/antigravity/agy-fast-AGENTS.local.md` — empirically tuned
   `agy-fast` local overrides (`apply_edits` <=5 files + fresh read before
   large/compacted edits, routing read-only `git`/`rg` probes to `batch_search`,
-  single commands on native `run_command`, bounded `gh`/`git`/`python3` stdout,
-  and shared state-file concurrency guards).
+  `run_checks` strictly for `>=2` checks with `compact` default, single commands on
+  `run_command`, `<=60`-line bounded `gh`/`git`/`python3`/`ssh` stdout, and shared
+  state-file concurrency guards).
+- `templates/antigravity/agy-pretool-guard.mjs` — optional deterministic `PreToolUse`
+  guard installed with `--with-pretool-guard` to block non-interactive hangs and
+  enforce `compact` mode on pass/fail build/test/typecheck `run_checks` calls.
 - `templates/antigravity/swarm-code-worker-brief.md` — bundled progressive-disclosure
   Skill materialized into `~/.gemini/config/skills/swarm-code-worker-brief/SKILL.md`.
 - `templates/antigravity/opl-flow-dual-carrier.md` — bundled progressive-disclosure
