@@ -107,7 +107,7 @@ def node_features(
     features = {
         str(item)
         for item in policy.get("labels", [])
-        if str(item) not in LIVE_ONLY_POLICY_FEATURES
+        if str(item) not in LIVE_ONLY_POLICY_FEATURES and item != "docker"
     }
     for key in ("kind", "architecture"):
         if execution.get(key):
@@ -121,7 +121,10 @@ def node_features(
         if detail.get("ready") or detail.get("online") or detail.get("installed"):
             features.add(str(capability))
     for tool, detail in (inventory.get("software") or {}).items():
-        if detail.get("present"):
+        if tool == "docker":
+            if detail.get("present") is True and detail.get("daemon_ready") is not False:
+                features.add(tool)
+        elif detail.get("present"):
             features.add(str(tool))
     virtualization = (inventory.get("capabilities") or {}).get("virtualization") or {}
     android_emu = (inventory.get("capabilities") or {}).get("android_emulator") or {}

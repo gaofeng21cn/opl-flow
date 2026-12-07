@@ -2968,6 +2968,57 @@ class CodexFleetTests(unittest.TestCase):
         self.assertTrue(result["inventory_fresh"])
         self.assertEqual(result["inventory_age_seconds"], 5)
 
+    def test_docker_feature_uses_daemon_readiness_with_legacy_fallback(self) -> None:
+        for detail, expected in (
+            ({"present": True}, True),
+            ({"present": False}, False),
+            ({"present": True, "daemon_ready": True}, True),
+            ({"present": True, "daemon_ready": False}, False),
+            ({"present": False, "daemon_ready": True}, False),
+        ):
+            with self.subTest(detail=detail):
+                entry = {
+                    "policy": {"labels": ["docker"]},
+                    "inventory": {"software": {"docker": detail}},
+                }
+                self.assertEqual("docker" in fleet.node_features(entry), expected)
+
+    def test_doctor_reports_docker_and_l0_warnings(self) -> None:
+        node_id = "fictional-node"
+        unavailable = {"present": True, "daemon_ready": False, "daemon_state": "unreachable"}
+        daemon_warning = {"code": "docker_daemon_unreachable", "daemon_state": "unreachable"}
+        missing = ["fd", "ffmpeg"]
+        l0_warning = {"code": "l0_cli_missing", "missing": missing}
+        scenarios = (
+            ({}, {}, {**unavailable, "daemon_state": "timeout"}, [l0_warning, {"code": "docker_daemon_timeout"}]),
+            ({"labels": ["docker"]}, {}, unavailable, [l0_warning, daemon_warning]),
+            ({"required_features": ["docker"]}, {}, unavailable, [l0_warning, daemon_warning]),
+            ({}, {"runner": {"node_id": node_id, "required_features": ["docker"]}}, unavailable, [l0_warning, daemon_warning]),
+            ({}, {"runner": {"node_id": "other-node", "required_features": ["docker"]}}, unavailable, [l0_warning]),
+            ({"labels": ["docker"]}, {}, {"present": True}, []),
+        )
+        for policy, bindings, docker, expected in scenarios:
+            with (
+                self.subTest(policy=policy, bindings=bindings, docker=docker),
+                tempfile.TemporaryDirectory() as temp_dir,
+                patch_fleet("manifest", return_value={"inventory": {"max_age_hours": 36}}),
+                patch_fleet("node_registry", return_value={"runner_bindings": bindings}),
+                patch_fleet("tailscale_online", return_value=None),
+                patch_fleet("work_volume_status", return_value={"ready": True}),
+            ):
+                snapshot = dispatchable_inventory(node_id)
+                snapshot["software"]["docker"] = docker
+                if expected:
+                    snapshot["baseline"]["l0_cli"] = {"ready": False, "missing": missing}
+                result = fleet.doctor_result(
+                    node_id,
+                    catalog={"nodes": [{"node_id": node_id, "policy": policy, "inventory": snapshot}]},
+                    routes={},
+                    state_root=Path(temp_dir),
+                )
+                self.assertCountEqual(result["warnings"], expected)
+                self.assertEqual("docker" in result["features"], "daemon_ready" not in docker)
+
     def test_doctor_classifies_on_demand_unreachable_separately(self) -> None:
         node_id = "fictional-node"
         catalog = {
