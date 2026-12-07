@@ -2037,8 +2037,11 @@ function failAllPendingAndWaiters(reason) {
 }
 
 async function startCodexProcess() {
-  logDaemon(`Starting codex app-server: ${codexBin}`);
-  codexProc = spawn(codexBin, ["app-server", "--stdio"], {
+  const codexArgs = process.env.CODEX_SUPERVISOR_USE_MEMORIES === "1"
+    ? ["app-server", "--stdio"]
+    : ["-c", "memories.use_memories=false", "-c", "memories.generate_memories=false", "app-server", "--stdio"];
+  logDaemon(`Starting codex app-server: ${codexBin} ${codexArgs.join(" ")}`);
+  codexProc = spawn(codexBin, codexArgs, {
     stdio: ["pipe", "pipe", "pipe"],
     windowsHide: true,
   });

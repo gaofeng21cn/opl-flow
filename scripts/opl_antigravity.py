@@ -1157,6 +1157,7 @@ def _build_weekly_audit_sidecar(
     cron_tz: str,
     schedule: str,
     display_name: str,
+    auto_optimize: bool = False,
 ) -> dict[str, Any]:
     doctor_script = gemini_home / "config/plugins/agy-fast/scripts/install.mjs"
     bench_script = gemini_home / "config/plugins/agy-fast/dist/benchmark.mjs"
@@ -1165,22 +1166,96 @@ def _build_weekly_audit_sidecar(
     mcp_config_json = gemini_home / "config/mcp_config.json"
     baseline_json = gemini_home / BASELINE_STATE_REL
     agy_rules = gemini_home / "config/plugins/agy-fast/rules/AGENTS.md"
-    prompt = (
-        "Run a strictly read-only weekly AntiGravity environment audit and community practice review. "
-        "Do NOT modify local configuration, rules, or plugins, and do NOT open GitHub issues/PRs automatically. "
-        "Measure telemetry starting from the previous workflow optimization timestamp recorded in "
-        f"`{baseline_json}` (via `--since-last-optimization`, falling back to `--days 7` when absent). "
-        "Run each read-only command as a separate run_command call (never chain with &&) so minimal allowlists match:\n"
-        f"1. `python3 {script_path} --since-last-optimization --days 7`\n"
-        f"2. `node {doctor_script} doctor`\n"
-        f"3. `node {bench_script} analyze --local --recent 40 --split-usage`\n"
-        "4. `gh release list -R INK-Q/agy-fast --limit 5`\n"
-        f"5. Read `{gemini_md}`, `{config_json}`, `{mcp_config_json}`, `{baseline_json}`, and `{agy_rules}` (if present) to verify rule budgets (<24KB) and active plugins.\n"
-        "6. Search the web for recent official Google Antigravity and agy-fast updates, filtering out outdated hacks.\n"
-        "Output a concise scorecard and at most 3-5 prioritized proposals (keep / tune / remove / upstream) awaiting user approval. "
-        "Keep any historical session cleanup proposal routed through a unified restorable archive (e.g., agent-session-vault, never ad-hoc per-client tarballs or deletion), "
-        f"and upon approval synchronize sanitized general workflow improvements back to opl-flow before refreshing `{baseline_json}`."
-    )
+    flow_repo = flow_root()
+    workflow_py = flow_repo / "scripts" / "opl_workflow.py"
+    if auto_optimize:
+        prompt = (
+            "Run the weekly AntiGravity workflow audit AND autonomously apply safe, verified optimizations on this machine, "
+            "then synchronize sanitized general improvements back to OPL Flow.\n"
+            "Run each read-only probe as a separate run_command call (never chain with &&) so allowlists match:\n"
+            f"1. `python3 {script_path} --since-last-optimization --days 7`\n"
+            f"2. `node {doctor_script} doctor`\n"
+            f"3. `node {bench_script} analyze --local --recent 40 --split-usage`\n"
+            "4. `gh release list -R INK-Q/agy-fast --limit 5`\n"
+            f"5. Read `{gemini_md}`, `{config_json}`, `{mcp_config_json}`, `{baseline_json}`, and `{agy_rules}` (if present) to verify rule budgets (<24KB) and active plugins, and search official Google Antigravity / agy-fast updates.\n"
+            "6. Back up targets before editing and apply only evidence-backed low-risk fixes locally (e.g., removing duplicate skills in `~/.gemini/config/skills`, fixing MCP drift, trimming managed baseline noise, updating bundled plugins); route any historical session cleanup through `agent-session-vault` rather than ad-hoc deletion.\n"
+            f"7. Sync reusable, sanitized general workflow improvements into `{flow_repo}` using an isolated git worktree (never commit secrets/personal paths/hosts), run `python3 scripts/verify.py core`, open a PR, wait for required CI (`mergeStateStatus: CLEAN`), merge with `gh pr merge --merge --delete-branch` (never `--admin`), pull `main`, and remove the worktree.\n"
+            f"8. Refresh the optimization anchor with `python3 {workflow_py} antigravity stamp-baseline --note \"weekly auto-optimization\"`.\n"
+            "Output a concise Chinese scorecard covering telemetry delta, local changes applied, OPL Flow PR link, and any remaining high-risk items awaiting approval."
+        )
+        access_grants = [
+            f"command(python3 {script_path})",
+            f"command(python3 {workflow_py})",
+            "command(python3 scripts/verify.py core)",
+            f"command(node {doctor_script} doctor)",
+            f"command(node {bench_script} analyze)",
+            "command(gh release list)",
+            "command(git -C)",
+            "command(git status)",
+            "command(git diff)",
+            "command(git add)",
+            "command(git commit)",
+            "command(git push)",
+            "command(git pull)",
+            "command(git worktree)",
+            "command(gh pr create)",
+            "command(gh pr checks)",
+            "command(gh pr view)",
+            "command(gh pr merge --merge --delete-branch)",
+            f"read_file({gemini_md})",
+            f"write_file({gemini_md})",
+            f"read_file({config_json})",
+            f"write_file({config_json})",
+            f"read_file({mcp_config_json})",
+            f"write_file({mcp_config_json})",
+            f"read_file({baseline_json})",
+            f"write_file({baseline_json})",
+            f"read_file({agy_rules})",
+            f"read_file({flow_repo})",
+            f"write_file({flow_repo})",
+        ]
+        description = (
+            f"Runs on '{schedule}' ({cron_tz}) to audit AntiGravity telemetry, apply safe local optimizations, "
+            "and sync sanitized improvements back to OPL Flow."
+        )
+        workspace_uris = [flow_repo.as_uri()]
+    else:
+        prompt = (
+            "Run a strictly read-only weekly AntiGravity environment audit and community practice review. "
+            "Do NOT modify local configuration, rules, or plugins, and do NOT open GitHub issues/PRs automatically. "
+            "Measure telemetry starting from the previous workflow optimization timestamp recorded in "
+            f"`{baseline_json}` (via `--since-last-optimization`, falling back to `--days 7` when absent). "
+            "Run each read-only command as a separate run_command call (never chain with &&) so minimal allowlists match:\n"
+            f"1. `python3 {script_path} --since-last-optimization --days 7`\n"
+            f"2. `node {doctor_script} doctor`\n"
+            f"3. `node {bench_script} analyze --local --recent 40 --split-usage`\n"
+            "4. `gh release list -R INK-Q/agy-fast --limit 5`\n"
+            f"5. Read `{gemini_md}`, `{config_json}`, `{mcp_config_json}`, `{baseline_json}`, and `{agy_rules}` (if present) to verify rule budgets (<24KB) and active plugins.\n"
+            "6. Search the web for recent official Google Antigravity and agy-fast updates, filtering out outdated hacks.\n"
+            "Output a concise scorecard and at most 3-5 prioritized proposals (keep / tune / remove / upstream) awaiting user approval. "
+            "Keep any historical session cleanup proposal routed through a unified restorable archive (e.g., agent-session-vault, never ad-hoc per-client tarballs or deletion), "
+            f"and upon approval synchronize sanitized general workflow improvements back to opl-flow before refreshing `{baseline_json}`."
+        )
+        access_grants = [
+            f"command(python3 {script_path})",
+            f"command(node {doctor_script} doctor)",
+            f"command(node {bench_script} analyze)",
+            "command(gh release list)",
+            f"read_file({gemini_md})",
+            f"read_file({config_json})",
+            f"read_file({mcp_config_json})",
+            f"read_file({baseline_json})",
+            f"read_file({agy_rules})",
+        ]
+        description = (
+            f"Runs on '{schedule}' ({cron_tz}) for a read-only weekly AntiGravity telemetry, "
+            "rule-budget, skill/plugin, and upstream practice digest without mutating local configs."
+        )
+        workspace_uris = []
+
+    perms: dict[str, Any] = {"access_grants": access_grants}
+    if workspace_uris:
+        perms["workspace_uris"] = workspace_uris
     return {
         "builtin": "schedule",
         "args": [
@@ -1192,23 +1267,8 @@ def _build_weekly_audit_sidecar(
         ],
         "restart_policy": "always",
         "display_name": display_name,
-        "description": (
-            f"Runs on '{schedule}' ({cron_tz}) for a read-only weekly AntiGravity telemetry, "
-            "rule-budget, skill/plugin, and upstream practice digest without mutating local configs."
-        ),
-        "agent_permissions": {
-            "access_grants": [
-                f"command(python3 {script_path})",
-                f"command(node {doctor_script} doctor)",
-                f"command(node {bench_script} analyze)",
-                "command(gh release list)",
-                f"read_file({gemini_md})",
-                f"read_file({config_json})",
-                f"read_file({mcp_config_json})",
-                f"read_file({baseline_json})",
-                f"read_file({agy_rules})",
-            ]
-        },
+        "description": description,
+        "agent_permissions": perms,
     }
 
 
@@ -1246,6 +1306,7 @@ def antigravity_apply(
     install_plugins: bool = False,
     with_pretool_guard: bool = False,
     with_weekly_audit: bool = False,
+    auto_optimize: bool = False,
     cron_tz: str | None = None,
     schedule: str | None = None,
     run_plugin_doctor: bool = True,
@@ -1444,12 +1505,13 @@ def antigravity_apply(
                 cron_tz=eff_tz,
                 schedule=eff_sched,
                 display_name=audit_cfg["display_name"],
+                auto_optimize=auto_optimize,
             ),
             ensure_ascii=False,
             indent=2,
         ) + "\n"
         if sidecar_path.is_file() and sidecar_path.read_text(encoding="utf-8") == sidecar_payload:
-            actions.append({"target": "weekly_audit:sidecar", "action": "unchanged", "path": str(sidecar_path)})
+            actions.append({"target": "weekly_audit:sidecar", "action": "unchanged", "path": str(sidecar_path), "auto_optimize": auto_optimize})
         else:
             if not dry_run:
                 maybe_backup(sidecar_path)
@@ -1459,6 +1521,7 @@ def antigravity_apply(
                     "target": "weekly_audit:sidecar",
                     "action": "create" if not sidecar_path.is_file() else "update",
                     "path": str(sidecar_path),
+                    "auto_optimize": auto_optimize,
                     "auto_enabled": False,
                     "note": "Enable manually in AntiGravity Automations dashboard (sidecar://dashboard).",
                 }
@@ -1584,6 +1647,7 @@ def add_antigravity_subparser(subparsers: Any) -> None:
     app.add_argument("--install-plugins", action="store_true", help="allow upstream downloads when a bundled plugin is unavailable")
     app.add_argument("--with-pretool-guard", action="store_true")
     app.add_argument("--with-weekly-audit", action="store_true")
+    app.add_argument("--auto-optimize", action="store_true")
     app.add_argument("--tz", dest="cron_tz")
     app.add_argument("--schedule")
     app.add_argument("--skip-plugin-doctor", action="store_true")
@@ -1615,6 +1679,7 @@ def dispatch_antigravity(args: argparse.Namespace) -> dict[str, Any]:
             install_plugins=args.install_plugins,
             with_pretool_guard=args.with_pretool_guard,
             with_weekly_audit=args.with_weekly_audit,
+            auto_optimize=args.auto_optimize,
             cron_tz=args.cron_tz,
             schedule=args.schedule,
             run_plugin_doctor=not args.skip_plugin_doctor,

@@ -51,6 +51,9 @@
 ## 工具与保护
 
 - 独立查询可并行，依赖、共享写入和外部副作用按序执行。子代理遵守宿主委派权限，只用于写集明确、可独立验收且有实际收益的切片，父任务负责整合。
+- **Code Mode 批处理与输出自聚合**：独立只读查询或多条轻量命令优先合并为单次 `exec`（如 `Promise.all`）并在脚本内部过滤/截断到 `<= 60` 行再输出，避免连续单发微命令或把未截断的大日志、整页浏览器快照直接吐回上下文；高频 git、构建与测试输出优先通过 `rtk` 降噪。
+- **禁止高频空轮询**：等待 CI、编译或后台长任务时，采用单条非交互阻塞等待或足够长间隔检查，禁止高频发送空 `write_stdin("")`、连续短 `sleep` 或空转 `wait_agent` 刷屏。
+- **长会话里程碑收口与记忆隔离**：单会话上下文达到约 `150k–200k` tokens 或完成一个独立 PR/阶段后，主动输出 `<= 6` 行交接摘要并建议新开线程，避免拖入 `250k+` 反复压缩；无头/受托 `codex exec` 或 `codex app-server` 入口默认追加 `-c memories.use_memories=false -c memories.generate_memories=false`，避免跨项目全局记忆膨胀与指令污染。
 - Shell 优先 `rtk`，精确原文、结构化输出或未支持命令用原生命令；代码检索优先使用 `rg`。浏览器优先专用 connector/API/CLI：现有会话用 Chrome，一次性网页用内置 Browser，终端/远程/Electron 自动化用 `agent-browser` CLI（不在全局常驻 `playwright` MCP）；原生桌面 GUI 自动化默认走 `cua-driver` CLI（既有依赖链路如 `wechat-mp-gui` 保留 `agent-desktop` CLI），画布或无可访问元素的视觉交互用官方 `unified-computer-use`（不在全局常驻 `opl-desktop-control` / `cua-driver` 等重型桌面 MCP）；互联网调研用 `agent-reach`，官方文档优先专用入口。
 - 跨端邮件管理优先使用 `mailx-cloud`（`mailx.medopl.com` 云端 MCP，优先原生 Streamable HTTP + OAuth 或免明文凭据的 `opl-mailx-cloud-mcp` 桥接）；仅明确操作本机 `Mail.app` 时走 `apple-mail`/`mail-triage`，不再使用已退役的 `opl-relay` / `codex-mail-workbench` 或旧桌面 `mailx-idle-bridge`。
 - 用 `officecli` 修改用户原有 `.docx`、`.xlsx`、`.pptx` 前，先在临时副本或备份上验证。日常数字版 PDF、Office、网页优先用本地 `xberg` 或 `officecli view` 等轻量工具。复杂双栏论文、密集公式和中日韩扫描件交给远端 `mineru-open-api`，客户端免装数 GB 解析包。

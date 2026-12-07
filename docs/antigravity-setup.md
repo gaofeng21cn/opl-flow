@@ -12,7 +12,7 @@ environment (`~/.gemini/`) using the reusable templates in
 | Optional PreToolUse guard | `~/.gemini/config/scripts/agy-pretool-guard.mjs` + `config/hooks.json` | Enabled with `--with-pretool-guard`; fast fail-open (<15ms) deterministic guard blocking interactive terminal traps (`brew update`, `--cask` without `HOMEBREW_ASK=0`, `gh pr merge --admin`, interactive `sudo`) and auto-rewriting `run_checks` `outputMode: "full"` to `"compact"` for standard build/test/lint/typecheck commands (including `set -eu` / `export` prefixes). |
 | Progressive-disclosure Skills | `~/.gemini/config/skills/{swarm-code-worker-brief,third-party-audit-triage,project-vision-and-gap-review,opl-flow-dual-carrier}/SKILL.md` + optional `impeccable` symlink | Materializes bundled workflow & dual-carrier Skills and links `~/.agents/skills/impeccable` when present; flags duplicate `modern-web-guidance` only inside `~/.gemini/config/skills/` if the official plugin is enabled (never flagging or removing cross-harness shared skills in `~/.agents/skills/`). |
 | Core & optional plugins (opt-in install) | `agy-fast` (required) + optional `codex-supervisor` & `modern-web-guidance-plugin` | `agy-fast` and `codex-supervisor` (used proactively for pure non-UI code implementation, test loops, and mechanical deployment operations; also installable via `agy plugin install https://github.com/cxgit12138/codex-supervisor`) are installed only when `--install-plugins` is explicitly passed. |
-| Weekly read-only audit & optimization anchor (opt-in) | `~/.gemini/config/sidecars/weekly-agy-env-audit/sidecar.json` + `~/.gemini/config/agy-workflow-baseline.json` | Created only with `--with-weekly-audit`; strict read-only permissions, never auto-enabled. Anchors telemetry via `--since-last-optimization` (falling back to `--days 7`), delegates historical session archiving/pruning to a unified restorable archive (e.g., `agent-session-vault` rather than ad-hoc per-client tarballs or deletion), and feeds sanitized improvements back into `opl-flow`. |
+| Weekly audit & optimization anchor (opt-in) | `~/.gemini/config/sidecars/weekly-agy-env-audit/sidecar.json` + `~/.gemini/config/agy-workflow-baseline.json` | Created only with `--with-weekly-audit`; read-only by default, or autonomous local apply + sanitized `opl-flow` PR sync when `--auto-optimize` is also passed. Anchors telemetry via `--since-last-optimization` (falling back to `--days 7`) and delegates historical session archiving/pruning to a unified restorable archive (e.g., `agent-session-vault`). Equivalent Codex weekly workflow audit is available via `opl_workflow.py codex doctor|apply|stamp-baseline`. |
 
 ## Commands
 
@@ -27,12 +27,14 @@ python3 scripts/opl_workflow.py antigravity apply --dry-run --json
 python3 scripts/opl_workflow.py antigravity apply --with-pretool-guard --json
 
 # 4. Full new-machine setup including agy-fast plugin install, PreToolUse guard, and opt-in weekly audit
+#    Add --auto-optimize to both commands when autonomous weekly self-optimization + opl-flow PR sync is desired
 python3 scripts/opl_workflow.py antigravity apply --install-plugins --with-pretool-guard --with-weekly-audit --tz Asia/Shanghai --json
+python3 scripts/opl_workflow.py codex apply --with-weekly-audit --tz Asia/Shanghai --json
 ```
 
 Start a new AntiGravity session after applying changes so updated global rules
 and skills are discovered cleanly. If `--with-weekly-audit` was requested,
-enable the `AntiGravity Weekly Environment Audit` automation manually from the
+enable the `AntiGravity Weekly Environment Audit` and/or `Codex Weekly Workflow Optimization` automations manually from the
 Automations dashboard (`sidecar://dashboard`).
 
 ## Unified Multi-Carrier Event Routing (`auto`: Codex + AntiGravity + OPL DSH)
