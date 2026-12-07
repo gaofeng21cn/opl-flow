@@ -776,6 +776,15 @@ def antigravity_doctor(
     agy_fast_dir = ghome / "config" / "plugins" / "agy-fast"
     agy_fast_installed = (agy_fast_dir / "plugin.json").is_file()
     agy_fast_enabled = _is_plugin_enabled(plugins_cfg, "agy-fast", agy_fast_installed)
+    agy_fast_version = _read_plugin_version(agy_fast_dir) if agy_fast_installed else None
+    agy_fast_entry = next((p for p in manifest["plugins"] if p.get("id") == "agy-fast"), {})
+    agy_fast_bundled_rel = agy_fast_entry.get("bundled_path")
+    agy_fast_bundled_version = (
+        _read_plugin_version(base / agy_fast_bundled_rel) if agy_fast_bundled_rel else None
+    )
+    iv = _parse_semver(agy_fast_version)
+    bv = _parse_semver(agy_fast_bundled_version)
+    agy_fast_outdated = bool(agy_fast_installed and iv is not None and bv is not None and iv < bv)
     agy_fast_doctor = (
         _run_agy_fast_doctor(agy_fast_dir / "scripts" / "install.mjs")
         if run_plugin_doctor and agy_fast_installed
@@ -921,6 +930,14 @@ def antigravity_doctor(
         findings.append("Retired managed agy-fast rules/AGENTS.local.md is still present (now consolidated into GEMINI.md).")
         recommended_actions.append("Run `python3 scripts/opl_workflow.py antigravity apply --json` to retire managed rules/AGENTS.local.md.")
 
+    if agy_fast_installed and agy_fast_outdated:
+        findings.append(
+            f"Core plugin 'agy-fast' is at {agy_fast_version}, behind bundled baseline {agy_fast_bundled_version}."
+        )
+        recommended_actions.append(
+            f"Run `python3 scripts/opl_workflow.py antigravity apply --json` to upgrade bundled agy-fast to {agy_fast_bundled_version}."
+        )
+
     if not rules_state["global_gemini_rules"]["present"]:
         findings.append("Global GEMINI.md baseline is missing.")
         recommended_actions.append("Run `python3 scripts/opl_workflow.py antigravity apply --json` to create GEMINI.md.")
@@ -1007,6 +1024,9 @@ def antigravity_doctor(
                 "status": "degraded" if baseline_degraded else "ready",
                 "agy_fast_installed": agy_fast_installed,
                 "agy_fast_enabled": agy_fast_enabled,
+                "agy_fast_version": agy_fast_version,
+                "agy_fast_bundled_version": agy_fast_bundled_version,
+                "agy_fast_outdated": agy_fast_outdated,
                 "agy_fast_doctor": agy_fast_doctor,
                 "rules": rules_state,
                 "swarm_code_worker_brief_installed": swarm_skill_installed,
@@ -1048,6 +1068,32 @@ def _is_plugin_enabled(plugins_cfg: dict[str, Any], plugin_id: str, installed: b
         plugin_id not in plugins_cfg
         or bool(isinstance(plugins_cfg.get(plugin_id), dict) and plugins_cfg[plugin_id].get("enabled", True))
     )
+
+
+def _read_plugin_version(plugin_dir: Path) -> str | None:
+    """Safely read the version string from plugin_dir/plugin.json."""
+    manifest_path = plugin_dir / "plugin.json"
+    if not manifest_path.is_file():
+        return None
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        ver = data.get("version") if isinstance(data, dict) else None
+        return ver.strip() if isinstance(ver, str) and ver.strip() else None
+    except Exception:
+        return None
+
+
+def _parse_semver(version: str | None) -> tuple[int, ...] | None:
+    """Parse a semver-like version string (e.g. 'v0.3.5') into an integer tuple."""
+    if not isinstance(version, str):
+        return None
+    core = version.strip().lstrip("vV").split("+", 1)[0].split("-", 1)[0]
+    if not core:
+        return None
+    parts = core.split(".")
+    if not all(part.isdigit() for part in parts):
+        return None
+    return tuple(int(part) for part in parts)
 
 
 def _non_interactive_git_env(gemini_home: Path) -> dict[str, str]:
@@ -1104,6 +1150,44 @@ def _install_bundled_plugin(bundled: Path, target_dir: Path) -> dict[str, Any]:
         shutil.copytree(bundled, payload)
         payload.rename(target_dir)
     return {"status": "installed", "source": "bundled_payload", "path": str(target_dir)}
+
+
+def _upgrade_bundled_plugin(bundled: Path, target_dir: Path, *, maybe_backup: Any = None) -> dict[str, Any]:
+    """Overlay updated bundled files onto target_dir while preserving user mcp_config.json and local state."""
+    from_version = _read_plugin_version(target_dir)
+    to_version = _read_plugin_version(bundled)
+    updated_files: list[str] = []
+    for src in sorted(p for p in bundled.rglob("*") if p.is_file()):
+        rel = src.relative_to(bundled)
+        rel_posix = rel.as_posix()
+        dst = target_dir / rel
+        if rel_posix == "mcp_config.json" and dst.is_file():
+            continue
+        src_bytes = src.read_bytes()
+        if dst.is_file() and dst.read_bytes() == src_bytes:
+            continue
+        if dst.is_file() and maybe_backup is not None:
+            maybe_backup(dst)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".opl-flow-upg-", dir=dst.parent)
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(src_bytes)
+            shutil.copymode(src, tmp_path)
+            os.replace(tmp_path, dst)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+        updated_files.append(rel_posix)
+    return {
+        "status": "upgraded",
+        "source": "bundled_payload",
+        "path": str(target_dir),
+        "from_version": from_version,
+        "to_version": to_version,
+        "updated_files": updated_files,
+    }
 
 
 def _install_agy_fast_plugin(gemini_home: Path, source: str) -> dict[str, Any]:
@@ -1346,7 +1430,29 @@ def antigravity_apply(
 
         entry = {"target": f"plugin:{pid}", "path": str(pdir)}
         if (pdir / "plugin.json").is_file():
-            actions.append({**entry, "action": "unchanged"})
+            installed_v = _read_plugin_version(pdir)
+            bundled_v = _read_plugin_version(bundled) if bundled is not None else None
+            installed_sv = _parse_semver(installed_v)
+            bundled_sv = _parse_semver(bundled_v)
+            if bundled is not None and installed_sv is not None and bundled_sv is not None and installed_sv < bundled_sv:
+                if dry_run:
+                    actions.append(
+                        {
+                            **entry,
+                            "action": "would_upgrade",
+                            "source": "bundled_payload",
+                            "from_version": installed_v,
+                            "to_version": bundled_v,
+                        }
+                    )
+                else:
+                    try:
+                        res = _upgrade_bundled_plugin(bundled, pdir, maybe_backup=maybe_backup)
+                    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                        res = {"status": "failed", "reason": str(exc)}
+                    actions.append({**entry, "action": res["status"], "detail": res})
+            else:
+                actions.append({**entry, "action": "unchanged"})
         elif pdir.exists() or pdir.is_symlink():
             actions.append({**entry, "action": "failed", "detail": "Plugin directory exists without plugin.json."})
         elif dry_run:

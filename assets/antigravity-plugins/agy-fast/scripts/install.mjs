@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
-import fsSync, { promises as fs } from "node:fs";
+import fsSync, { constants as fsConstants, promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline/promises";
@@ -17,6 +17,11 @@ const EXPECTED_MCP_TOOLS = [
   "quick_outline",
   "run_checks",
 ];
+const TOOL_PROFILES = {
+  full: ["batch_search", "apply_edits", "read_slices", "quick_outline", "run_checks"],
+  readonly: ["batch_search", "quick_outline", "read_slices"],
+  minimal: ["batch_search", "apply_edits", "run_checks"],
+};
 const SUPPORTED_MCP_CONFIG_HOSTS = [
   "mcp-only",
   "json",
@@ -30,6 +35,44 @@ const BIN_SHIM_SPECS = [
   { name: "agy-fast", relTarget: path.join("scripts", "install.mjs") },
   { name: "agy-fast-mcp", relTarget: path.join("dist", "mcp-server.mjs") },
 ];
+const SPILL_FILENAME_RE = /^spill-\d+-[a-z0-9_-]+-[0-9a-f]+\.txt$/;
+const SPILL_TTL_MS = 24 * 60 * 60 * 1000;
+const SPILL_SCAN_MAX_ENTRIES = 200;
+const SPILL_CONFIG_MAX_BYTES = 64 * 1024;
+const SPILL_DISABLED_VALUES = new Set(["0", "off", "false", "no"]);
+const SPILL_ENABLED_VALUES = new Set(["1", "on", "true", "yes"]);
+const STAGING_DIR_RE = /^staging-\d+-\d+$/;
+const DEFAULT_REPO_URL = "https://github.com/INK-Q/agy-fast.git";
+const DEFAULT_CHECK_INTERVAL_HOURS = 4;
+const CONTROL_CHAR_RE = /[\0\r\n]/;
+const REPO_RESET_TOKENS = new Set(["default", "none", "clear", "reset"]);
+const VALID_LOCAL_RULE_TRIGGERS = new Set([
+  "always_on",
+  "model_decision",
+  "glob",
+  "manual",
+]);
+const CONFIG_PREFERENCE_KEYS = [
+  "autoUpdate",
+  "checkIntervalHours",
+  "channel",
+  "repoUrl",
+  "editsFormat",
+  "toolLoading",
+  "toolProfile",
+  "spill",
+];
+const KNOWN_COMMANDS = new Set([
+  "install",
+  "update",
+  "config",
+  "mcp-config",
+  "swarm-brief",
+  "uninstall",
+  "status",
+  "doctor",
+]);
+let configWriteSeq = 0;
 
 const RUNTIME_FILES = [
   "plugin.json",
@@ -52,6 +95,8 @@ const OPTIONAL_DOC_FILES = [
   "assets/architecture-dark.svg",
   "assets/architecture-zh-light.svg",
   "assets/architecture-zh-dark.svg",
+  "assets/sponsor-qoder-light.svg",
+  "assets/sponsor-qoder-dark.svg",
   "README.md",
   "README.zh-CN.md",
   "README.zh-TW.md",
@@ -61,6 +106,7 @@ const OPTIONAL_DOC_FILES = [
   "docs/ANALYSIS_REPORT.zh-CN.md",
   "docs/SAFETY_MONITOR_ANALYSIS.md",
   "docs/SAFETY_MONITOR_ANALYSIS.zh-CN.md",
+  "docs/TERMUX.md",
 ];
 
 function getHomeDir() {
@@ -128,24 +174,405 @@ async function readJsonSafe(filePath) {
   }
 }
 
-async function writeUpdaterConfigFile(patch) {
-  const cacheDir = getUpdaterCacheDir();
-  const cfgPath = path.join(cacheDir, "config.json");
-  await fs.mkdir(cacheDir, { recursive: true });
-  const existing = (await readJsonSafe(cfgPath)) || {};
-  const merged = { ...existing, ...patch };
-  const tmpPath = `${cfgPath}.tmp.${process.pid}.${Date.now()}`;
-  await fs.writeFile(tmpPath, `${JSON.stringify(merged, null, 2)}\n`, "utf8");
+function parseAutoUpdateMode(raw) {
+  if (typeof raw !== "string") return "";
+  const norm = raw.trim().toLowerCase();
+  if (norm === "auto" || norm === "on" || norm === "1" || norm === "true") {
+    return "auto";
+  }
+  if (norm === "notify" || norm === "check") {
+    return "notify";
+  }
+  if (norm === "off" || norm === "0" || norm === "false" || norm === "disabled") {
+    return "off";
+  }
+  return "";
+}
+
+function parseIntervalHours(raw, { allowString = true } = {}) {
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw) || raw < 0.01) return null;
+    return Math.max(0.01, Math.min(24 * 30, raw));
+  }
+  if (allowString && typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const parsed = Number.parseFloat(trimmed);
+    if (!Number.isFinite(parsed) || parsed < 0.01) return null;
+    return Math.max(0.01, Math.min(24 * 30, parsed));
+  }
+  return null;
+}
+
+function parseUpdateChannel(raw) {
+  if (typeof raw !== "string") return "";
+  const norm = raw.trim().toLowerCase();
+  if (norm === "release" || norm === "stable") return "release";
+  if (norm === "main" || norm === "nightly" || norm === "edge") return "main";
+  return "";
+}
+
+function isValidRepoUrlFormat(trimmed) {
+  if (!trimmed || trimmed.startsWith("-") || CONTROL_CHAR_RE.test(trimmed)) {
+    return false;
+  }
+  if (/^(?:https?|ssh|git):\/\/\S+$/i.test(trimmed)) return true;
+  if (/^file:\/\/.+$/i.test(trimmed)) return true;
+  if (/^[^@\s/:]+@[^:\s/]+:\S+$/.test(trimmed)) return true;
+  if (/^(?:\/|\.\.?[\\/]|~[\\/]|[A-Za-z]:[\\/]|\\\\)/.test(trimmed)) return true;
+  return false;
+}
+
+function parseRepoUrlValue(raw) {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (!isValidRepoUrlFormat(trimmed)) {
+    return "";
+  }
+  return trimmed;
+}
+
+function parseEditsFormat(raw) {
+  if (typeof raw !== "string") return "";
+  const norm = raw.trim().toLowerCase();
+  return norm === "auto" || norm === "array" || norm === "string" ? norm : "";
+}
+
+function parseSpillFlagValue(raw) {
+  const norm = String(raw ?? "").trim().toLowerCase();
+  if (norm === "on" || norm === "true" || norm === "1") return true;
+  if (norm === "off" || norm === "false" || norm === "0") return false;
+  return null;
+}
+
+function parseSpillConfigValue(val) {
+  if (typeof val === "boolean") return val;
+  if (typeof val === "string") {
+    const norm = val.trim().toLowerCase();
+    if (!norm) return null;
+    if (SPILL_DISABLED_VALUES.has(norm)) return false;
+    if (SPILL_ENABLED_VALUES.has(norm)) return true;
+  }
+  return null;
+}
+
+function isOwnedByCurrentUser(st) {
+  return process.platform === "win32" || st.uid === process.getuid();
+}
+
+function isSafeOwnedEntry(st, kind) {
+  if (!st || st.isSymbolicLink()) return false;
+  const rightType = kind === "dir" ? st.isDirectory() : st.isFile();
+  return rightType && isOwnedByCurrentUser(st);
+}
+
+function assertSafeConfigEntry(st, targetPath, kind) {
+  if (!st) return;
+  if (st.isSymbolicLink()) {
+    throw new Error(
+      kind === "dir"
+        ? `Refusing to write config inside symlinked cache directory: ${targetPath}`
+        : `Refusing to overwrite symlinked config file: ${targetPath}`,
+    );
+  }
+  const rightType = kind === "dir" ? st.isDirectory() : st.isFile();
+  if (!rightType) {
+    throw new Error(
+      kind === "dir"
+        ? `Refusing to write config: cache path is not a directory: ${targetPath}`
+        : `Refusing to overwrite non-file config path: ${targetPath}`,
+    );
+  }
+  if (!isOwnedByCurrentUser(st)) {
+    throw new Error(
+      `Refusing to write agy-fast config: ${targetPath} is not owned by the current user.`,
+    );
+  }
+}
+
+function resolveSpillCachePaths() {
+  const customCache = process.env.AGY_FAST_CACHE_DIR?.trim();
+  if (customCache) {
+    if (CONTROL_CHAR_RE.test(customCache)) return null;
+    const cacheDir = path.resolve(customCache);
+    const spillDir = path.join(cacheDir, "spills");
+    return { cacheDir, spillDir, strictDirs: [cacheDir, spillDir] };
+  }
+
+  const geminiHome = process.env.GEMINI_HOME?.trim();
+  if (geminiHome) {
+    if (CONTROL_CHAR_RE.test(geminiHome)) return null;
+    const base = path.resolve(geminiHome);
+    const cacheParent = path.join(base, "cache");
+    const cacheDir = path.join(cacheParent, PLUGIN_NAME);
+    const spillDir = path.join(cacheDir, "spills");
+    return { cacheDir, spillDir, strictDirs: [base, cacheParent, cacheDir, spillDir] };
+  }
+
+  const home = getHomeDir()?.trim();
+  if (!home || CONTROL_CHAR_RE.test(home)) return null;
+  const base = path.join(path.resolve(home), ".gemini");
+  const cacheParent = path.join(base, "cache");
+  const cacheDir = path.join(cacheParent, PLUGIN_NAME);
+  const spillDir = path.join(cacheDir, "spills");
+  return { cacheDir, spillDir, strictDirs: [cacheParent, cacheDir, spillDir] };
+}
+
+function formatDisplayPath(rawPath) {
+  const home = getHomeDir()?.trim();
+  if (!home) return rawPath;
+  const resolvedHome = path.resolve(home);
+  const resolvedPath = path.resolve(rawPath);
+  if (toComparePath(resolvedPath) === toComparePath(resolvedHome)) {
+    return "~";
+  }
+  const homePrefix = resolvedHome.endsWith(path.sep)
+    ? resolvedHome
+    : `${resolvedHome}${path.sep}`;
+  if (toComparePath(resolvedPath).startsWith(toComparePath(homePrefix))) {
+    return `~${path.sep}${resolvedPath.slice(homePrefix.length)}`;
+  }
+  return resolvedPath;
+}
+
+async function tryLstat(p) {
   try {
-    await fs.rename(tmpPath, cfgPath);
+    return await fs.lstat(p);
   } catch {
-    try {
-      await fs.copyFile(tmpPath, cfgPath);
-    } finally {
-      await fs.rm(tmpPath, { force: true }).catch(() => {});
+    return null;
+  }
+}
+
+async function verifySafeCacheDir(cacheDir, ownedDirs) {
+  if (!cacheDir || CONTROL_CHAR_RE.test(cacheDir)) {
+    return { safeDir: null, unsafe: false };
+  }
+  for (const dir of ownedDirs) {
+    const st = await tryLstat(dir);
+    if (!st) return { safeDir: null, unsafe: false };
+    if (!isSafeOwnedEntry(st, "dir")) return { safeDir: null, unsafe: true };
+  }
+  try {
+    const realCache = await fs.realpath(cacheDir);
+    const realSt = await tryLstat(realCache);
+    if (!realSt) return { safeDir: null, unsafe: false };
+    return isSafeOwnedEntry(realSt, "dir")
+      ? { safeDir: realCache, unsafe: false }
+      : { safeDir: null, unsafe: true };
+  } catch {
+    return { safeDir: null, unsafe: false };
+  }
+}
+
+async function readSafeCacheConfigJson(safeCacheDir, { strict = false } = {}) {
+  const configPath = path.join(safeCacheDir, "config.json");
+  let st;
+  try {
+    st = await lstatSafe(configPath);
+  } catch (err) {
+    if (strict) throw err;
+    return null;
+  }
+  if (!st) return null;
+  if (!isSafeOwnedEntry(st, "file")) {
+    if (strict) assertSafeConfigEntry(st, configPath, "file");
+    return null;
+  }
+  if (st.size > SPILL_CONFIG_MAX_BYTES) return null;
+
+  const noFollow =
+    process.platform !== "win32" && typeof fsConstants.O_NOFOLLOW === "number"
+      ? fsConstants.O_NOFOLLOW
+      : 0;
+  let fh;
+  try {
+    fh = await fs.open(configPath, fsConstants.O_RDONLY | noFollow);
+  } catch (err) {
+    if (strict && err?.code === "ELOOP") {
+      throw new Error(`Refusing to overwrite symlinked config file: ${configPath}`);
     }
+    if (err?.code === "ENOENT") return null;
+    if (strict) throw err;
+    return null;
+  }
+  try {
+    const fdStat = await fh.stat();
+    if (!isSafeOwnedEntry(fdStat, "file")) {
+      if (strict) assertSafeConfigEntry(fdStat, configPath, "file");
+      return null;
+    }
+    if (fdStat.size > SPILL_CONFIG_MAX_BYTES) return null;
+    const chunks = [];
+    const scratch = Buffer.allocUnsafe(4096);
+    let total = 0;
+    while (true) {
+      const { bytesRead } = await fh.read(scratch, 0, scratch.length, null);
+      if (bytesRead <= 0) break;
+      total += bytesRead;
+      if (total > SPILL_CONFIG_MAX_BYTES) return null;
+      chunks.push(Buffer.from(scratch.subarray(0, bytesRead)));
+    }
+    const raw = Buffer.concat(chunks, total).toString("utf8").replace(/^\uFEFF/, "");
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  } catch (err) {
+    if (strict) throw err;
+    return null;
+  } finally {
+    await fh.close().catch(() => {});
+  }
+}
+
+function resolveEffectiveConfig(cfg = {}, env = process.env) {
+  const savedAutoUpdate = parseAutoUpdateMode(cfg.autoUpdate) || null;
+  const savedInterval = parseIntervalHours(cfg.checkIntervalHours, { allowString: false });
+  const savedChannel = parseUpdateChannel(cfg.channel) || null;
+  const savedRepoUrl = parseRepoUrlValue(cfg.repoUrl) || null;
+  const savedEditsFormat = parseEditsFormat(cfg.editsFormat) || null;
+  const savedToolLoading = parseToolLoadingValue(cfg.toolLoading) || null;
+  const savedToolProfile = parseToolProfileValue(cfg.toolProfile) || null;
+  const savedSpill = parseSpillConfigValue(cfg.spill);
+
+  const envAutoUpdate = parseAutoUpdateMode(env.AGY_FAST_AUTO_UPDATE);
+  const envInterval = parseIntervalHours(env.AGY_FAST_UPDATE_INTERVAL_HOURS, {
+    allowString: true,
+  });
+  const envChannel = parseUpdateChannel(env.AGY_FAST_UPDATE_CHANNEL);
+  const envRepoUrl = parseRepoUrlValue(env.AGY_FAST_REPO);
+  const envEditsFormat = parseEditsFormat(env.AGY_FAST_EDITS_FORMAT);
+  const envToolLoading = parseToolLoadingValue(env.AGY_FAST_TOOL_LOADING);
+  const envToolProfile = parseToolProfileValue(env.AGY_FAST_PROFILE);
+  const rawEnvSpill = typeof env.AGY_FAST_SPILL === "string" ? env.AGY_FAST_SPILL.trim() : "";
+  const envSpill = rawEnvSpill ? !SPILL_DISABLED_VALUES.has(rawEnvSpill.toLowerCase()) : null;
+
+  const saved = {
+    autoUpdate: savedAutoUpdate,
+    checkIntervalHours: savedInterval,
+    channel: savedChannel,
+    repoUrl: savedRepoUrl,
+    editsFormat: savedEditsFormat,
+    toolLoading: savedToolLoading,
+    toolProfile: savedToolProfile,
+    spill: savedSpill,
+  };
+
+  const effective = {
+    autoUpdate: envAutoUpdate || savedAutoUpdate || "notify",
+    checkIntervalHours: envInterval ?? savedInterval ?? DEFAULT_CHECK_INTERVAL_HOURS,
+    channel: envChannel || savedChannel || "release",
+    repoUrl: envRepoUrl || savedRepoUrl || DEFAULT_REPO_URL,
+    editsFormat: envEditsFormat || savedEditsFormat || "auto",
+    toolLoading: envToolLoading || savedToolLoading || "eager",
+    toolProfile: envToolProfile || savedToolProfile || "full",
+    spill: envSpill !== null ? envSpill : savedSpill !== null ? savedSpill : true,
+  };
+
+  const envOverrides = {};
+  if (envAutoUpdate) envOverrides.autoUpdate = "AGY_FAST_AUTO_UPDATE";
+  if (envInterval !== null) envOverrides.checkIntervalHours = "AGY_FAST_UPDATE_INTERVAL_HOURS";
+  if (envChannel) envOverrides.channel = "AGY_FAST_UPDATE_CHANNEL";
+  if (envRepoUrl) envOverrides.repoUrl = "AGY_FAST_REPO";
+  if (envEditsFormat) envOverrides.editsFormat = "AGY_FAST_EDITS_FORMAT";
+  if (envToolLoading) envOverrides.toolLoading = "AGY_FAST_TOOL_LOADING";
+  if (envToolProfile) envOverrides.toolProfile = "AGY_FAST_PROFILE";
+  if (envSpill !== null) envOverrides.spill = "AGY_FAST_SPILL";
+
+  const invalidEnvOverrides = {};
+  if (typeof env.AGY_FAST_REPO === "string" && env.AGY_FAST_REPO.trim() && !envRepoUrl) {
+    invalidEnvOverrides.repoUrl = {
+      envVar: "AGY_FAST_REPO",
+      value: env.AGY_FAST_REPO.trim(),
+    };
+  }
+
+  return { saved, effective, envOverrides, invalidEnvOverrides };
+}
+
+async function writeUpdaterConfigFile(patch, { deleteKeys = [] } = {}) {
+  const cacheDir = getUpdaterCacheDir();
+  if (!process.env.AGY_FAST_CACHE_DIR?.trim()) {
+    const cacheParent = path.dirname(cacheDir);
+    assertSafeConfigEntry(await lstatSafe(cacheParent), cacheParent, "dir");
+  }
+  const cacheStat = await lstatSafe(cacheDir);
+  if (cacheStat) {
+    assertSafeConfigEntry(cacheStat, cacheDir, "dir");
+  } else {
+    await fs.mkdir(
+      cacheDir,
+      process.platform === "win32" ? { recursive: true } : { recursive: true, mode: 0o700 },
+    );
+    const createdStat = await lstatSafe(cacheDir);
+    if (!createdStat) {
+      throw new Error(`Refusing to write config inside unsafe cache directory: ${cacheDir}`);
+    }
+    assertSafeConfigEntry(createdStat, cacheDir, "dir");
+  }
+
+  const cfgPath = path.join(cacheDir, "config.json");
+  const existing = (await readSafeCacheConfigJson(cacheDir, { strict: true })) || {};
+  const merged = { ...existing, ...patch };
+  for (const key of deleteKeys) {
+    delete merged[key];
+  }
+  const tmpPath = `${cfgPath}.tmp.${process.pid}.${Date.now()}.${++configWriteSeq}`;
+  try {
+    await fs.writeFile(
+      tmpPath,
+      `${JSON.stringify(merged, null, 2)}\n`,
+      process.platform === "win32"
+        ? { encoding: "utf8", flag: "wx" }
+        : { encoding: "utf8", mode: 0o600, flag: "wx" },
+    );
+    try {
+      await fs.rename(tmpPath, cfgPath);
+    } catch (renameErr) {
+      const retryStat = await lstatSafe(cfgPath);
+      if (retryStat) {
+        assertSafeConfigEntry(retryStat, cfgPath, "file");
+      }
+      const isWinLockedRegularFile =
+        process.platform === "win32" &&
+        retryStat?.isFile() &&
+        (isLockedTargetError(renameErr) || renameErr?.code === "EACCES");
+      if (!isWinLockedRegularFile) {
+        throw renameErr;
+      }
+      await fs.copyFile(tmpPath, cfgPath);
+    }
+  } finally {
+    await fs.rm(tmpPath, { force: true }).catch(() => {});
   }
   return { cfgPath, config: merged };
+}
+
+function matchFlag(arg, flagName) {
+  return arg === flagName || arg.startsWith(`${flagName}=`);
+}
+
+function consumeFlagValue(args, i, flagName, allowEmpty = false, missingMessage = "") {
+  const arg = args[i];
+  const isEqualsForm = arg.startsWith(`${flagName}=`);
+  const value = isEqualsForm ? arg.slice(flagName.length + 1) : args[i + 1];
+  const nextIdx = isEqualsForm ? i : i + 1;
+  const errMsg = missingMessage || `Missing value after ${flagName}`;
+  if (value === undefined) {
+    throw new Error(errMsg);
+  }
+  if (!isEqualsForm && value.startsWith("-")) {
+    throw new Error(errMsg);
+  }
+  if (!allowEmpty && !value.trim()) {
+    throw new Error(errMsg);
+  }
+  if (CONTROL_CHAR_RE.test(value)) {
+    throw new Error(`Invalid control character in value for ${flagName}`);
+  }
+  return { value, nextIdx };
 }
 
 function parseArgs(argv) {
@@ -157,6 +584,8 @@ function parseArgs(argv) {
   let skipEnable = false;
   let skipAcp = false;
   let quiet = false;
+  let json = false;
+  let reset = false;
   let showHelp = false;
   let checkOnly = false;
   let promptUpdate = false;
@@ -166,8 +595,11 @@ function parseArgs(argv) {
   let intervalHours = null;
   let channel = "";
   let repoUrl = "";
+  let clearRepoUrl = false;
   let editsFormat = "";
   let toolLoading = "";
+  let toolProfile = "";
+  let spill = null;
   let mcpHost = "";
   let mcpToolsRaw = null;
   let schemaCompat = "";
@@ -188,100 +620,199 @@ function parseArgs(argv) {
       skipAcp = true;
     } else if (a === "--quiet" || a === "-q") {
       quiet = true;
+    } else if (a === "--json") {
+      json = true;
+    } else if (a === "--reset") {
+      reset = true;
     } else if (a === "--check") {
       checkOnly = true;
     } else if (a === "--prompt" || a === "--interactive" || a === "-i") {
       promptUpdate = true;
-    } else if (a === "--skip-version") {
-      const next = args[i + 1];
-      if (!next || next.startsWith("-")) {
+    } else if (matchFlag(a, "--skip-version")) {
+      const { value, nextIdx } = consumeFlagValue(
+        args,
+        i,
+        "--skip-version",
+        false,
+        "Missing version after --skip-version (expected e.g. 0.3.0 or 'none' to clear)",
+      );
+      i = nextIdx;
+      const trimmedVer = value.trim();
+      if (trimmedVer.startsWith("-")) {
         throw new Error(
           "Missing version after --skip-version (expected e.g. 0.3.0 or 'none' to clear)",
         );
       }
-      skipVersion = args[++i].trim();
+      skipVersion = trimmedVer;
     } else if (a === "--force") {
       force = true;
-    } else if (a === "--auto-update") {
-      const next = args[i + 1];
-      if (!next || !["auto", "notify", "off"].includes(next.toLowerCase())) {
+    } else if (matchFlag(a, "--auto-update")) {
+      const { value, nextIdx } = consumeFlagValue(
+        args,
+        i,
+        "--auto-update",
+        false,
+        "Invalid value after --auto-update (expected: auto | notify | off)",
+      );
+      i = nextIdx;
+      const norm = value.trim().toLowerCase();
+      if (!["auto", "notify", "off"].includes(norm)) {
         throw new Error("Invalid value after --auto-update (expected: auto | notify | off)");
       }
-      autoUpdate = args[++i].toLowerCase();
-    } else if (a === "--interval") {
-      const next = args[i + 1];
-      const parsed = Number.parseFloat(next || "");
+      autoUpdate = norm;
+    } else if (matchFlag(a, "--interval")) {
+      const { value, nextIdx } = consumeFlagValue(
+        args,
+        i,
+        "--interval",
+        false,
+        "Invalid value after --interval (expected hours between 1 and 720)",
+      );
+      i = nextIdx;
+      const parsed = Number(value.trim());
       if (!Number.isFinite(parsed) || parsed < 1 || parsed > 720) {
         throw new Error("Invalid value after --interval (expected hours between 1 and 720)");
       }
       intervalHours = parsed;
-      i++;
-    } else if (a === "--channel") {
-      const next = args[i + 1];
-      if (!next || !["release", "main"].includes(next.toLowerCase())) {
+    } else if (matchFlag(a, "--channel")) {
+      const { value, nextIdx } = consumeFlagValue(
+        args,
+        i,
+        "--channel",
+        false,
+        "Invalid value after --channel (expected: release | main)",
+      );
+      i = nextIdx;
+      const norm = value.trim().toLowerCase();
+      if (!["release", "main"].includes(norm)) {
         throw new Error("Invalid value after --channel (expected: release | main)");
       }
-      channel = args[++i].toLowerCase();
-    } else if (a === "--repo") {
-      const next = args[i + 1];
-      if (!next || next.startsWith("-")) {
-        throw new Error("Missing repository URL after --repo");
+      channel = norm;
+    } else if (matchFlag(a, "--repo")) {
+      const { value, nextIdx } = consumeFlagValue(
+        args,
+        i,
+        "--repo",
+        false,
+        "Missing repository URL after --repo",
+      );
+      i = nextIdx;
+      const trimmedRepo = value.trim();
+      if (REPO_RESET_TOKENS.has(trimmedRepo.toLowerCase())) {
+        repoUrl = "";
+        clearRepoUrl = true;
+      } else {
+        if (!isValidRepoUrlFormat(trimmedRepo)) {
+          throw new Error(
+            `Invalid repository URL after --repo: ${value} (expected https://..., ssh://..., git@host:..., file://..., or local path)`,
+          );
+        }
+        repoUrl = trimmedRepo;
+        clearRepoUrl = false;
       }
-      repoUrl = args[++i];
-    } else if (a === "--edits-format") {
-      const next = args[i + 1];
-      if (!next || !["auto", "array", "string"].includes(next.toLowerCase())) {
+    } else if (matchFlag(a, "--edits-format")) {
+      const { value, nextIdx } = consumeFlagValue(
+        args,
+        i,
+        "--edits-format",
+        false,
+        "Invalid value after --edits-format (expected: auto | array | string)",
+      );
+      i = nextIdx;
+      const norm = value.trim().toLowerCase();
+      if (!["auto", "array", "string"].includes(norm)) {
         throw new Error(
           "Invalid value after --edits-format (expected: auto | array | string)",
         );
       }
-      editsFormat = args[++i].toLowerCase();
-    } else if (a === "--tool-loading") {
-      const next = args[i + 1];
-      if (!next || !["eager", "lazy"].includes(next.toLowerCase())) {
+      editsFormat = norm;
+    } else if (matchFlag(a, "--tool-loading")) {
+      const { value, nextIdx } = consumeFlagValue(
+        args,
+        i,
+        "--tool-loading",
+        false,
+        "Invalid value after --tool-loading (expected: eager | lazy)",
+      );
+      i = nextIdx;
+      const norm = value.trim().toLowerCase();
+      if (!["eager", "lazy"].includes(norm)) {
         throw new Error(
           "Invalid value after --tool-loading (expected: eager | lazy)",
         );
       }
-      toolLoading = args[++i].toLowerCase();
-    } else if (a === "--host" || a.startsWith("--host=")) {
-      const next = a.startsWith("--host=") ? a.slice("--host=".length) : args[i + 1];
-      if (!next || (!a.startsWith("--host=") && next.startsWith("-"))) {
+      toolLoading = norm;
+    } else if (matchFlag(a, "--profile")) {
+      const { value, nextIdx } = consumeFlagValue(
+        args,
+        i,
+        "--profile",
+        false,
+        "Invalid value after --profile (expected: full | readonly | minimal)",
+      );
+      i = nextIdx;
+      const norm = value.trim().toLowerCase();
+      if (!Object.prototype.hasOwnProperty.call(TOOL_PROFILES, norm)) {
         throw new Error(
-          `Missing value after --host (expected: ${SUPPORTED_MCP_CONFIG_HOSTS.join(" | ")})`,
+          `Invalid value after --profile '${value}' (expected: full | readonly | minimal)`,
         );
       }
-      if (!a.startsWith("--host=")) i++;
-      const normalizedHost = next.trim().toLowerCase();
+      toolProfile = norm;
+    } else if (matchFlag(a, "--spill")) {
+      const { value, nextIdx } = consumeFlagValue(
+        args,
+        i,
+        "--spill",
+        false,
+        "Missing value after --spill (expected: on | off | true | false | 1 | 0)",
+      );
+      i = nextIdx;
+      const parsedSpill = parseSpillFlagValue(value);
+      if (parsedSpill === null) {
+        throw new Error(
+          `Invalid value after --spill '${value}' (expected: on | off | true | false | 1 | 0)`,
+        );
+      }
+      spill = parsedSpill;
+    } else if (matchFlag(a, "--host")) {
+      const { value, nextIdx } = consumeFlagValue(
+        args,
+        i,
+        "--host",
+        false,
+        `Missing value after --host (expected: ${SUPPORTED_MCP_CONFIG_HOSTS.join(" | ")})`,
+      );
+      i = nextIdx;
+      const normalizedHost = value.trim().toLowerCase();
       if (!SUPPORTED_MCP_CONFIG_HOSTS.includes(normalizedHost)) {
         throw new Error(
-          `Invalid value after --host '${next}' (expected: ${SUPPORTED_MCP_CONFIG_HOSTS.join(" | ")})`,
+          `Invalid value after --host '${value}' (expected: ${SUPPORTED_MCP_CONFIG_HOSTS.join(" | ")})`,
         );
       }
       mcpHost = normalizedHost;
-    } else if (a === "--tools" || a.startsWith("--tools=")) {
-      const next = a.startsWith("--tools=") ? a.slice("--tools=".length) : args[i + 1];
-      if (next === undefined || (!a.startsWith("--tools=") && next.startsWith("-"))) {
-        throw new Error(
-          `Missing value after --tools (valid tools: ${EXPECTED_MCP_TOOLS.join(", ")})`,
-        );
-      }
-      if (!a.startsWith("--tools=")) i++;
-      mcpToolsRaw = next;
-    } else if (a === "--schema-compat" || a.startsWith("--schema-compat=")) {
-      const next = a.startsWith("--schema-compat=")
-        ? a.slice("--schema-compat=".length)
-        : args[i + 1];
-      if (!next || (!a.startsWith("--schema-compat=") && next.startsWith("-"))) {
-        throw new Error(
-          "Missing value after --schema-compat (expected: standard | minimal)",
-        );
-      }
-      if (!a.startsWith("--schema-compat=")) i++;
-      const normalizedCompat = next.trim().toLowerCase();
+    } else if (matchFlag(a, "--tools")) {
+      const { value, nextIdx } = consumeFlagValue(
+        args,
+        i,
+        "--tools",
+        true,
+        `Missing value after --tools (valid tools: ${EXPECTED_MCP_TOOLS.join(", ")})`,
+      );
+      i = nextIdx;
+      mcpToolsRaw = value;
+    } else if (matchFlag(a, "--schema-compat")) {
+      const { value, nextIdx } = consumeFlagValue(
+        args,
+        i,
+        "--schema-compat",
+        false,
+        "Missing value after --schema-compat (expected: standard | minimal)",
+      );
+      i = nextIdx;
+      const normalizedCompat = value.trim().toLowerCase();
       if (!["standard", "minimal"].includes(normalizedCompat)) {
         throw new Error(
-          `Invalid value after --schema-compat '${next}' (expected: standard | minimal)`,
+          `Invalid value after --schema-compat '${value}' (expected: standard | minimal)`,
         );
       }
       schemaCompat = normalizedCompat;
@@ -289,29 +820,49 @@ function parseArgs(argv) {
       printRules = true;
     } else if (a === "--bin-shim") {
       binShim = true;
-    } else if (a === "--bin-shim-dir" || a.startsWith("--bin-shim-dir=")) {
-      const next = a.startsWith("--bin-shim-dir=")
-        ? a.slice("--bin-shim-dir=".length)
-        : args[i + 1];
-      if (!next || !next.trim() || (!a.startsWith("--bin-shim-dir=") && next.startsWith("-"))) {
-        throw new Error("Missing directory path after --bin-shim-dir");
-      }
-      if (!a.startsWith("--bin-shim-dir=")) i++;
-      binShimDir = path.resolve(expandHomePrefix(next.trim()));
+    } else if (matchFlag(a, "--bin-shim-dir")) {
+      const { value, nextIdx } = consumeFlagValue(
+        args,
+        i,
+        "--bin-shim-dir",
+        false,
+        "Missing directory path after --bin-shim-dir",
+      );
+      i = nextIdx;
+      binShimDir = path.resolve(expandHomePrefix(value.trim()));
       binShim = true;
-    } else if (a === "--target") {
-      const next = args[i + 1];
-      if (!next || next.startsWith("-")) {
-        throw new Error("Missing directory path after --target");
-      }
-      targetDir = path.resolve(args[++i]);
+    } else if (matchFlag(a, "--target")) {
+      const { value, nextIdx } = consumeFlagValue(
+        args,
+        i,
+        "--target",
+        false,
+        "Missing directory path after --target",
+      );
+      i = nextIdx;
+      targetDir = path.resolve(value);
     } else if (a === "--project") {
       const next = args[i + 1];
-      if (next && !next.startsWith("-")) {
+      if (next !== undefined && !next.startsWith("-")) {
+        if (!next.trim()) {
+          throw new Error("Missing directory path after --project");
+        }
+        if (CONTROL_CHAR_RE.test(next)) {
+          throw new Error("Invalid control character in value for --project");
+        }
         projectDir = path.resolve(args[++i]);
       } else {
         projectDir = process.cwd();
       }
+    } else if (a.startsWith("--project=")) {
+      const { value } = consumeFlagValue(
+        args,
+        i,
+        "--project",
+        false,
+        "Missing directory path after --project",
+      );
+      projectDir = path.resolve(value);
     } else if (!a.startsWith("-")) {
       positional.push(a);
     } else {
@@ -344,6 +895,8 @@ function parseArgs(argv) {
     skipEnable,
     skipAcp,
     quiet,
+    json,
+    reset,
     showHelp,
     checkOnly,
     promptUpdate,
@@ -353,8 +906,11 @@ function parseArgs(argv) {
     intervalHours,
     channel,
     repoUrl,
+    clearRepoUrl,
     editsFormat,
     toolLoading,
+    toolProfile,
+    spill,
     mcpHost,
     mcpToolsRaw,
     schemaCompat,
@@ -362,6 +918,117 @@ function parseArgs(argv) {
     binShim,
     binShimDir,
   };
+}
+
+function validateCommandOptions(opts) {
+  if (!KNOWN_COMMANDS.has(opts.command)) {
+    throw new Error(`Unknown command: ${opts.command}. Run with --help for usage.`);
+  }
+
+  const isMcpCfgFlag =
+    opts.mcpHost ||
+    opts.schemaCompat ||
+    opts.printRules ||
+    (opts.mcpToolsRaw !== null && opts.command !== "swarm-brief");
+  if (opts.command !== "mcp-config" && isMcpCfgFlag) {
+    throw new Error(
+      "--host, --tools, --schema-compat, and --rules are only supported with the 'mcp-config' command (swarm-brief also accepts --tools).",
+    );
+  }
+
+  const updateOnlyFlags = [];
+  if (opts.checkOnly) updateOnlyFlags.push("--check");
+  if (opts.promptUpdate) updateOnlyFlags.push("--prompt");
+  if (opts.skipVersion) updateOnlyFlags.push("--skip-version");
+  if (opts.force) updateOnlyFlags.push("--force");
+  if (updateOnlyFlags.length > 0 && opts.command !== "update") {
+    throw new Error(
+      `${updateOnlyFlags.join(", ")} ${updateOnlyFlags.length === 1 ? "is" : "are"} only supported with the 'update' command.`,
+    );
+  }
+  if (opts.command === "update") {
+    if (opts.promptUpdate && opts.checkOnly) {
+      throw new Error("--prompt cannot be combined with --check.");
+    }
+    if (opts.skipVersion && (opts.checkOnly || opts.promptUpdate || opts.force)) {
+      throw new Error(
+        "--skip-version cannot be combined with --check, --prompt, or --force.",
+      );
+    }
+  }
+
+  if (opts.reset && opts.command !== "config") {
+    throw new Error("--reset is only supported with the 'config' command.");
+  }
+
+  const configMutationFlags = [];
+  if (opts.autoUpdate) configMutationFlags.push("--auto-update");
+  if (opts.intervalHours !== null) configMutationFlags.push("--interval");
+  if (opts.channel) configMutationFlags.push("--channel");
+  if (opts.repoUrl || opts.clearRepoUrl) configMutationFlags.push("--repo");
+  if (opts.editsFormat) configMutationFlags.push("--edits-format");
+  if (opts.spill !== null) configMutationFlags.push("--spill");
+
+  if (
+    configMutationFlags.length > 0 &&
+    !["install", "update", "config"].includes(opts.command)
+  ) {
+    throw new Error(
+      `${configMutationFlags.join(", ")} ${configMutationFlags.length === 1 ? "is" : "are"} only supported with 'install', 'update', or 'config'.`,
+    );
+  }
+  if (
+    opts.toolLoading &&
+    !["install", "update", "config", "mcp-config"].includes(opts.command)
+  ) {
+    throw new Error(
+      "--tool-loading is only supported with 'install', 'update', 'config', or 'mcp-config'.",
+    );
+  }
+  if (
+    opts.toolProfile &&
+    !["install", "update", "config", "mcp-config", "swarm-brief"].includes(opts.command)
+  ) {
+    throw new Error(
+      "--profile is only supported with 'install', 'update', 'config', 'mcp-config', or 'swarm-brief'.",
+    );
+  }
+  if (opts.toolProfile && opts.mcpToolsRaw !== null) {
+    throw new Error("Cannot combine --profile and --tools; specify one or the other.");
+  }
+  if (opts.reset && (configMutationFlags.length > 0 || opts.toolLoading || opts.toolProfile)) {
+    throw new Error(
+      "--reset cannot be combined with config modification flags (--auto-update, --interval, --channel, --repo, --edits-format, --tool-loading, --profile, --spill).",
+    );
+  }
+
+  if (opts.useLink && opts.command !== "install") {
+    throw new Error("--link is only supported with the 'install' command.");
+  }
+  if (opts.skipEnable && opts.command !== "install" && opts.command !== "uninstall") {
+    throw new Error(
+      "--no-enable is only supported with the 'install' or 'uninstall' commands.",
+    );
+  }
+  if (
+    opts.skipAcp &&
+    !["install", "update", "config", "uninstall", "status", "doctor"].includes(opts.command)
+  ) {
+    throw new Error(`--no-acp is not supported with the '${opts.command}' command.`);
+  }
+  if (opts.json && !["doctor", "status", "config"].includes(opts.command)) {
+    throw new Error(
+      "--json is only supported with the 'doctor', 'status', or 'config' commands.",
+    );
+  }
+  if (
+    (opts.binShim || opts.binShimDir) &&
+    !["install", "update", "status", "doctor", "uninstall"].includes(opts.command)
+  ) {
+    throw new Error(
+      "--bin-shim and --bin-shim-dir are only supported with install, update, status, doctor, and uninstall.",
+    );
+  }
 }
 
 function printHelp() {
@@ -373,20 +1040,21 @@ Usage:
 Commands:
   install      Install agy-fast plugin (default)
   update       Check for and apply plugin updates from GitHub releases
-  config       View or persist auto-update preferences
+  config       View, persist, or reset preferences
   mcp-config   Print standard MCP JSON config snippet (or generic rules via --rules)
+  swarm-brief  Print compact agy-fast --cli snippet for worker / Swarm briefs
   uninstall    Remove installed agy-fast plugin
   status       Check installation and run live health checks
   doctor       Alias for status
   mcp          Start standalone MCP stdio server (forwards extra args)
 
-Options:
+Options (all value flags accept both '--flag value' and '--flag=value'):
   --project [dir]               Install/update <dir>/.agents/plugins/agy-fast
   --target <dir>                Use a custom plugin directory
-  --link                        Create a symlink to this repository (dev mode)
-  --bin-shim                    (install/update) Expose agy-fast & agy-fast-mcp in an existing user PATH dir (e.g. ~/.local/bin)
+  --link                        (install) Create a symlink to this repository (dev mode)
+  --bin-shim                    (install, update) Expose agy-fast & agy-fast-mcp in an existing user PATH dir (e.g. ~/.local/bin)
   --bin-shim-dir <dir>          Install, inspect, or remove bin shims in <dir> (implies --bin-shim)
-  --no-enable                   Skip running 'agy plugin enable agy-fast'
+  --no-enable                   (install, uninstall) Skip running 'agy plugin enable/disable'
   --no-acp                      Skip syncing isolated T3 Code ACP / GEMINI_HOME profiles
   --check                       (update) Check for newer versions without applying
   --prompt, --interactive, -i   (update) Check GitHub and ask before updating ([y]es/[n]o/[s]kip)
@@ -395,14 +1063,19 @@ Options:
   --auto-update notify|auto|off Configure background update mode (default notify)
   --interval <hours>            Configure background check interval in hours (default 4)
   --channel release|main        Configure update channel (default release)
-  --repo <url>                  Override git repository URL for updates
+  --repo <url|default>          Override git repository URL ('default'/'none'/'clear'/'reset' resets in config; one-shot on update)
   --edits-format auto|array|string
                                 Configure apply_edits.edits schema preference (default auto)
   --tool-loading eager|lazy     Configure MCP tool loading mode in mcp_config.json (default eager)
+  --profile full|readonly|minimal
+                                Configure enabled MCP tool preset (default full)
+  --spill on|off                Save >8.8 KB tool outputs to private spill cache (default on)
+  --reset                       (config) Clear persisted preferences in config.json
+  --json                        (doctor, status, config) Emit structured JSON output
   --host <target>               (mcp-config) Target JSON format: mcp-only | json | generic | antigravity
   --schema-compat standard|minimal
                                 (mcp-config) Include --schema-compat=minimal in emitted args
-  --tools <list>                (mcp-config) Comma-separated tool subset for server args and rules
+  --tools <list>                (mcp-config/swarm-brief) Comma-separated tool subset for args, rules, or brief
   --rules                       (mcp-config) Print host-agnostic Markdown routing rules
   -h, --help                    Show this help
 `);
@@ -1219,11 +1892,11 @@ async function removeTargetPath(targetPath, stat, { quiet = false } = {}) {
   await fs.rm(targetPath, { force: true });
 }
 
-async function verifyMcpServerLive(mcpScriptPath) {
+async function verifyMcpServerLive(mcpScriptPath, extraArgs = []) {
   const cleanMcpEnv = { ...process.env };
   delete cleanMcpEnv.AGY_FAST_TOOLS;
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [mcpScriptPath], {
+    const child = spawn(process.execPath, [mcpScriptPath, ...extraArgs], {
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
       env: cleanMcpEnv,
@@ -1270,8 +1943,9 @@ async function verifyMcpServerLive(mcpScriptPath) {
           return;
         }
         const applyEditsTool = tools.find((t) => t.name === "apply_edits");
-        const applyEditsSchemaType =
-          applyEditsTool?.inputSchema?.properties?.edits?.type || "unknown";
+        const applyEditsSchemaType = applyEditsTool
+          ? applyEditsTool?.inputSchema?.properties?.edits?.type || "unknown"
+          : "disabled";
         resolve({
           protocolVersion: initResp.result.protocolVersion,
           tools: tools.map((t) => t.name),
@@ -1438,6 +2112,12 @@ function parseToolLoadingValue(raw) {
   return v === "eager" || v === "lazy" ? v : "";
 }
 
+function parseToolProfileValue(raw) {
+  if (typeof raw !== "string") return "";
+  const v = raw.trim().toLowerCase();
+  return Object.prototype.hasOwnProperty.call(TOOL_PROFILES, v) ? v : "";
+}
+
 async function resolveEffectiveToolLoading(explicitOverride = "") {
   const explicit = parseToolLoadingValue(explicitOverride);
   if (explicit) return explicit;
@@ -1448,7 +2128,67 @@ async function resolveEffectiveToolLoading(explicitOverride = "") {
   return parseToolLoadingValue(cfg.toolLoading) || "eager";
 }
 
-async function applyToolLoadingToCopiedPluginDir(pluginDir, mode) {
+async function resolveEffectiveToolProfile(explicitOverride = "") {
+  const explicit = parseToolProfileValue(explicitOverride);
+  if (explicit) return explicit;
+  const fromEnv = parseToolProfileValue(process.env.AGY_FAST_PROFILE || "");
+  if (fromEnv) return fromEnv;
+  const cfgPath = path.join(getUpdaterCacheDir(), "config.json");
+  const cfg = (await readJsonSafe(cfgPath)) || {};
+  return parseToolProfileValue(cfg.toolProfile) || "full";
+}
+
+function extractConfiguredMcpTools(installedMcpCfg) {
+  const fast = installedMcpCfg?.mcpServers?.fast;
+  if (!fast || typeof fast !== "object") {
+    return { configuredTools: null, mcpServerArgs: [] };
+  }
+  let rawTools = null;
+  if (Array.isArray(fast.args)) {
+    for (let i = 0; i < fast.args.length; i++) {
+      const a = fast.args[i];
+      if (a === "--tools" && typeof fast.args[i + 1] === "string") {
+        rawTools = fast.args[i + 1];
+        i++;
+      } else if (typeof a === "string" && a.startsWith("--tools=")) {
+        rawTools = a.slice("--tools=".length);
+      }
+    }
+  }
+  if (!rawTools && fast.env && typeof fast.env === "object" && typeof fast.env.AGY_FAST_TOOLS === "string") {
+    rawTools = fast.env.AGY_FAST_TOOLS;
+  }
+  if (!rawTools || !rawTools.trim()) {
+    return { configuredTools: null, mcpServerArgs: [] };
+  }
+  const parts = rawTools
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => EXPECTED_MCP_TOOLS.includes(s));
+  if (parts.length === 0) {
+    return { configuredTools: null, mcpServerArgs: [] };
+  }
+  const unique = [...new Set(parts)];
+  return { configuredTools: unique, mcpServerArgs: ["--tools", unique.join(",")] };
+}
+
+function inferToolProfileFromList(toolList) {
+  if (!Array.isArray(toolList) || toolList.length === 0) return "full";
+  const key = [...new Set(toolList)].sort().join(",");
+  for (const [profileName, preset] of Object.entries(TOOL_PROFILES)) {
+    if ([...preset].sort().join(",") === key) return profileName;
+  }
+  return "custom";
+}
+
+function sameToolSet(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b)) return false;
+  const sa = [...new Set(a)].sort();
+  const sb = [...new Set(b)].sort();
+  return sa.length === sb.length && sa.every((v, idx) => v === sb[idx]);
+}
+
+async function applyToolLoadingToCopiedPluginDir(pluginDir, mode, profile = "full") {
   const dirStat = await lstatSafe(pluginDir);
   if (!dirStat) return { applied: false, reason: "missing" };
   if (dirStat.isSymbolicLink()) return { applied: false, reason: "symlink" };
@@ -1460,11 +2200,33 @@ async function applyToolLoadingToCopiedPluginDir(pluginDir, mode) {
   if (!cfg?.mcpServers?.fast || typeof cfg.mcpServers.fast !== "object") {
     return { applied: false, reason: "invalid-mcp-config" };
   }
+  const effectiveProfile = parseToolProfileValue(profile) || "full";
+  const enabledTools = TOOL_PROFILES[effectiveProfile] || EXPECTED_MCP_TOOLS;
+
+  if (Array.isArray(cfg.mcpServers.fast.args)) {
+    const cleanedArgs = [];
+    for (let i = 0; i < cfg.mcpServers.fast.args.length; i++) {
+      const arg = cfg.mcpServers.fast.args[i];
+      if (arg === "--tools") {
+        if (i + 1 < cfg.mcpServers.fast.args.length) i++;
+        continue;
+      }
+      if (typeof arg === "string" && arg.startsWith("--tools=")) {
+        continue;
+      }
+      cleanedArgs.push(arg);
+    }
+    if (effectiveProfile !== "full") {
+      cleanedArgs.push("--tools", enabledTools.join(","));
+    }
+    cfg.mcpServers.fast.args = cleanedArgs;
+  }
+
   if (mode === "lazy") {
     delete cfg.mcpServers.fast.tools;
   } else {
     const toolsMap = {};
-    for (const tool of EXPECTED_MCP_TOOLS) {
+    for (const tool of enabledTools) {
       toolsMap[tool] = { eager: true };
     }
     cfg.mcpServers.fast.tools = toolsMap;
@@ -1480,7 +2242,7 @@ async function applyToolLoadingToCopiedPluginDir(pluginDir, mode) {
       await fs.rm(tmpPath, { force: true }).catch(() => {});
     }
   }
-  return { applied: true, reason: null };
+  return { applied: true, reason: null, enabledTools };
 }
 
 async function snapshotLocalRuleFiles(pluginDir) {
@@ -1573,6 +2335,188 @@ async function hasLocalRuleFiles(pluginDir) {
   }
 }
 
+const LOCAL_RULE_OVERHEAD_WARN_BYTES = 4096;
+const LOCAL_RULE_OVERHEAD_WARN_TOKENS = 1000;
+const MAX_INSPECTED_LOCAL_RULE_FILES = 32;
+
+function parseRuleFrontmatterTrigger(text) {
+  const normalized = text.replace(/^\uFEFF/, "");
+  const openMatch = /^---[ \t]*\r?\n/.exec(normalized);
+  if (!openMatch) return { hasFrontmatter: false, trigger: null };
+  const rest = normalized.slice(openMatch[0].length);
+  const closeMatch = /^(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/m.exec(rest);
+  if (!closeMatch) return { hasFrontmatter: false, trigger: null };
+  const frontmatter = rest.slice(0, closeMatch.index);
+  const triggerMatch =
+    /^trigger[ \t]*:[ \t]*("([^"\r\n]+)"|'([^'\r\n]+)'|([^#\r\n]+?))[ \t]*(?:#.*)?\r?$/m.exec(
+      frontmatter,
+    );
+  if (!triggerMatch) return { hasFrontmatter: true, trigger: null };
+  const raw = (triggerMatch[2] ?? triggerMatch[3] ?? triggerMatch[4] ?? "").trim();
+  return { hasFrontmatter: true, trigger: raw || null };
+}
+
+function estimateRuleTokens(text) {
+  if (!text) return 0;
+  const cjkMatches = text.match(
+    /[\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef]/g,
+  );
+  const cjkCount = cjkMatches ? cjkMatches.length : 0;
+  const nonCjkCount = text.length - cjkCount;
+  return Math.max(1, Math.round(nonCjkCount / 4 + cjkCount * 1.5));
+}
+
+async function inspectLocalRuleFiles(pluginDir) {
+  const empty = {
+    files: [],
+    skipped: [],
+    totalBytes: 0,
+    totalEstimatedTokens: 0,
+    activeBytes: 0,
+    activeEstimatedTokens: 0,
+    missingFrontmatter: [],
+    nonAlwaysOn: [],
+    oversized: [],
+    nearCap: [],
+    truncatedScan: false,
+  };
+  if (!pluginDir) return empty;
+  let dirStat;
+  try {
+    dirStat = await fs.stat(pluginDir);
+  } catch {
+    return empty;
+  }
+  if (!dirStat.isDirectory()) return empty;
+  const rulesDir = path.join(pluginDir, "rules");
+  const rulesStat = await lstatSafe(rulesDir);
+  if (!rulesStat || rulesStat.isSymbolicLink() || !rulesStat.isDirectory()) {
+    return empty;
+  }
+  let entries;
+  try {
+    entries = await fs.readdir(rulesDir, { withFileTypes: true });
+  } catch {
+    return empty;
+  }
+  const candidates = entries
+    .map((e) => e.name)
+    .filter(
+      (name) =>
+        name &&
+        !name.startsWith(".") &&
+        name.toLowerCase().endsWith(".local.md") &&
+        name.length > ".local.md".length &&
+        !name.includes("/") &&
+        !name.includes("\\") &&
+        !name.includes("\0") &&
+        path.basename(name) === name,
+    )
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+  const truncatedScan = candidates.length > MAX_INSPECTED_LOCAL_RULE_FILES;
+  const files = [];
+  const skipped = [];
+  const missingFrontmatter = [];
+  const invalidTrigger = [];
+  const nonAlwaysOn = [];
+  const oversized = [];
+  const nearCap = [];
+  let totalBytes = 0;
+  let totalEstimatedTokens = 0;
+  let activeBytes = 0;
+  let activeEstimatedTokens = 0;
+
+  for (const name of candidates.slice(0, MAX_INSPECTED_LOCAL_RULE_FILES)) {
+    const fullPath = path.join(rulesDir, name);
+    const st = await lstatSafe(fullPath);
+    if (!st) continue;
+    if (st.isSymbolicLink()) {
+      skipped.push({ name, reason: "symlink" });
+      continue;
+    }
+    if (!st.isFile()) continue;
+    if (st.size > MAX_LOCAL_RULE_BYTES) {
+      skipped.push({
+        name,
+        bytes: st.size,
+        reason: `exceeds ${Math.round(MAX_LOCAL_RULE_BYTES / 1024)}KB limit`,
+      });
+      continue;
+    }
+    let content;
+    try {
+      content = await fs.readFile(fullPath);
+    } catch {
+      skipped.push({ name, reason: "unreadable" });
+      continue;
+    }
+    if (content.length > MAX_LOCAL_RULE_BYTES) {
+      skipped.push({
+        name,
+        bytes: content.length,
+        reason: `exceeds ${Math.round(MAX_LOCAL_RULE_BYTES / 1024)}KB limit`,
+      });
+      continue;
+    }
+    const text = content.toString("utf8");
+    const bytes = content.length;
+    const estimatedTokens = estimateRuleTokens(text);
+    const { hasFrontmatter, trigger } = parseRuleFrontmatterTrigger(text);
+    const alwaysOn = hasFrontmatter && trigger === "always_on";
+    const hasInvalidTrigger = Boolean(
+      hasFrontmatter && trigger && !VALID_LOCAL_RULE_TRIGGERS.has(trigger),
+    );
+    const exceedsCap = bytes > ANTIGRAVITY_RULE_CAP_BYTES;
+    const isNearCap = !exceedsCap && bytes >= ANTIGRAVITY_RULE_NEAR_CAP_BYTES;
+    const item = {
+      name,
+      bytes,
+      estimatedTokens,
+      hasFrontmatter,
+      trigger,
+      hasAlwaysOnFrontmatter: alwaysOn,
+      hasInvalidTrigger,
+      exceedsCap,
+      nearCap: isNearCap,
+      truncatedBytes: exceedsCap ? bytes - ANTIGRAVITY_RULE_CAP_BYTES : 0,
+    };
+    files.push(item);
+    totalBytes += bytes;
+    totalEstimatedTokens += estimatedTokens;
+    if (alwaysOn) {
+      activeBytes += bytes;
+      activeEstimatedTokens += estimatedTokens;
+    } else if (!hasFrontmatter || !trigger) {
+      missingFrontmatter.push(item);
+    } else if (hasInvalidTrigger) {
+      invalidTrigger.push(item);
+    } else {
+      nonAlwaysOn.push(item);
+    }
+    if (exceedsCap) {
+      oversized.push(item);
+    } else if (isNearCap) {
+      nearCap.push(item);
+    }
+  }
+
+  return {
+    files,
+    skipped,
+    totalBytes,
+    totalEstimatedTokens,
+    activeBytes,
+    activeEstimatedTokens,
+    missingFrontmatter,
+    invalidTrigger,
+    nonAlwaysOn,
+    oversized,
+    nearCap,
+    truncatedScan,
+  };
+}
+
 async function isDirSafe(p) {
   try {
     return (await fs.stat(p)).isDirectory();
@@ -1658,9 +2602,30 @@ async function inspectIsolatedPluginDir(isolated) {
     if (!valid) {
       return { ...isolated, status: "broken", mode: "symlink", linkTarget, version: null };
     }
+    if (disabledInConfig) {
+      return {
+        ...isolated,
+        status: "disabled",
+        mode: "symlink",
+        linkTarget,
+        version,
+      };
+    }
+    if (process.platform === "win32") {
+      // Go's os.ReadDir() in agy.exe skips NTFS junctions/symlinks inside config/plugins/
+      // (DirEntry.IsDir() === false), so linked isolated profiles silently fail to load.
+      return {
+        ...isolated,
+        status: "unsupported-link",
+        mode: "symlink",
+        linkTarget,
+        version,
+        reason: "windows-junction-skipped-by-agy",
+      };
+    }
     return {
       ...isolated,
-      status: disabledInConfig ? "disabled" : "ok",
+      status: "ok",
       mode: "symlink",
       linkTarget,
       version,
@@ -1713,9 +2678,21 @@ async function syncIsolatedPluginDir(resolvedSrc, primaryGlobalDir, isolated, op
   await assertRemovableTarget(isolated.pluginDir, isoStat);
   const { preserved: preservedIsoLocalRules, skipped: skippedIsoLocalRules } =
     await snapshotLocalRuleFiles(isolated.pluginDir);
+  const shouldCopyIsolated = process.platform === "win32" && !opts.useLink;
+  // On Windows, copy isolated profiles as real directories because Go's os.ReadDir()
+  // in agy.exe skips NTFS junctions inside config/plugins/ (DirEntry.IsDir() === false).
+  // Seed primary rules/*.local.md missing from the isolated profile without overwriting
+  // isolated-specific overrides (important when migrating legacy Windows junctions).
+  const { preserved: primaryLocalRules } = shouldCopyIsolated
+    ? await snapshotLocalRuleFiles(primaryRealPath)
+    : { preserved: [] };
+  if (shouldCopyIsolated) {
+    await assertSourceFilesPresent(resolvedSrc);
+  }
   await fs.mkdir(path.dirname(isolated.pluginDir), { recursive: true });
-  let mode = "symlink";
+  let mode = shouldCopyIsolated ? "copied" : "symlink";
   let migratedToPrimary = { restored: [], keptExisting: [] };
+  let seededFromPrimary = { restored: [], keptExisting: [] };
   try {
     await removeTargetPath(isolated.pluginDir, isoStat, { quiet: opts.quiet });
   } catch (err) {
@@ -1728,10 +2705,17 @@ async function syncIsolatedPluginDir(resolvedSrc, primaryGlobalDir, isolated, op
         }
         throw syncErr;
       }
-      if (opts.effectiveToolLoading) {
-        await applyToolLoadingToCopiedPluginDir(isolated.pluginDir, opts.effectiveToolLoading);
+      if (opts.effectiveToolLoading || opts.effectiveToolProfile) {
+        await applyToolLoadingToCopiedPluginDir(
+          isolated.pluginDir,
+          opts.effectiveToolLoading || "eager",
+          opts.effectiveToolProfile || "full",
+        );
       }
       await restoreLocalRuleFiles(isolated.pluginDir, preservedIsoLocalRules);
+      if (primaryLocalRules.length > 0) {
+        seededFromPrimary = await restoreLocalRuleFiles(isolated.pluginDir, primaryLocalRules);
+      }
       mode = "copied-in-place";
     } else if (isLockedTargetError(err)) {
       throw formatLockedTargetError(isolated.pluginDir, err);
@@ -1741,31 +2725,62 @@ async function syncIsolatedPluginDir(resolvedSrc, primaryGlobalDir, isolated, op
   }
 
   // Link directly to resolvedSrc in --link dev mode (avoids chained NTFS junctions on Windows),
-  // otherwise link to primaryRealPath so auto-updates to ~/.gemini/config/plugins/agy-fast
-  // propagate immediately to every isolated ACP profile.
+  // otherwise on POSIX link to primaryRealPath so auto-updates to ~/.gemini/config/plugins/agy-fast
+  // propagate immediately to every isolated ACP profile. On Windows, non---link installs copy a
+  // real directory so agy.exe discovers the plugin via os.ReadDir().
   const linkSource = opts.useLink ? resolvedSrc : primaryRealPath;
   if (mode !== "copied-in-place") {
-    const linkType = process.platform === "win32" ? "junction" : "dir";
-    try {
-      await fs.symlink(linkSource, isolated.pluginDir, linkType);
-    } catch (err) {
-      const code = err?.code;
-      if (code === "EPERM" || code === "ENOTSUP" || code === "EXDEV") {
-        await copyRuntimeFiles(resolvedSrc, isolated.pluginDir);
-        if (opts.effectiveToolLoading) {
-          await applyToolLoadingToCopiedPluginDir(isolated.pluginDir, opts.effectiveToolLoading);
-        }
-        await restoreLocalRuleFiles(isolated.pluginDir, preservedIsoLocalRules);
-        mode = "copied";
-      } else {
-        throw err;
+    if (shouldCopyIsolated) {
+      await copyRuntimeFiles(resolvedSrc, isolated.pluginDir);
+      if (opts.effectiveToolLoading || opts.effectiveToolProfile) {
+        await applyToolLoadingToCopiedPluginDir(
+          isolated.pluginDir,
+          opts.effectiveToolLoading || "eager",
+          opts.effectiveToolProfile || "full",
+        );
       }
-    }
-    if (mode === "symlink" && !opts.useLink && preservedIsoLocalRules.length > 0) {
-      migratedToPrimary = await restoreLocalRuleFiles(
-        primaryRealPath,
-        preservedIsoLocalRules,
-      );
+      await restoreLocalRuleFiles(isolated.pluginDir, preservedIsoLocalRules);
+      if (primaryLocalRules.length > 0) {
+        seededFromPrimary = await restoreLocalRuleFiles(isolated.pluginDir, primaryLocalRules);
+      }
+      mode = "copied";
+    } else {
+      const linkType = process.platform === "win32" ? "junction" : "dir";
+      try {
+        await fs.symlink(linkSource, isolated.pluginDir, linkType);
+      } catch (err) {
+        const code = err?.code;
+        if (code === "EPERM" || code === "ENOTSUP" || code === "EXDEV") {
+          await copyRuntimeFiles(resolvedSrc, isolated.pluginDir);
+          if (opts.effectiveToolLoading || opts.effectiveToolProfile) {
+            await applyToolLoadingToCopiedPluginDir(
+              isolated.pluginDir,
+              opts.effectiveToolLoading || "eager",
+              opts.effectiveToolProfile || "full",
+            );
+          }
+          await restoreLocalRuleFiles(isolated.pluginDir, preservedIsoLocalRules);
+          if (!opts.useLink) {
+            const { preserved: fallbackPrimaryRules } =
+              await snapshotLocalRuleFiles(primaryRealPath);
+            if (fallbackPrimaryRules.length > 0) {
+              seededFromPrimary = await restoreLocalRuleFiles(
+                isolated.pluginDir,
+                fallbackPrimaryRules,
+              );
+            }
+          }
+          mode = "copied";
+        } else {
+          throw err;
+        }
+      }
+      if (mode === "symlink" && !opts.useLink && preservedIsoLocalRules.length > 0) {
+        migratedToPrimary = await restoreLocalRuleFiles(
+          primaryRealPath,
+          preservedIsoLocalRules,
+        );
+      }
     }
   }
 
@@ -1791,8 +2806,18 @@ async function syncIsolatedPluginDir(resolvedSrc, primaryGlobalDir, isolated, op
       console.log(
         `Note: ${isolated.pluginDir} was locked by a running process; updated files atomically in-place. Reload your host window to load the new MCP server.`,
       );
+      if (seededFromPrimary.restored.length > 0) {
+        console.log(
+          `Seeded local rule file(s) from primary into ${isolated.label}: ${seededFromPrimary.restored.map((n) => `rules/${n}`).join(", ")}`,
+        );
+      }
     } else {
       console.log(`Synced ${isolated.label} (copied): ${isolated.pluginDir}`);
+      if (seededFromPrimary.restored.length > 0) {
+        console.log(
+          `Seeded local rule file(s) from primary into ${isolated.label}: ${seededFromPrimary.restored.map((n) => `rules/${n}`).join(", ")}`,
+        );
+      }
     }
     if (skippedIsoLocalRules.length > 0) {
       console.log(
@@ -2029,9 +3054,16 @@ async function inspectLocalAntigravityStorage() {
 async function inspectHostContextHygiene(workspaceDir = process.cwd()) {
   const deadlineMs = Date.now() + HOST_HYGIENE_SCAN_BUDGET_MS;
   const home = getHomeDir();
-  const geminiRoot = process.env.GEMINI_HOME?.trim()
-    ? path.resolve(expandHomePath(process.env.GEMINI_HOME.trim()))
-    : path.join(home, ".gemini");
+  const defaultGeminiRoot = path.join(home, ".gemini");
+  const customGeminiHomeRaw = process.env.GEMINI_HOME?.trim() || "";
+  const geminiRoot = customGeminiHomeRaw
+    ? path.resolve(expandHomePath(customGeminiHomeRaw))
+    : defaultGeminiRoot;
+  const isCustomGeminiHome =
+    Boolean(customGeminiHomeRaw) &&
+    toComparePath(await canonicalizeExistingPath(geminiRoot)) !==
+      toComparePath(await canonicalizeExistingPath(defaultGeminiRoot));
+  const globalRulePrefix = isCustomGeminiHome ? "$GEMINI_HOME" : "~/.gemini";
 
   // 1. Check workspace & global rule files against Antigravity 24,000 B cap
   //    (verified on Desktop v2.34-v2.36 / CLI v1.5.x, rules.go:736)
@@ -2070,7 +3102,7 @@ async function inspectHostContextHygiene(workspaceDir = process.cwd()) {
   }
   for (const globalName of ["AGENTS.md", "GEMINI.md"]) {
     ruleCandidates.push({
-      label: `~/.gemini/${globalName}`,
+      label: `${globalRulePrefix}/${globalName}`,
       filePath: path.join(geminiRoot, globalName),
     });
   }
@@ -2180,52 +3212,381 @@ async function inspectHostContextHygiene(workspaceDir = process.cwd()) {
   };
 }
 
+async function isExecutableFile(filePath) {
+  try {
+    const st = await fs.stat(filePath);
+    if (!st.isFile()) return false;
+    if (process.platform !== "win32") {
+      await fs.access(filePath, fsConstants.X_OK);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function findBundledRipgrep() {
+  if (process.env.AGY_FAST_DISABLE_BUNDLED_RG === "1") {
+    return null;
+  }
+  const home = getHomeDir();
+  const rgName = process.platform === "win32" ? "rg.exe" : "rg";
+  const resourceDirs =
+    process.platform === "darwin" ? ["Resources", "resources"] : ["resources"];
+  const relSuffixes = [
+    path.join("app", "node_modules", "@vscode", "ripgrep", "bin", rgName),
+    path.join("app", "node_modules.asar.unpacked", "@vscode", "ripgrep", "bin", rgName),
+  ];
+  const roots = [];
+  if (process.env.AGY_FAST_IDE_ROOT?.trim()) roots.push(process.env.AGY_FAST_IDE_ROOT.trim());
+  if (process.platform === "darwin") {
+    for (const base of ["/Applications", path.join(home, "Applications")]) {
+      for (const app of ["Antigravity IDE.app", "Antigravity.app", "Visual Studio Code.app", "Cursor.app"]) {
+        roots.push(path.join(base, app, "Contents"));
+      }
+    }
+  } else if (process.platform === "win32") {
+    for (const base of [
+      process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "Programs") : "",
+      process.env.ProgramFiles || "",
+      process.env["ProgramFiles(x86)"] || "",
+    ]) {
+      if (!base) continue;
+      for (const app of ["Antigravity IDE", "Antigravity", "Microsoft VS Code", "cursor"]) {
+        roots.push(path.join(base, app));
+      }
+    }
+  } else {
+    roots.push(
+      "/opt/antigravity-ide",
+      "/usr/share/antigravity-ide",
+      "/opt/Antigravity",
+      "/usr/share/code",
+      "/opt/visual-studio-code",
+      "/usr/share/cursor",
+    );
+  }
+  for (const r of roots) {
+    for (const resDir of resourceDirs) {
+      for (const rel of relSuffixes) {
+        const cand = path.join(r, resDir, rel);
+        if (await isExecutableFile(cand)) return cand;
+      }
+    }
+  }
+  return null;
+}
+
+async function inspectSpillCache() {
+  const paths = resolveSpillCachePaths();
+  const rawEnv = process.env.AGY_FAST_SPILL?.trim() || "";
+  const customCache = process.env.AGY_FAST_CACHE_DIR?.trim() || "";
+  const geminiHome = process.env.GEMINI_HOME?.trim() || "";
+  const result = {
+    enabled: true,
+    source: "default",
+    envValue: null,
+    ...(rawEnv ? { envOverride: "AGY_FAST_SPILL" } : {}),
+    cacheDir: paths?.cacheDir ?? null,
+    spillDir: paths?.spillDir ?? null,
+    fileCount: 0,
+    totalBytes: 0,
+    expiredCount: 0,
+    orphanedStagingCount: 0,
+    truncatedScan: false,
+    unsafePath: false,
+  };
+
+  const primaryCheck = paths
+    ? await verifySafeCacheDir(paths.cacheDir, paths.strictDirs.slice(0, -1))
+    : { safeDir: null, unsafe: false };
+  if (primaryCheck.unsafe) {
+    result.unsafePath = true;
+  }
+
+  const updaterCacheDir = getUpdaterCacheDir();
+  const sameAsPrimary =
+    Boolean(paths?.cacheDir) &&
+    toComparePath(updaterCacheDir) === toComparePath(paths.cacheDir);
+  let updaterCheck = primaryCheck;
+  if (!sameAsPrimary) {
+    const updaterOwnedDirs = customCache
+      ? [updaterCacheDir]
+      : [path.dirname(updaterCacheDir), updaterCacheDir];
+    updaterCheck = await verifySafeCacheDir(updaterCacheDir, updaterOwnedDirs);
+    if (updaterCheck.unsafe) {
+      result.unsafePath = true;
+    }
+  }
+
+  if (rawEnv) {
+    result.enabled = !SPILL_DISABLED_VALUES.has(rawEnv.toLowerCase());
+    result.source = "env";
+    result.envValue = rawEnv;
+  } else {
+    const primaryCfg = primaryCheck.safeDir
+      ? await readSafeCacheConfigJson(primaryCheck.safeDir)
+      : null;
+    const primaryVal = primaryCfg ? parseSpillConfigValue(primaryCfg.spill) : null;
+    if (primaryVal !== null) {
+      result.enabled = primaryVal;
+      result.source = "config";
+    } else if (!customCache && geminiHome && updaterCheck.safeDir) {
+      const sameRealDir =
+        Boolean(primaryCheck.safeDir) &&
+        toComparePath(updaterCheck.safeDir) === toComparePath(primaryCheck.safeDir);
+      if (!sameRealDir) {
+        const fallbackCfg = await readSafeCacheConfigJson(updaterCheck.safeDir);
+        const fallbackVal = fallbackCfg ? parseSpillConfigValue(fallbackCfg.spill) : null;
+        if (fallbackVal !== null) {
+          result.enabled = fallbackVal;
+          result.source = "config";
+        }
+      }
+    }
+  }
+
+  const stagingScanDirs = [];
+  const seenStagingKeys = new Set();
+  for (const dir of [updaterCheck.safeDir, primaryCheck.safeDir]) {
+    if (!dir) continue;
+    const key = toComparePath(dir);
+    if (seenStagingKeys.has(key)) continue;
+    seenStagingKeys.add(key);
+    stagingScanDirs.push(dir);
+  }
+  for (const dir of stagingScanDirs) {
+    try {
+      const cacheEntries = await fs.readdir(dir);
+      const boundedCacheEntries = cacheEntries.slice(0, SPILL_SCAN_MAX_ENTRIES);
+      for (const name of boundedCacheEntries) {
+        if (!STAGING_DIR_RE.test(name)) continue;
+        const st = await tryLstat(path.join(dir, name));
+        if (isSafeOwnedEntry(st, "dir")) {
+          result.orphanedStagingCount++;
+        }
+      }
+    } catch {
+      // Strictly read-only fail-open
+    }
+  }
+
+  if (!primaryCheck.safeDir) {
+    return result;
+  }
+
+  const spillDirPath = path.join(primaryCheck.safeDir, "spills");
+  const spillDirStat = await tryLstat(spillDirPath);
+  if (!spillDirStat) {
+    return result;
+  }
+  if (!isSafeOwnedEntry(spillDirStat, "dir")) {
+    result.unsafePath = true;
+    return result;
+  }
+
+  try {
+    const realSpill = await fs.realpath(spillDirPath);
+    if (
+      toComparePath(path.dirname(realSpill)) !== toComparePath(primaryCheck.safeDir) ||
+      path.basename(realSpill) !== "spills"
+    ) {
+      result.unsafePath = true;
+      return result;
+    }
+    const entries = await fs.readdir(realSpill);
+    if (entries.length > SPILL_SCAN_MAX_ENTRIES) {
+      result.truncatedScan = true;
+    }
+    const boundedEntries = entries.slice(0, SPILL_SCAN_MAX_ENTRIES);
+    const cutoffMs = Date.now() - SPILL_TTL_MS;
+    for (const name of boundedEntries) {
+      if (!SPILL_FILENAME_RE.test(name)) continue;
+      const st = await tryLstat(path.join(realSpill, name));
+      if (!st || st.isSymbolicLink() || !st.isFile()) continue;
+      result.fileCount++;
+      result.totalBytes += st.size;
+      if (st.mtimeMs < cutoffMs) {
+        result.expiredCount++;
+      }
+    }
+  } catch {
+    // Strictly read-only fail-open
+  }
+
+  return result;
+}
+
 async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
+  const emitJson = Boolean(doctorOpts.json);
+  const printText = !quiet && !emitJson;
   const nodeVer = checkNodeVersion();
-  const hasRg = hasCommand("rg", ["--version"]);
+  const explicitRgRaw = process.env.AGY_FAST_RG_PATH?.trim() || "";
+  const explicitRg =
+    explicitRgRaw && (await isExecutableFile(explicitRgRaw))
+      ? path.resolve(explicitRgRaw)
+      : null;
+  const rawEnvPath = (() => {
+    if (process.platform !== "win32") return process.env.PATH ?? "";
+    const keys = Object.keys(process.env);
+    for (let i = keys.length - 1; i >= 0; i--) {
+      const k = keys[i];
+      if (k.toUpperCase() === "PATH" && process.env[k] !== undefined) {
+        return process.env[k];
+      }
+    }
+    return "";
+  })();
+  const hasEmptyPathIsolation = rawEnvPath.trim() === "";
+  const hasPathRg = !explicitRgRaw && !hasEmptyPathIsolation && hasCommand("rg", ["--version"]);
+  const bundledRg =
+    !explicitRgRaw && !hasEmptyPathIsolation && !hasPathRg
+      ? await findBundledRipgrep()
+      : null;
+  const hasRg = Boolean(explicitRg) || hasPathRg || Boolean(bundledRg);
   const hasAgy = hasCommand("agy", ["--version"]);
-  const exists = await pathExists(targetDir);
+  const dstLstat = await lstatSafe(targetDir);
 
   const report = {
+    ok: false,
     nodeVersion: nodeVer,
     ripgrep: hasRg,
     agyCli: hasAgy,
     targetDir,
-    installed: exists,
+    installed: Boolean(dstLstat),
+    brokenSymlink: false,
+    notDirectory: false,
+    error: null,
+    mcpError: null,
+    hookError: null,
+    version: null,
     mcpTools: [],
     hookLatencyMs: null,
     hookBytes: null,
+    toolLoading: null,
+    toolProfile: null,
+    hostCompat: null,
+    updater: null,
     agyValidated: null,
+    isolatedProfiles: [],
+    binShims: [],
+    spillCache: null,
     localStorage: null,
     hostHygiene: null,
+    localRules: null,
   };
 
-  if (!exists) {
-    if (!quiet) {
+  if (!dstLstat) {
+    if (emitJson) {
+      process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    } else if (printText) {
       console.log(`agy-fast is not installed at: ${targetDir}`);
+    }
+    return { ok: false, report };
+  }
+
+  let dstStat = null;
+  let dstStatErr = null;
+  try {
+    dstStat = await fs.stat(targetDir);
+  } catch (err) {
+    dstStatErr = err;
+  }
+
+  if (!dstStat) {
+    const isSymlink = dstLstat.isSymbolicLink();
+    let linkTarget = "";
+    if (isSymlink) {
+      try {
+        linkTarget = await fs.readlink(targetDir);
+      } catch {
+        // Ignore readlink failure
+      }
+      report.brokenSymlink = true;
+      report.error = linkTarget
+        ? `Broken symlink at ${targetDir} -> ${linkTarget} (${dstStatErr?.code || "target missing"})`
+        : `Broken symlink at ${targetDir} (${dstStatErr instanceof Error ? dstStatErr.message : String(dstStatErr || "target missing")})`;
+    } else {
+      report.error = `Cannot access ${targetDir}: ${dstStatErr instanceof Error ? dstStatErr.message : String(dstStatErr)}`;
+    }
+    if (emitJson) {
+      process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    } else if (printText) {
+      console.log(`agy-fast installation is broken at: ${targetDir}`);
+      console.log(`  - Error       : ${report.error}`);
+    }
+    return { ok: false, report };
+  }
+
+  if (!dstStat.isDirectory()) {
+    report.notDirectory = true;
+    report.error = `Plugin path is not a directory: ${targetDir}`;
+    if (emitJson) {
+      process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    } else if (printText) {
+      console.log(`agy-fast installation is invalid at: ${targetDir}`);
+      console.log(`  - Error       : ${report.error}`);
     }
     return { ok: false, report };
   }
 
   const mcpPath = path.join(targetDir, "dist", "mcp-server.mjs");
   const hookPath = path.join(targetDir, "dist", "session-start.mjs");
-  const mcpCheck = await verifyMcpServerLive(mcpPath);
-  const hookCheck = await verifySessionStartLive(hookPath, targetDir);
+  const installedMcpCfg = await readJsonSafe(path.join(targetDir, "mcp_config.json"));
+  const { configuredTools, mcpServerArgs } = extractConfiguredMcpTools(installedMcpCfg);
+  const mcpConfigTools = configuredTools || EXPECTED_MCP_TOOLS;
+  const installedProfile = configuredTools ? inferToolProfileFromList(configuredTools) : "full";
+  let mcpCheck = { protocolVersion: null, tools: [], applyEditsSchemaType: "unknown" };
+  try {
+    const mcpStat = await fs.stat(mcpPath);
+    if (!mcpStat.isFile()) {
+      report.mcpError = `MCP server entrypoint is not a file: ${mcpPath}`;
+    } else {
+      mcpCheck = await verifyMcpServerLive(mcpPath, mcpServerArgs);
+    }
+  } catch (err) {
+    if (err?.code === "ENOENT" || err?.code === "ENOTDIR") {
+      report.mcpError = `Missing MCP server entrypoint: ${mcpPath}`;
+    } else {
+      report.mcpError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  let hookCheck = { durationMs: null, bytes: 0 };
+  try {
+    const hookStat = await fs.stat(hookPath);
+    if (!hookStat.isFile()) {
+      report.hookError = `SessionStart hook entrypoint is not a file: ${hookPath}`;
+    } else {
+      hookCheck = await verifySessionStartLive(hookPath, targetDir);
+    }
+  } catch (err) {
+    if (err?.code === "ENOENT" || err?.code === "ENOTDIR") {
+      report.hookError = `Missing SessionStart hook entrypoint: ${hookPath}`;
+    } else {
+      report.hookError = err instanceof Error ? err.message : String(err);
+    }
+  }
 
   report.mcpTools = mcpCheck.tools;
   report.hookLatencyMs = hookCheck.durationMs;
-  report.hookBytes = hookCheck.bytes;
+  report.hookBytes = report.hookError ? null : hookCheck.bytes;
 
   if (hasAgy) {
-    const valRes = spawnCliSync("agy", ["plugin", "validate", "--strict", targetDir], {
-      encoding: "utf8",
-      timeout: 10_000,
-    });
-    report.agyValidated = !valRes.error && valRes.status === 0;
-    report.agyValidateOutput = [valRes.error?.message, valRes.stdout, valRes.stderr]
-      .filter((s) => typeof s === "string" && s.trim())
-      .join("\n")
-      .trim();
+    try {
+      const valRes = spawnCliSync("agy", ["plugin", "validate", "--strict", targetDir], {
+        encoding: "utf8",
+        timeout: 10_000,
+      });
+      report.agyValidated = !valRes.error && valRes.status === 0;
+      report.agyValidateOutput = [valRes.error?.message, valRes.stdout, valRes.stderr]
+        .filter((s) => typeof s === "string" && s.trim())
+        .join("\n")
+        .trim();
+    } catch (err) {
+      report.agyValidated = false;
+      report.agyValidateOutput = err instanceof Error ? err.message : String(err);
+    }
   }
 
   const manifest = await readJsonSafe(path.join(targetDir, "plugin.json"));
@@ -2235,41 +3596,36 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
   const statePath = await getUpdaterStatePath(targetDir);
   const updaterCfg = (await readJsonSafe(path.join(cacheDir, "config.json"))) || {};
   const updaterState = (await readJsonSafe(statePath)) || {};
-  const effectiveAutoMode =
-    process.env.AGY_FAST_AUTO_UPDATE?.trim().toLowerCase() ||
-    updaterCfg.autoUpdate ||
-    "notify";
-  const effectiveInterval =
-    process.env.AGY_FAST_UPDATE_INTERVAL_HOURS?.trim() ||
-    updaterCfg.checkIntervalHours ||
-    4;
-  const effectiveChannel =
-    process.env.AGY_FAST_UPDATE_CHANNEL?.trim().toLowerCase() ||
-    updaterCfg.channel ||
-    "release";
-  const rawEnvEditsFormat = process.env.AGY_FAST_EDITS_FORMAT?.trim().toLowerCase() || "";
-  const validEnvEditsFormat = ["auto", "array", "string"].includes(rawEnvEditsFormat)
-    ? rawEnvEditsFormat
-    : "";
-  const validCfgEditsFormat =
-    typeof updaterCfg.editsFormat === "string" &&
-    ["auto", "array", "string"].includes(updaterCfg.editsFormat.trim().toLowerCase())
-      ? updaterCfg.editsFormat.trim().toLowerCase()
-      : "";
-  const effectiveEditsFormat = validEnvEditsFormat || validCfgEditsFormat || "auto";
-  const effectiveToolLoading =
-    parseToolLoadingValue(process.env.AGY_FAST_TOOL_LOADING || "") ||
-    parseToolLoadingValue(updaterCfg.toolLoading) ||
-    "eager";
-  const installedMcpCfg = await readJsonSafe(path.join(targetDir, "mcp_config.json"));
+  const { saved, effective, envOverrides, invalidEnvOverrides } = resolveEffectiveConfig(
+    updaterCfg,
+    process.env,
+  );
+  const effectiveAutoMode = effective.autoUpdate;
+  const effectiveInterval = effective.checkIntervalHours;
+  const effectiveChannel = effective.channel;
+  const effectiveRepoUrl = effective.repoUrl;
+  const effectiveEditsFormat = effective.editsFormat;
+  const effectiveToolLoading = effective.toolLoading;
+  const effectiveToolProfile = effective.toolProfile;
+  const effectiveProfileTools = TOOL_PROFILES[effectiveToolProfile] || EXPECTED_MCP_TOOLS;
   const installedToolsMap =
     installedMcpCfg?.mcpServers?.fast?.tools &&
     typeof installedMcpCfg.mcpServers.fast.tools === "object"
       ? installedMcpCfg.mcpServers.fast.tools
       : {};
-  const eagerToolCount = EXPECTED_MCP_TOOLS.filter(
+  const eagerToolCount = mcpConfigTools.filter(
     (t) => installedToolsMap?.[t]?.eager === true,
   ).length;
+  const extraEagerCount = EXPECTED_MCP_TOOLS.filter(
+    (t) => !mcpConfigTools.includes(t) && installedToolsMap?.[t]?.eager === true,
+  ).length;
+  const totalEagerCount = eagerToolCount + extraEagerCount;
+  const toolLoadingMismatch =
+    (effectiveToolLoading === "lazy" && totalEagerCount > 0) ||
+    (effectiveToolLoading === "eager" && eagerToolCount < mcpConfigTools.length);
+  const profileMismatch =
+    !sameToolSet(effectiveProfileTools, mcpConfigTools) ||
+    (!report.mcpError && !sameToolSet(effectiveProfileTools, mcpCheck.tools));
   const rawHostOverride = process.env.AGY_FAST_HOST?.trim() || "";
   const validHostOverride =
     /^(?:cli|desktop|app|antigravity|ide|unknown)(?:[@\-/\s]v?\d+\.\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?)?$/i.test(
@@ -2287,12 +3643,87 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
         ),
       )
     : [];
+
+  const availCmp = updaterState.availableVersion
+    ? compareSemverSimple(updaterState.availableVersion, installedVersion)
+    : null;
+  const hasFreshSemverUpdate =
+    Boolean(updaterState.availableVersion) && (availCmp === null || availCmp > 0);
+  const skipCmp = updaterState.skippedVersion
+    ? compareSemverSimple(updaterState.skippedVersion, installedVersion)
+    : null;
+  const hasActiveSkip =
+    Boolean(updaterState.skippedVersion) && (skipCmp === null || skipCmp > 0);
+  const hasMainUpdate =
+    !updaterState.availableVersion &&
+    Boolean(updaterState.availableCommit) &&
+    updaterState.availableCommit !== updaterState.lastAppliedCommit;
+  const hasUnskippedSemverUpdate =
+    hasFreshSemverUpdate &&
+    (!hasActiveSkip || updaterState.availableVersion !== updaterState.skippedVersion);
+  const updaterEnvOverrides = Object.fromEntries(
+    Object.entries(envOverrides).filter(([k]) =>
+      ["autoUpdate", "checkIntervalHours", "channel", "repoUrl"].includes(k),
+    ),
+  );
+
+  report.version = installedVersion;
+  report.toolLoading = {
+    effective: effectiveToolLoading,
+    saved: saved.toolLoading,
+    eagerCount: eagerToolCount,
+    expectedCount: mcpConfigTools.length,
+    mismatch: toolLoadingMismatch,
+    profile: effectiveToolProfile,
+    installedProfile,
+    profileMismatch,
+    ...(envOverrides.toolLoading ? { envOverride: envOverrides.toolLoading } : {}),
+    ...(envOverrides.toolProfile ? { profileEnvOverride: envOverrides.toolProfile } : {}),
+  };
+  report.toolProfile = {
+    effective: effectiveToolProfile,
+    saved: saved.toolProfile,
+    installed: installedProfile,
+    expectedTools: [...effectiveProfileTools],
+    configuredTools: [...mcpConfigTools],
+    mismatch: profileMismatch,
+    ...(envOverrides.toolProfile ? { envOverride: envOverrides.toolProfile } : {}),
+  };
+  report.hostCompat = {
+    editsFormat: effectiveEditsFormat,
+    activeEditsSchemaType: mcpCheck.applyEditsSchemaType,
+    host: hostEnvLabel,
+    ...(envOverrides.editsFormat ? { envOverride: envOverrides.editsFormat } : {}),
+  };
+  report.updater = {
+    mode: effectiveAutoMode,
+    intervalHours: effectiveInterval,
+    channel: effectiveChannel,
+    repoUrl: effectiveRepoUrl,
+    isCustomRepo: effectiveRepoUrl !== DEFAULT_REPO_URL,
+    envOverrides: updaterEnvOverrides,
+    ...(invalidEnvOverrides.repoUrl ? { invalidRepoEnv: invalidEnvOverrides.repoUrl.value } : {}),
+    lastCheckAt: updaterState.lastCheckAt || null,
+    availableVersion: hasUnskippedSemverUpdate ? updaterState.availableVersion : null,
+    availableRef: hasMainUpdate ? updaterState.availableRef || "main" : null,
+    availableCommit: hasMainUpdate ? updaterState.availableCommit : null,
+    availableReleaseUrl:
+      (hasUnskippedSemverUpdate || hasMainUpdate) && updaterState.availableReleaseUrl
+        ? updaterState.availableReleaseUrl
+        : null,
+    skippedVersion: hasActiveSkip ? updaterState.skippedVersion : null,
+    lastError: updaterState.lastError || null,
+  };
   report.isolatedProfiles = isolatedProfiles;
+  report.spillCache = await inspectSpillCache();
   report.localStorage = doctorOpts.checkStorage
     ? await inspectLocalAntigravityStorage()
     : null;
   report.hostHygiene = doctorOpts.checkHygiene
     ? await inspectHostContextHygiene(doctorOpts.workspaceDir || process.cwd())
+    : null;
+  report.localRules = doctorOpts.checkHygiene
+    ? await inspectLocalRuleFiles(targetDir)
     : null;
 
   const binShims = doctorOpts.skipBinShims
@@ -2300,55 +3731,176 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
     : await collectBinShimStatuses(targetDir, doctorOpts.binShimDir || "");
   report.binShims = binShims;
 
-  const missingTools = EXPECTED_MCP_TOOLS.filter((t) => !mcpCheck.tools.includes(t));
-  const hasAllExpectedTools = missingTools.length === 0;
+  const isSymlinkInstall = dstLstat.isSymbolicLink();
+  const isGitCloneInstall =
+    !isSymlinkInstall && (await pathExists(path.join(targetDir, ".git")));
+  const installKind = isSymlinkInstall ? "symlink" : isGitCloneInstall ? "git-clone" : "copied";
+  const isNonGlobalTarget =
+    (await canonicalizeEntryComparePath(targetDir)) !==
+    (await canonicalizeEntryComparePath(getGlobalPluginDir()));
+
+  const missingTools = mcpConfigTools.filter((t) => !mcpCheck.tools.includes(t));
+  const unexpectedTools = mcpCheck.tools.filter((t) => !mcpConfigTools.includes(t));
+  const hasAllExpectedTools = missingTools.length === 0 && unexpectedTools.length === 0;
   const hasLocalRules =
     report.agyValidated === false ? await hasLocalRuleFiles(targetDir) : false;
+  const hasBrokenIsolated = isolatedProfiles.some(
+    (iso) =>
+      iso.status === "broken" ||
+      (iso.status === "unsupported-link" && !doctorOpts.allowLinkedIsolated),
+  );
+  const hasBrokenBinShims =
+    Boolean(doctorOpts.checkBinShims) &&
+    binShims.some((b) => b.status === "broken");
+  const probeErrors = [report.mcpError, report.hookError].filter(Boolean);
+  if (probeErrors.length > 0) {
+    report.error = probeErrors.join("; ");
+  }
+  const ok =
+    !report.mcpError &&
+    !report.hookError &&
+    hasAllExpectedTools &&
+    hookCheck.bytes > 0 &&
+    !hasBrokenIsolated &&
+    !hasBrokenBinShims &&
+    (report.agyValidated === null || report.agyValidated === true);
+  report.ok = ok;
 
-  if (!quiet) {
+  if (emitJson) {
+    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+  } else if (printText) {
     console.log("agy-fast health check:");
     console.log(`  - Plugin path : ${targetDir}`);
     console.log(`  - Version     : v${installedVersion}`);
     console.log(`  - Node.js     : v${nodeVer} (OK)`);
     console.log(
-      `  - ripgrep (rg): ${hasRg ? "available (fast search active)" : "not found (automatic Node.js fallback active)"}`,
-    );
-    console.log(
-      `  - MCP server  : ${
-        hasAllExpectedTools
-          ? `OK (${mcpCheck.tools.length} tools: ${mcpCheck.tools.join(", ")})`
-          : `FAILED (missing: ${missingTools.join(", ")}; found: ${mcpCheck.tools.join(", ") || "none"})`
+      `  - ripgrep (rg): ${
+        explicitRg
+          ? `available via AGY_FAST_RG_PATH (${explicitRg})`
+          : hasPathRg
+            ? "available (fast search active)"
+            : bundledRg
+              ? `available via IDE bundle (${bundledRg})`
+              : "not found (automatic Node.js fallback active)"
       }`,
     );
+    const mcpMismatchDetails = [];
+    if (missingTools.length > 0) mcpMismatchDetails.push(`missing: ${missingTools.join(", ")}`);
+    if (unexpectedTools.length > 0) {
+      mcpMismatchDetails.push(`unexpected: ${unexpectedTools.join(", ")}`);
+    }
+    mcpMismatchDetails.push(`found: ${mcpCheck.tools.join(", ") || "none"}`);
     console.log(
-      `  - Tool loading: ${effectiveToolLoading} (${eagerToolCount}/${EXPECTED_MCP_TOOLS.length} tools eager in mcp_config.json)`,
+      `  - MCP server  : ${
+        report.mcpError
+          ? `FAILED (${report.mcpError})`
+          : hasAllExpectedTools
+            ? `OK (${mcpCheck.tools.length} tools: ${mcpCheck.tools.join(", ")})`
+            : `FAILED (${mcpMismatchDetails.join("; ")})`
+      }`,
+    );
+    const profileSuffix = profileMismatch
+      ? `; profile=${effectiveToolProfile}, mcp_config.json=${installedProfile}`
+      : effectiveToolProfile !== "full" || envOverrides.toolProfile
+        ? `; profile=${effectiveToolProfile}`
+        : "";
+    const toolLoadingEnvVars = [
+      envOverrides.toolLoading,
+      envOverrides.toolProfile,
+    ].filter(Boolean);
+    const toolLoadingEnvTag =
+      toolLoadingEnvVars.length > 0 ? ` [env: ${toolLoadingEnvVars.join(", ")}]` : "";
+    console.log(
+      `  - Tool loading: ${effectiveToolLoading} (${eagerToolCount}/${mcpConfigTools.length} tools eager in mcp_config.json${profileSuffix})${toolLoadingEnvTag}`,
+    );
+    const installerScriptPath = path.join(targetDir, "scripts", "install.mjs");
+    const targetFlag = isNonGlobalTarget ? ` --target "${targetDir}"` : "";
+    if (toolLoadingMismatch) {
+      if (envOverrides.toolLoading) {
+        if (installKind === "symlink" || installKind === "git-clone") {
+          console.log(
+            `      Hint: AGY_FAST_TOOL_LOADING=${effectiveToolLoading} differs from mcp_config.json (${installKind} install is not rewritten automatically; unset env or edit mcp_config.json manually).`,
+          );
+        } else {
+          console.log(
+            `      Hint: AGY_FAST_TOOL_LOADING=${effectiveToolLoading} overrides mcp_config.json; unset it or run 'node "${installerScriptPath}" config --tool-loading ${effectiveToolLoading}${targetFlag}' to persist & sync.`,
+          );
+        }
+      } else if (installKind === "symlink" || installKind === "git-clone") {
+        console.log(
+          `      Hint: toolLoading='${effectiveToolLoading}' differs from mcp_config.json (skipped automatic rewrite for ${installKind} install; edit mcp_config.json manually or reinstall as a copied install).`,
+        );
+      } else {
+        console.log(
+          `      Hint: run 'node "${installerScriptPath}" config --tool-loading ${effectiveToolLoading}${targetFlag}' to sync mcp_config.json.`,
+        );
+      }
+    }
+    if (profileMismatch) {
+      const installedDesc = `${installedProfile}: ${mcpConfigTools.length} tool${mcpConfigTools.length === 1 ? "" : "s"}`;
+      if (envOverrides.toolProfile) {
+        if (installKind === "symlink" || installKind === "git-clone") {
+          console.log(
+            `      Hint: AGY_FAST_PROFILE=${effectiveToolProfile} differs from mcp_config.json (${installedDesc}; ${installKind} install is not rewritten automatically; unset env or edit mcp_config.json manually).`,
+          );
+        } else {
+          console.log(
+            `      Hint: AGY_FAST_PROFILE=${effectiveToolProfile} overrides mcp_config.json (${installedDesc}); unset it or run 'node "${installerScriptPath}" config --profile ${effectiveToolProfile}${targetFlag}' to persist & sync.`,
+          );
+        }
+      } else if (installKind === "symlink" || installKind === "git-clone") {
+        console.log(
+          `      Hint: toolProfile='${effectiveToolProfile}' differs from mcp_config.json (${installedDesc}; skipped automatic rewrite for ${installKind} install; edit mcp_config.json manually or reinstall as a copied install).`,
+        );
+      } else {
+        console.log(
+          `      Hint: run 'node "${installerScriptPath}" config --profile ${effectiveToolProfile}${targetFlag}' to sync mcp_config.json (currently ${installedDesc}).`,
+        );
+      }
+    }
+    console.log(
+      `  - Host compat : editsFormat=${effectiveEditsFormat} (active edits schema: ${mcpCheck.applyEditsSchemaType}; host=${hostEnvLabel})${envOverrides.editsFormat ? ` [env: ${envOverrides.editsFormat}]` : ""}`,
     );
     console.log(
-      `  - Host compat : editsFormat=${effectiveEditsFormat} (active edits schema: ${mcpCheck.applyEditsSchemaType}; host=${hostEnvLabel})`,
+      `  - SessionStart: ${
+        report.hookError
+          ? `FAILED (${report.hookError})`
+          : `${hookCheck.bytes > 0 ? "OK" : "EMPTY (FAILED)"} (${hookCheck.durationMs}ms, ${hookCheck.bytes} bytes)`
+      }`,
     );
-    console.log(
-      `  - SessionStart: ${hookCheck.bytes > 0 ? "OK" : "EMPTY (FAILED)"} (${hookCheck.durationMs}ms, ${hookCheck.bytes} bytes)`,
-    );
-    const availCmp = updaterState.availableVersion
-      ? compareSemverSimple(updaterState.availableVersion, installedVersion)
-      : null;
-    const hasFreshSemverUpdate =
-      Boolean(updaterState.availableVersion) && (availCmp === null || availCmp > 0);
-    const skipCmp = updaterState.skippedVersion
-      ? compareSemverSimple(updaterState.skippedVersion, installedVersion)
-      : null;
-    const hasActiveSkip =
-      Boolean(updaterState.skippedVersion) && (skipCmp === null || skipCmp > 0);
-    const hasMainUpdate =
-      !updaterState.availableVersion &&
-      Boolean(updaterState.availableCommit) &&
-      updaterState.availableCommit !== updaterState.lastAppliedCommit;
+    const sc = report.spillCache;
+    if (sc) {
+      const spillParts = [];
+      if (sc.source === "config" && !sc.enabled) {
+        spillParts.push("config.json");
+      }
+      const countLabel = sc.truncatedScan ? `${sc.fileCount}+` : `${sc.fileCount}`;
+      const fileWord = sc.fileCount === 1 ? "file" : "files";
+      if (sc.fileCount > 0) {
+        spillParts.push(`${countLabel} ${fileWord}, ${formatByteSize(sc.totalBytes)}`);
+      } else {
+        spillParts.push("0 files");
+      }
+      if (sc.expiredCount > 0) {
+        spillParts.push(`${sc.expiredCount} expired >24h`);
+      }
+      if (sc.orphanedStagingCount > 0) {
+        spillParts.push(`${sc.orphanedStagingCount} orphaned staging dir(s)`);
+      }
+      if (sc.unsafePath) {
+        spillParts.push("unsafe/symlink cache path skipped");
+      }
+      if (sc.spillDir && (sc.enabled || sc.fileCount > 0 || sc.orphanedStagingCount > 0)) {
+        spillParts.push(`dir: ${formatDisplayPath(sc.spillDir)}`);
+      }
+      const spillEnvTag = sc.source === "env" ? " [env: AGY_FAST_SPILL]" : "";
+      console.log(
+        `  - Spill cache : ${sc.enabled ? "on" : "off"} (${spillParts.join("; ")})${spillEnvTag}`,
+      );
+    }
 
     const checkParts = [];
-    if (
-      hasFreshSemverUpdate &&
-      (!hasActiveSkip || updaterState.availableVersion !== updaterState.skippedVersion)
-    ) {
+    if (hasUnskippedSemverUpdate) {
       checkParts.push(`update available: v${updaterState.availableVersion}`);
     } else if (hasMainUpdate) {
       checkParts.push(
@@ -2366,12 +3918,29 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
       const compactErr = String(updaterState.lastError).replace(/\s+/g, " ").trim().slice(0, 120);
       checkParts.push(`last error: ${compactErr}`);
     }
+    const autoUpdateEnvVars = [
+      envOverrides.autoUpdate,
+      envOverrides.checkIntervalHours,
+      envOverrides.channel,
+    ].filter(Boolean);
+    const autoUpdateEnvTag =
+      autoUpdateEnvVars.length > 0 ? ` [env: ${autoUpdateEnvVars.join(", ")}]` : "";
     console.log(
-      `  - Auto-update : ${effectiveAutoMode} (interval: ${effectiveInterval}h, channel: ${effectiveChannel}; ${checkParts.join("; ")})`,
+      `  - Auto-update : ${effectiveAutoMode} (interval: ${effectiveInterval}h, channel: ${effectiveChannel}; ${checkParts.join("; ")})${autoUpdateEnvTag}`,
     );
+    if (effectiveRepoUrl !== DEFAULT_REPO_URL || envOverrides.repoUrl) {
+      console.log(
+        `      Repo   : ${effectiveRepoUrl}${envOverrides.repoUrl ? ` [env: ${envOverrides.repoUrl}]` : ""}`,
+      );
+    }
+    if (invalidEnvOverrides.repoUrl) {
+      const compactBadRepo = invalidEnvOverrides.repoUrl.value.replace(/\s+/g, " ").slice(0, 80);
+      console.log(
+        `      Warning: AGY_FAST_REPO="${compactBadRepo}" is invalid (updater checks will fail until unset or fixed).`,
+      );
+    }
     if (
-      (hasFreshSemverUpdate || hasMainUpdate) &&
-      (!hasActiveSkip || updaterState.availableVersion !== updaterState.skippedVersion) &&
+      (hasUnskippedSemverUpdate || hasMainUpdate) &&
       updaterState.availableReleaseUrl
     ) {
       console.log(`      Release: ${updaterState.availableReleaseUrl}`);
@@ -2392,16 +3961,29 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
       }
     }
     for (const iso of isolatedProfiles) {
-      const desc =
-        iso.status === "ok"
-          ? iso.mode === "symlink"
-            ? `OK (linked -> ${iso.linkTarget})`
-            : `OK (installed v${iso.version || "unknown"})`
-          : iso.status === "disabled"
-            ? "DISABLED in profile config.json"
-            : iso.status === "broken"
-              ? `BROKEN (${iso.pluginDir})`
-              : `MISSING (${iso.pluginDir} — run 'install' to sync)`;
+      let desc;
+      if (iso.status === "ok") {
+        if (iso.mode === "symlink") {
+          desc = `OK (linked -> ${iso.linkTarget})`;
+        } else if (
+          iso.version &&
+          installedVersion &&
+          installedVersion !== "unknown" &&
+          iso.version !== installedVersion
+        ) {
+          desc = `OK (installed v${iso.version}; primary is v${installedVersion} — run 'update' or 'install' to sync)`;
+        } else {
+          desc = `OK (installed v${iso.version || "unknown"})`;
+        }
+      } else if (iso.status === "unsupported-link") {
+        desc = `UNSUPPORTED LINK (${iso.pluginDir} -> ${iso.linkTarget || "unknown"} — Windows NTFS junctions in config/plugins/ are skipped by agy.exe; run 'install' or 'update' to convert to a real directory)`;
+      } else if (iso.status === "disabled") {
+        desc = "DISABLED in profile config.json";
+      } else if (iso.status === "broken") {
+        desc = `BROKEN (${iso.pluginDir})`;
+      } else {
+        desc = `MISSING (${iso.pluginDir} — run 'install' to sync)`;
+      }
       console.log(`  - ${iso.label}: ${desc}`);
     }
     for (const shimDirReport of binShims) {
@@ -2478,6 +4060,106 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
           `  - Rule cap    : NEAR 24,000 B cap (Desktop v2.34-v2.36 / CLI v1.5.x): ${items}`,
         );
       }
+      const localRules = report.localRules;
+      if (localRules && (localRules.files.length > 0 || localRules.skipped.length > 0)) {
+        const formatLocalRuleStatusTag = (f) => {
+          if (f.hasAlwaysOnFrontmatter) return "";
+          if (!f.hasFrontmatter || !f.trigger) return ", missing frontmatter";
+          const safeTrigger = /^[A-Za-z0-9_-]{1,24}$/.test(f.trigger)
+            ? f.trigger
+            : "non-always_on";
+          if (f.hasInvalidTrigger) return `, invalid trigger: ${safeTrigger}`;
+          return `, trigger: ${safeTrigger}`;
+        };
+        const skippedList =
+          localRules.skipped
+            .slice(0, 3)
+            .map((s) => `rules/${s.name}: ${s.reason}`)
+            .join(", ") +
+          (localRules.skipped.length > 3 ? `, +${localRules.skipped.length - 3} more` : "");
+        const skippedPart =
+          localRules.skipped.length > 0
+            ? `; ${localRules.skipped.length} skipped (${skippedList})`
+            : "";
+        const scanCapNote = localRules.truncatedScan
+          ? `; scan cap ${MAX_INSPECTED_LOCAL_RULE_FILES} reached`
+          : "";
+        if (localRules.files.length === 1) {
+          const f = localRules.files[0];
+          const statusTag = formatLocalRuleStatusTag(f);
+          console.log(
+            `  - Local rules : 1 file (rules/${f.name}: ${formatByteSize(f.bytes)}, ~${f.estimatedTokens} est. tokens/turn${statusTag}${skippedPart}${scanCapNote})`,
+          );
+        } else if (localRules.files.length > 1) {
+          const preview = localRules.files
+            .slice(0, 4)
+            .map(
+              (f) =>
+                `rules/${f.name} (${formatByteSize(f.bytes)}, ~${f.estimatedTokens} tok${formatLocalRuleStatusTag(f)})`,
+            )
+            .join("; ");
+          const moreFiles =
+            localRules.files.length > 4 ? `; +${localRules.files.length - 4} more` : "";
+          console.log(
+            `  - Local rules : ${localRules.files.length} files (${formatByteSize(localRules.totalBytes)}, ~${localRules.totalEstimatedTokens} est. tokens/turn: ${preview}${moreFiles}${skippedPart}${scanCapNote})`,
+          );
+        } else {
+          console.log(
+            `  - Local rules : 0 readable (${localRules.skipped.length} skipped: ${skippedList}${scanCapNote})`,
+          );
+        }
+        if (localRules.missingFrontmatter.length > 0) {
+          const names = localRules.missingFrontmatter
+            .slice(0, 4)
+            .map((f) => `rules/${f.name}`)
+            .join(", ");
+          console.log(
+            `      Warning: missing YAML frontmatter (\`trigger: always_on\`) in ${names}; Antigravity requires frontmatter to load and validate custom rules.`,
+          );
+        }
+        if (localRules.invalidTrigger.length > 0) {
+          const names = localRules.invalidTrigger
+            .slice(0, 4)
+            .map((f) => {
+              const safeTrigger = /^[A-Za-z0-9_-]{1,24}$/.test(f.trigger)
+                ? f.trigger
+                : "invalid";
+              return `rules/${f.name} (${safeTrigger})`;
+            })
+            .join(", ");
+          console.log(
+            `      Warning: invalid YAML frontmatter trigger in ${names} (expected: always_on | model_decision | glob | manual); Antigravity rejects invalid triggers.`,
+          );
+        }
+        if (localRules.oversized.length > 0) {
+          const overItems = localRules.oversized
+            .slice(0, 4)
+            .map(
+              (f) =>
+                `rules/${f.name} (${formatByteSize(f.bytes)}, -${formatByteSize(f.truncatedBytes)} truncated)`,
+            )
+            .join("; ");
+          console.log(
+            `      Warning: >24,000 B silent truncation cap (Desktop v2.34-v2.36 / CLI v1.5.x): ${overItems}`,
+          );
+        } else if (localRules.nearCap.length > 0) {
+          const nearItems = localRules.nearCap
+            .slice(0, 4)
+            .map((f) => `rules/${f.name} (${formatByteSize(f.bytes)})`)
+            .join("; ");
+          console.log(
+            `      Notice: near 24,000 B rule cap (Desktop v2.34-v2.36 / CLI v1.5.x): ${nearItems}`,
+          );
+        }
+        if (
+          localRules.activeBytes >= LOCAL_RULE_OVERHEAD_WARN_BYTES ||
+          localRules.activeEstimatedTokens >= LOCAL_RULE_OVERHEAD_WARN_TOKENS
+        ) {
+          console.log(
+            `      Tip: active rules/*.local.md overrides add ~${localRules.activeEstimatedTokens} est. tokens (${formatByteSize(localRules.activeBytes)}) every turn on top of rules/AGENTS.md and persist across updates; periodically prune rules already covered by upstream rules/AGENTS.md.`,
+          );
+        }
+      }
       if (hyg.mcpSurfaces.length > 0 || hyg.staleDisabledMcp.length > 0) {
         const surfText = hyg.mcpSurfaces
           .map((s) => `${s.label}: ${s.serverCount} server(s), ${formatByteSize(s.totalBytes)}`)
@@ -2492,18 +4174,26 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
         }
       }
     }
+    if (doctorOpts.checkStorage) {
+      const installedScript = path.join(targetDir, "scripts", "install.mjs");
+      const installedScriptPosix = installedScript.split(path.sep).join("/");
+      const scriptRef =
+        process.platform === "win32"
+          ? installedScriptPosix
+          : escapePosixDoubleQuoted(installedScriptPosix);
+      const targetPosix = targetDir.split(path.sep).join("/");
+      const targetRef =
+        process.platform === "win32"
+          ? targetPosix
+          : escapePosixDoubleQuoted(targetPosix);
+      const briefTargetFlag = isNonGlobalTarget ? ` --target "${targetRef}"` : "";
+      const swarmBriefCmd = (await pathExists(installedScript))
+        ? `node "${scriptRef}" swarm-brief${briefTargetFlag}`
+        : `npx -y agy-fast swarm-brief${briefTargetFlag}`;
+      console.log(`  - Swarm brief : ${swarmBriefCmd}`);
+    }
   }
 
-  const hasBrokenIsolated = isolatedProfiles.some((iso) => iso.status === "broken");
-  const hasBrokenBinShims =
-    Boolean(doctorOpts.checkBinShims) &&
-    binShims.some((b) => b.status === "broken");
-  const ok =
-    hasAllExpectedTools &&
-    hookCheck.bytes > 0 &&
-    !hasBrokenIsolated &&
-    !hasBrokenBinShims &&
-    (report.agyValidated === null || report.agyValidated === true);
   return { ok, report };
 }
 
@@ -2528,7 +4218,8 @@ async function runInstall(opts) {
 
   await assertSourceFilesPresent(resolvedSrc);
   const effectiveToolLoading = await resolveEffectiveToolLoading(opts.toolLoading);
-  const installOpts = { ...opts, effectiveToolLoading };
+  const effectiveToolProfile = await resolveEffectiveToolProfile(opts.toolProfile);
+  const installOpts = { ...opts, effectiveToolLoading, effectiveToolProfile };
 
   if (sameDirectory) {
     if (!opts.quiet) {
@@ -2550,6 +4241,11 @@ async function runInstall(opts) {
     await fs.symlink(resolvedSrc, resolvedDst, linkType);
     if (!opts.quiet) {
       console.log(`Linked ${resolvedDst} -> ${resolvedSrc}`);
+      if (process.platform === "win32") {
+        console.log(
+          "Note: on Windows, Antigravity (agy.exe) skips NTFS junctions in config/plugins/ (Go os.ReadDir). Use a standard copied install (without --link) for live Antigravity / T3 Code loading.",
+        );
+      }
       if (replacedLocalRules.length > 0) {
         console.log(
           `Note: --link replaced ${resolvedDst}; local rule file(s) were not copied into dev checkout: ${replacedLocalRules.map((f) => `rules/${f.name}`).join(", ")}`,
@@ -2586,7 +4282,11 @@ async function runInstall(opts) {
     if (!inPlaceSynced) {
       await copyRuntimeFiles(resolvedSrc, resolvedDst);
     }
-    await applyToolLoadingToCopiedPluginDir(resolvedDst, effectiveToolLoading);
+    await applyToolLoadingToCopiedPluginDir(
+      resolvedDst,
+      effectiveToolLoading,
+      effectiveToolProfile,
+    );
     const { restored } = await restoreLocalRuleFiles(resolvedDst, preservedLocalRules);
     if (!opts.quiet) {
       console.log(`Installed agy-fast to ${resolvedDst}`);
@@ -2595,8 +4295,16 @@ async function runInstall(opts) {
           `Note: ${resolvedDst} was locked by a running process; updated files atomically in-place. Reload your host window to load the new MCP server.`,
         );
       }
+      const activeProfileTools = TOOL_PROFILES[effectiveToolProfile] || EXPECTED_MCP_TOOLS;
       if (effectiveToolLoading === "lazy") {
-        console.log("Applied MCP tool loading mode: lazy (all 5 tools via call_mcp_tool).");
+        console.log(
+          `Applied MCP tool loading mode: lazy (all ${activeProfileTools.length} tools via call_mcp_tool).`,
+        );
+      }
+      if (effectiveToolProfile !== "full") {
+        console.log(
+          `Applied MCP tool profile: ${effectiveToolProfile} (${activeProfileTools.join(", ")}).`,
+        );
       }
       if (restored.length > 0) {
         console.log(
@@ -2640,17 +4348,24 @@ async function runInstall(opts) {
     opts.intervalHours !== null ||
     opts.channel ||
     opts.repoUrl ||
+    opts.clearRepoUrl ||
     opts.editsFormat ||
-    opts.toolLoading
+    opts.toolLoading ||
+    opts.toolProfile ||
+    opts.spill !== null
   ) {
     const patch = {};
+    const deleteKeys = [];
     if (opts.autoUpdate) patch.autoUpdate = opts.autoUpdate;
     if (opts.intervalHours !== null) patch.checkIntervalHours = opts.intervalHours;
     if (opts.channel) patch.channel = opts.channel;
     if (opts.repoUrl) patch.repoUrl = opts.repoUrl;
+    if (opts.clearRepoUrl) deleteKeys.push("repoUrl");
     if (opts.editsFormat) patch.editsFormat = opts.editsFormat;
     if (opts.toolLoading) patch.toolLoading = opts.toolLoading;
-    await writeUpdaterConfigFile(patch);
+    if (opts.toolProfile) patch.toolProfile = opts.toolProfile;
+    if (opts.spill !== null) patch.spill = opts.spill;
+    await writeUpdaterConfigFile(patch, { deleteKeys });
   }
 
   let shimInstallRes = null;
@@ -2659,8 +4374,9 @@ async function runInstall(opts) {
   }
 
   const checkBinShims = Boolean(shimInstallRes?.attempted);
-  const { ok } = await runDoctor(resolvedDst, opts.quiet, {
+  const { ok, report } = await runDoctor(resolvedDst, opts.quiet, {
     checkIsolated: syncIsolated,
+    allowLinkedIsolated: Boolean(opts.useLink),
     binShimDir: opts.binShimDir,
     checkBinShims,
     skipBinShims: Boolean(opts.isProject && !opts.binShimDir),
@@ -2679,56 +4395,171 @@ async function runInstall(opts) {
         `  - T3 Code / ACP (${isolatedTargets.length})        : Start a new thread (or reload provider) to activate agy-fast.`,
       );
     }
+    const effectiveUpdateMode = report?.updater?.mode || "notify";
+    if (effectiveUpdateMode === "notify") {
+      const installedScript = path.join(resolvedDst, "scripts", "install.mjs");
+      console.log(
+        `  - Updates (manual/notify)  : Run \`node "${installedScript}" update\` to update manually, or enable auto-update with \`node "${installedScript}" config --auto-update auto\`.`,
+      );
+    }
   }
 }
 
 async function runConfig(opts) {
-  const patch = {};
-  if (opts.autoUpdate) patch.autoUpdate = opts.autoUpdate;
-  if (opts.intervalHours !== null) patch.checkIntervalHours = opts.intervalHours;
-  if (opts.channel) patch.channel = opts.channel;
-  if (opts.repoUrl) patch.repoUrl = opts.repoUrl;
-  if (opts.editsFormat) patch.editsFormat = opts.editsFormat;
-  if (opts.toolLoading) patch.toolLoading = opts.toolLoading;
+  const updaterCacheDir = getUpdaterCacheDir();
+  let cfgPath = path.join(updaterCacheDir, "config.json");
+  const ownedDirs = process.env.AGY_FAST_CACHE_DIR?.trim()
+    ? [updaterCacheDir]
+    : [path.dirname(updaterCacheDir), updaterCacheDir];
+  const safeCheck = await verifySafeCacheDir(updaterCacheDir, ownedDirs);
+  const prevCfg =
+    (safeCheck.safeDir ? await readSafeCacheConfigJson(safeCheck.safeDir) : null) || {};
+  const prevRepoUrl = parseRepoUrlValue(prevCfg.repoUrl);
+  const prevToolProfile = parseToolProfileValue(prevCfg.toolProfile);
+  const clearedCustomRepo =
+    Boolean(prevRepoUrl) &&
+    prevRepoUrl !== DEFAULT_REPO_URL &&
+    (opts.reset || opts.clearRepoUrl);
 
-  let cfgPath = path.join(getUpdaterCacheDir(), "config.json");
   let cfg;
-  if (Object.keys(patch).length > 0) {
-    const res = await writeUpdaterConfigFile(patch);
+  if (opts.reset) {
+    const res = await writeUpdaterConfigFile({}, { deleteKeys: CONFIG_PREFERENCE_KEYS });
     cfgPath = res.cfgPath;
     cfg = res.config;
   } else {
-    cfg = (await readJsonSafe(cfgPath)) || {};
+    const patch = {};
+    const deleteKeys = [];
+    if (opts.autoUpdate) patch.autoUpdate = opts.autoUpdate;
+    if (opts.intervalHours !== null) patch.checkIntervalHours = opts.intervalHours;
+    if (opts.channel) patch.channel = opts.channel;
+    if (opts.repoUrl) patch.repoUrl = opts.repoUrl;
+    if (opts.clearRepoUrl) deleteKeys.push("repoUrl");
+    if (opts.editsFormat) patch.editsFormat = opts.editsFormat;
+    if (opts.toolLoading) patch.toolLoading = opts.toolLoading;
+    if (opts.toolProfile) patch.toolProfile = opts.toolProfile;
+    if (opts.spill !== null) patch.spill = opts.spill;
+
+    if (Object.keys(patch).length > 0 || deleteKeys.length > 0) {
+      const res = await writeUpdaterConfigFile(patch, { deleteKeys });
+      cfgPath = res.cfgPath;
+      cfg = res.config;
+    } else {
+      cfg = prevCfg;
+    }
   }
 
+  const { effective, envOverrides, invalidEnvOverrides } = resolveEffectiveConfig(cfg, process.env);
+  const resolvedDst = path.resolve(opts.targetDir);
+
   let appliedToolLoadingNote = "";
-  if (opts.toolLoading) {
-    const resolvedDst = path.resolve(opts.targetDir);
-    const applyRes = await applyToolLoadingToCopiedPluginDir(resolvedDst, opts.toolLoading);
+  const shouldSyncMcpConfig = Boolean(opts.toolLoading || opts.toolProfile || opts.reset);
+  if (shouldSyncMcpConfig) {
+    const targetToolLoading = opts.toolLoading || effective.toolLoading;
+    const targetToolProfile = opts.toolProfile || effective.toolProfile;
+    const applyRes = await applyToolLoadingToCopiedPluginDir(
+      resolvedDst,
+      targetToolLoading,
+      targetToolProfile,
+    );
+    const prefDesc = opts.reset
+      ? prevToolProfile || targetToolProfile !== "full"
+        ? `toolLoading='${targetToolLoading}', toolProfile='${targetToolProfile}'`
+        : `toolLoading to '${targetToolLoading}'`
+      : opts.toolLoading && opts.toolProfile
+        ? `toolLoading='${targetToolLoading}', toolProfile='${targetToolProfile}'`
+        : opts.toolProfile
+          ? `toolProfile='${targetToolProfile}'`
+          : `toolLoading='${targetToolLoading}'`;
     if (applyRes.applied) {
       const isGlobalTarget = !opts.isProject && !opts.isCustomTarget;
       if (isGlobalTarget && !opts.skipAcp) {
         const isolatedTargets = await discoverIsolatedPluginDirs(resolvedDst);
         for (const iso of isolatedTargets) {
-          await applyToolLoadingToCopiedPluginDir(iso.pluginDir, opts.toolLoading);
+          await applyToolLoadingToCopiedPluginDir(
+            iso.pluginDir,
+            targetToolLoading,
+            targetToolProfile,
+          );
         }
       }
-      appliedToolLoadingNote = `Applied '${opts.toolLoading}' mode to ${path.join(resolvedDst, "mcp_config.json")} (start a new session to take effect).`;
+      const profilePart =
+        opts.toolProfile ||
+        targetToolProfile !== "full" ||
+        (opts.reset && prevToolProfile && prevToolProfile !== "full")
+          ? ` (profile='${targetToolProfile}')`
+          : "";
+      appliedToolLoadingNote = `Applied '${targetToolLoading}' mode${profilePart} to ${path.join(resolvedDst, "mcp_config.json")} (start a new session to take effect).`;
     } else if (applyRes.reason === "symlink" || applyRes.reason === "git-clone") {
-      appliedToolLoadingNote = `Saved toolLoading='${opts.toolLoading}' in config.json (skipped rewriting ${resolvedDst}/mcp_config.json because it is a ${applyRes.reason}; edit manually or reinstall as a copied install).`;
+      appliedToolLoadingNote = opts.reset
+        ? `Reset ${prefDesc} in config.json (skipped rewriting ${resolvedDst}/mcp_config.json because it is a ${applyRes.reason}; edit manually or reinstall as a copied install).`
+        : `Saved ${prefDesc} in config.json (skipped rewriting ${resolvedDst}/mcp_config.json because it is a ${applyRes.reason}; edit manually or reinstall as a copied install).`;
+    } else if (applyRes.reason === "missing") {
+      appliedToolLoadingNote = opts.reset
+        ? `Reset ${prefDesc} in config.json (plugin not yet installed at ${resolvedDst}; will apply on next install/update).`
+        : `Saved ${prefDesc} in config.json (plugin not yet installed at ${resolvedDst}; will apply on next install/update).`;
+    } else if (applyRes.reason === "invalid-mcp-config") {
+      appliedToolLoadingNote = opts.reset
+        ? `Reset ${prefDesc} in config.json (skipped rewriting ${resolvedDst}/mcp_config.json because it is missing or invalid).`
+        : `Saved ${prefDesc} in config.json (skipped rewriting ${resolvedDst}/mcp_config.json because it is missing or invalid).`;
     }
   }
 
-  if (!opts.quiet) {
-    console.log(`agy-fast updater config (${cfgPath}):`);
-    console.log(`  - autoUpdate        : ${cfg.autoUpdate || "notify"}`);
-    console.log(`  - checkIntervalHours: ${cfg.checkIntervalHours || 4}`);
-    console.log(`  - channel           : ${cfg.channel || "release"}`);
-    console.log(`  - repoUrl           : ${cfg.repoUrl || "https://github.com/INK-Q/agy-fast.git"}`);
-    console.log(`  - editsFormat       : ${cfg.editsFormat || "auto"}`);
-    console.log(`  - toolLoading       : ${cfg.toolLoading || "eager"}`);
+  let tagPinNote = "";
+  if (clearedCustomRepo) {
+    const statePath = await getUpdaterStatePath(resolvedDst);
+    const updaterState = await readJsonSafe(statePath);
+    const knownTags =
+      updaterState?.knownTagCommits &&
+      typeof updaterState.knownTagCommits === "object" &&
+      !Array.isArray(updaterState.knownTagCommits)
+        ? Object.keys(updaterState.knownTagCommits)
+        : [];
+    if (knownTags.length > 0) {
+      tagPinNote = `Note: ${knownTags.length} existing tag pin(s) remain in ${statePath}; remove or edit that file if switching between repositories with diverged release tags.`;
+    }
+  }
+
+  if (opts.json) {
+    const payload = {
+      configPath: cfgPath,
+      saved: cfg,
+      effective,
+      envOverrides,
+      ...(Object.keys(invalidEnvOverrides).length > 0 ? { invalidEnvOverrides } : {}),
+      ...(appliedToolLoadingNote ? { appliedToolLoadingNote } : {}),
+      ...(tagPinNote ? { tagPinNote } : {}),
+    };
+    process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+  } else if (!opts.quiet) {
+    const envNote = (key) =>
+      envOverrides[key] ? ` (overridden by ${envOverrides[key]} env)` : "";
+    console.log(`agy-fast config (${cfgPath}):`);
+    console.log(`  - autoUpdate        : ${effective.autoUpdate}${envNote("autoUpdate")}`);
+    console.log(
+      `  - checkIntervalHours: ${effective.checkIntervalHours}${envNote("checkIntervalHours")}`,
+    );
+    console.log(`  - channel           : ${effective.channel}${envNote("channel")}`);
+    console.log(`  - repoUrl           : ${effective.repoUrl}${envNote("repoUrl")}`);
+    console.log(`  - editsFormat       : ${effective.editsFormat}${envNote("editsFormat")}`);
+    console.log(`  - toolLoading       : ${effective.toolLoading}${envNote("toolLoading")}`);
+    console.log(`  - toolProfile       : ${effective.toolProfile}${envNote("toolProfile")}`);
+    console.log(
+      `  - spill             : ${effective.spill ? "on (save >8.8 KB tool outputs to private cache)" : "off"}${envNote("spill")}`,
+    );
+    if (invalidEnvOverrides.repoUrl) {
+      const compactBadRepo = invalidEnvOverrides.repoUrl.value.replace(/\s+/g, " ").slice(0, 80);
+      console.log(
+        `  Warning: AGY_FAST_REPO="${compactBadRepo}" is invalid (updater checks will fail until unset or fixed).`,
+      );
+    }
+    if (opts.reset) {
+      console.log("  Reset persisted preferences in config.json.");
+    }
     if (appliedToolLoadingNote) {
       console.log(`  ${appliedToolLoadingNote}`);
+    }
+    if (tagPinNote) {
+      console.log(`  ${tagPinNote}`);
     }
   }
 }
@@ -2779,12 +4610,21 @@ async function runUpdate(opts) {
     );
   }
 
-  if (opts.autoUpdate || opts.intervalHours !== null || opts.editsFormat || opts.toolLoading) {
+  if (
+    opts.autoUpdate ||
+    opts.intervalHours !== null ||
+    opts.editsFormat ||
+    opts.toolLoading ||
+    opts.toolProfile ||
+    opts.spill !== null
+  ) {
     const patch = {};
     if (opts.autoUpdate) patch.autoUpdate = opts.autoUpdate;
     if (opts.intervalHours !== null) patch.checkIntervalHours = opts.intervalHours;
     if (opts.editsFormat) patch.editsFormat = opts.editsFormat;
     if (opts.toolLoading) patch.toolLoading = opts.toolLoading;
+    if (opts.toolProfile) patch.toolProfile = opts.toolProfile;
+    if (opts.spill !== null) patch.spill = opts.spill;
     await writeUpdaterConfigFile(patch);
   }
 
@@ -2827,7 +4667,11 @@ async function runUpdate(opts) {
 
   const baseArgs = ["--plugin-dir", resolvedDst];
   if (opts.channel) baseArgs.push("--channel", opts.channel);
-  if (opts.repoUrl) baseArgs.push("--repo", opts.repoUrl);
+  if (opts.repoUrl) {
+    baseArgs.push("--repo", opts.repoUrl);
+  } else if (opts.clearRepoUrl) {
+    baseArgs.push("--repo", DEFAULT_REPO_URL);
+  }
 
   const installerScriptPath = path.join(resolvedDst, "scripts", "install.mjs");
   let parsed = null;
@@ -2897,8 +4741,10 @@ async function runUpdate(opts) {
     if (opts.force) updaterArgs.push("--force");
     parsed = invokeUpdaterJson(updaterPath, updaterArgs);
   }
-  if (opts.toolLoading && !opts.checkOnly) {
-    await applyToolLoadingToCopiedPluginDir(resolvedDst, opts.toolLoading);
+  if ((opts.toolLoading || opts.toolProfile) && !opts.checkOnly) {
+    const effectiveMode = await resolveEffectiveToolLoading(opts.toolLoading);
+    const effectiveProfile = await resolveEffectiveToolProfile(opts.toolProfile);
+    await applyToolLoadingToCopiedPluginDir(resolvedDst, effectiveMode, effectiveProfile);
   }
 
   if (!opts.quiet) {
@@ -2932,6 +4778,21 @@ async function runUpdate(opts) {
     throw new Error(parsed.error || parsed.message);
   }
 
+  // Persist --channel / --repo only on non-check runs AFTER updater validates/succeeds
+  if (
+    !opts.checkOnly &&
+    parsed.status !== "error" &&
+    !/^skipped-/.test(String(parsed.status || "")) &&
+    (opts.channel || opts.repoUrl || opts.clearRepoUrl)
+  ) {
+    const postPatch = {};
+    const postDeleteKeys = [];
+    if (opts.channel) postPatch.channel = opts.channel;
+    if (opts.repoUrl) postPatch.repoUrl = opts.repoUrl;
+    if (opts.clearRepoUrl) postDeleteKeys.push("repoUrl");
+    await writeUpdaterConfigFile(postPatch, { deleteKeys: postDeleteKeys });
+  }
+
   const isGlobalTarget = !opts.isProject && !opts.isCustomTarget;
   const syncIsolated = isGlobalTarget && !opts.skipAcp;
   if (
@@ -2953,19 +4814,46 @@ async function runUpdate(opts) {
         throw err;
       }
       const linkTargetCompare = toComparePath(linkTarget);
+      const effectiveToolLoading = await resolveEffectiveToolLoading(opts.toolLoading);
+      const effectiveToolProfile = await resolveEffectiveToolProfile(opts.toolProfile);
       for (const isolated of isolatedTargets) {
         const info = await inspectIsolatedPluginDir(isolated);
         const resolvedLinkTarget =
-          (info.status === "ok" || info.status === "disabled") && info.mode === "symlink"
+          process.platform !== "win32" &&
+          (info.status === "ok" || info.status === "disabled") &&
+          info.mode === "symlink"
             ? await canonicalizeExistingPath(isolated.pluginDir)
             : null;
         const alreadyLinkedToGlobal =
           resolvedLinkTarget !== null &&
           toComparePath(resolvedLinkTarget) === linkTargetCompare;
-        if (!alreadyLinkedToGlobal) {
+        let alreadySyncedCopy =
+          process.platform === "win32" &&
+          parsed.status === "up-to-date" &&
+          !opts.force &&
+          !opts.toolLoading &&
+          !opts.toolProfile &&
+          (info.status === "ok" || info.status === "disabled") &&
+          info.mode === "copied" &&
+          Boolean(parsed.currentVersion) &&
+          info.version === parsed.currentVersion;
+        if (alreadySyncedCopy) {
+          try {
+            const [primaryMcpBuf, isoMcpBuf] = await Promise.all([
+              fs.readFile(path.join(linkTarget, "mcp_config.json")),
+              fs.readFile(path.join(isolated.pluginDir, "mcp_config.json")),
+            ]);
+            alreadySyncedCopy = primaryMcpBuf.equals(isoMcpBuf);
+          } catch {
+            alreadySyncedCopy = false;
+          }
+        }
+        if (!alreadyLinkedToGlobal && !alreadySyncedCopy) {
           await syncIsolatedPluginDir(linkTarget, linkTarget, isolated, {
             ...opts,
             useLink: false,
+            effectiveToolLoading,
+            effectiveToolProfile,
           });
         }
       }
@@ -3209,7 +5097,7 @@ function renderGenericRulesTemplate(selectedTools, mcpEntryPosix) {
   const rows = [];
   if (enabled.has("quick_outline")) {
     rows.push(
-      "| Map symbol/section line ranges in unknown large files (>800 lines, or >=3 >300-line files; max 40) | `quick_outline` | Avoids blind full-file reads |",
+      "| Map symbol/section line ranges in unknown large files (>800 lines, or >=3 >300-line files; prefer 5–8 medium/large, more for small/`skeleton`, max 40) | `quick_outline` | `mode: \"skeleton\"` for signatures/APIs without bodies |",
     );
   }
   if (enabled.has("read_slices")) {
@@ -3219,7 +5107,7 @@ function renderGenericRulesTemplate(selectedTools, mcpEntryPosix) {
   }
   if (enabled.has("batch_search")) {
     rows.push(
-      "| Run >=2 text/regex/glob/fuzzy/read-only git queries (even across repos) | `batch_search` | `pattern` always required; `contextLines` 0..10 |",
+      "| Run >=2 text/regex/symbol/related/glob/fuzzy/read-only git queries (even across repos) | `batch_search` | `pattern` required; `enclosing: true` over high `contextLines` (0..20) |",
     );
   }
   if (enabled.has("apply_edits")) {
@@ -3229,7 +5117,7 @@ function renderGenericRulesTemplate(selectedTools, mcpEntryPosix) {
   }
   if (enabled.has("run_checks")) {
     rows.push(
-      "| Run >=2 independent non-interactive shell commands concurrently | `run_checks` | Default `compact`; shared 150s budget |",
+      "| Run >=2 independent non-interactive shell commands concurrently | `run_checks` | Default `compact`; optional `failFast`; shared 150s budget |",
     );
   }
 
@@ -3238,17 +5126,17 @@ function renderGenericRulesTemplate(selectedTools, mcpEntryPosix) {
   ];
   if (enabled.has("quick_outline")) {
     bullets.push(
-      "- **Outline before reading**: For unknown files >800 lines (or >=3 >300-line files), run `quick_outline` first to map exact line ranges, then fetch targeted ranges.",
+      "- **Outline before reading**: For unknown files >800 lines (or >=3 >300-line files), run `quick_outline` first (prefer 5–8 medium/large files, more for small/`skeleton`, max 40; use `mode: \"skeleton\"` for signatures/APIs without bodies), then fetch targeted ranges.",
     );
   }
   if (enabled.has("read_slices")) {
     bullets.push(
-      "- **Use `read_slices` for targeted small ranges**: Prefer `lineRanges: ['path:start-end,s2-e2']` for <=150 total lines (max 30 slices/lineRanges, max 40 outlines); for larger reads, use native ranged file reads instead of bulk-slicing >150 lines (8.8 KB inline cap).",
+      "- **Use `read_slices` for targeted small ranges**: Prefer `lineRanges: ['path:start-end,s2-e2']` (or `symbols: ['path::sym1,Cls.m']`) for <=150 total lines (max 30 symbols/slices/lineRanges; outlines prefer 5–8 medium/large, max 40); for larger reads, use native ranged file reads instead of bulk-slicing >150 lines (8.8 KB inline cap).",
     );
   }
   if (enabled.has("batch_search")) {
     bullets.push(
-      "- **Batch searches & respect schema bounds**: Pack multiple queries into one `batch_search` using per-query `path`; `pattern` is always required (e.g., `\"*\"` for `glob`), glob uses `*`/`{a,b}` (no `|`), `contextLines` is `0..10`, and for large `git diff`/`git show` run `--stat` or path-scoped diffs first.",
+      "- **Batch searches & respect schema bounds**: Pack multiple queries into one `batch_search` using per-query `path` (`symbol` for def-first lookup, `related` for imports/tests/co-change, `enclosing: true` over high `contextLines`); `pattern` is always required (e.g., `\"*\"` for `glob`), glob uses `*`/`{a,b}` (no `|`), `contextLines` is `0..20`, and for large `git diff`/`git show` run `--stat` or path-scoped diffs first.",
     );
   }
   if (enabled.has("apply_edits")) {
@@ -3258,7 +5146,7 @@ function renderGenericRulesTemplate(selectedTools, mcpEntryPosix) {
   }
   if (enabled.has("run_checks")) {
     bullets.push(
-      "- **Use `run_checks` for >=2 commands**: Keep single lightweight commands in the native shell (or use `run_checks` when 1 command emits >10 KB noisy logs); default to `outputMode: \"compact\"` (use `\"full\"` only when passing stdout is needed) and stay within the shared `150`s MCP budget.",
+      "- **Use `run_checks` for >=2 commands**: Keep single lightweight commands in the native shell (or use `run_checks` when 1 command emits >10 KB noisy logs); default to `outputMode: \"compact\"` (use `\"full\"` only when passing stdout is needed), use `failFast: true` when you want to stop on the first failure, and stay within the shared `150`s MCP budget.",
     );
   }
   if (enabled.has("batch_search") || enabled.has("apply_edits") || enabled.has("run_checks")) {
@@ -3304,9 +5192,81 @@ function renderGenericRulesTemplate(selectedTools, mcpEntryPosix) {
   ].join("\n");
 }
 
+function renderSwarmBrief(selectedTools, mcpEntryPosix, platform = process.platform) {
+  const enabled = new Set(selectedTools || EXPECTED_MCP_TOOLS);
+  const cliMap = [
+    ["batch_search", "search"],
+    ["quick_outline", "outline"],
+    ["read_slices", "slice"],
+    ["apply_edits", "edit"],
+    ["run_checks", "check"],
+  ];
+  const cliSubcmds = cliMap
+    .filter(([tool]) => enabled.has(tool))
+    .map(([, sub]) => sub);
+  const entryRef =
+    platform === "win32" ? mcpEntryPosix : escapePosixDoubleQuoted(mcpEntryPosix);
+  const lines = [
+    "## Worker CLI Tooling (agy-fast --cli)",
+    "- When MCP tools/rules are not mounted in worker agents, read known ranges in parallel with native file reads and batch multi-op calls via:",
+    `  \`node "${entryRef}" --cli <${cliSubcmds.join("|")}> ...\``,
+  ];
+  if (enabled.has("batch_search")) {
+    lines.push(
+      "- `search`: `--cli search --path src --text \"foo\" --git \"status --short\"` (per-query modifiers precede the query)",
+    );
+  }
+  if (enabled.has("quick_outline")) {
+    lines.push("- `outline`: `--cli outline src/a.ts src/b.ts`");
+  }
+  if (enabled.has("read_slices")) {
+    lines.push(
+      "- `slice`: `--cli slice src/a.ts:1-60,90-120` (positional `path:s-e`, NOT `--lineRanges`)",
+    );
+  }
+  if (enabled.has("apply_edits")) {
+    const jsonHint =
+      platform === "win32"
+        ? "inline `--path f --old a --new b`, or UTF-8 JSON via `--from-file` / `--json-b64`; omit `startLine`/`endLine` on unique blocks"
+        : "inline `--path f --old a --new b`, or UTF-8 JSON via `--from-file` / `--json` / `--json-b64` / `--stdin`; omit `startLine`/`endLine` on unique blocks";
+    lines.push(`- \`edit\`: \`--cli edit --best-effort --from-file edits.json\` (${jsonHint})`);
+  }
+  if (enabled.has("run_checks")) {
+    lines.push(
+      "- `check`: `--cli check --compact \"cmd1\" \"cmd2\"` (default `--compact`; `--full` only for exit-0 stdout)",
+    );
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+async function runSwarmBrief(opts) {
+  if (opts.toolProfile && opts.mcpToolsRaw !== null) {
+    throw new Error("Cannot combine --profile and --tools; specify one or the other.");
+  }
+  const tools = opts.toolProfile
+    ? opts.toolProfile === "full"
+      ? null
+      : [...TOOL_PROFILES[opts.toolProfile]]
+    : parseMcpConfigTools(opts.mcpToolsRaw);
+  const entry = await resolveMcpEntryPosix(opts);
+  if (!entry.exists && !opts.quiet) {
+    console.error(
+      `Warning: MCP server entrypoint not found at ${entry.posix} (run 'install' or 'npm run build' first).`,
+    );
+  }
+  process.stdout.write(renderSwarmBrief(tools, entry.posix, process.platform));
+}
+
 async function runMcpConfig(opts) {
   const host = opts.mcpHost || "mcp-only";
-  const tools = parseMcpConfigTools(opts.mcpToolsRaw);
+  if (opts.toolProfile && opts.mcpToolsRaw !== null) {
+    throw new Error("Cannot combine --profile and --tools; specify one or the other.");
+  }
+  const tools = opts.toolProfile
+    ? opts.toolProfile === "full"
+      ? null
+      : [...TOOL_PROFILES[opts.toolProfile]]
+    : parseMcpConfigTools(opts.mcpToolsRaw);
   if (opts.printRules && opts.mcpHost && !opts.quiet) {
     console.error(`Warning: --host '${opts.mcpHost}' is ignored when --rules is set.`);
   }
@@ -3321,6 +5281,16 @@ async function runMcpConfig(opts) {
     return;
   }
   process.stdout.write(renderMcpConfigSnippet(host, entry.posix, opts, tools));
+}
+
+let parsedJsonErrorMode = null;
+
+function wantsJsonErrorFallback(argv) {
+  if (parsedJsonErrorMode !== null) return parsedJsonErrorMode;
+  const args = argv.slice(2);
+  if (!args.includes("--json")) return false;
+  const firstCmd = args.find((a) => KNOWN_COMMANDS.has(a));
+  return firstCmd === "doctor" || firstCmd === "status" || firstCmd === "config";
 }
 
 async function main() {
@@ -3342,23 +5312,9 @@ async function main() {
     return;
   }
 
-  if (
-    opts.command !== "mcp-config" &&
-    (opts.mcpHost || opts.mcpToolsRaw !== null || opts.schemaCompat || opts.printRules)
-  ) {
-    throw new Error(
-      "--host, --tools, --schema-compat, and --rules are only supported with the 'mcp-config' command.",
-    );
-  }
-
-  if (
-    (opts.binShim || opts.binShimDir) &&
-    !["install", "update", "status", "doctor", "uninstall"].includes(opts.command)
-  ) {
-    throw new Error(
-      "--bin-shim and --bin-shim-dir are only supported with install, update, status, doctor, and uninstall.",
-    );
-  }
+  parsedJsonErrorMode =
+    Boolean(opts.json) && ["doctor", "status", "config"].includes(opts.command);
+  validateCommandOptions(opts);
 
   switch (opts.command) {
     case "install":
@@ -3372,6 +5328,9 @@ async function main() {
       break;
     case "mcp-config":
       await runMcpConfig(opts);
+      break;
+    case "swarm-brief":
+      await runSwarmBrief(opts);
       break;
     case "uninstall":
       await runUninstall(opts);
@@ -3387,6 +5346,7 @@ async function main() {
         binShimDir: opts.binShimDir,
         checkBinShims: true,
         skipBinShims: Boolean(opts.isProject && !opts.binShimDir),
+        json: opts.json,
       });
       if (!ok) process.exitCode = 1;
       break;
@@ -3422,7 +5382,11 @@ export {
 
 if (isDirectExecution()) {
   main().catch((err) => {
-    console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
-    process.exit(1);
+    const msg = err instanceof Error ? err.message : String(err);
+    if (wantsJsonErrorFallback(process.argv)) {
+      process.stdout.write(`${JSON.stringify({ ok: false, error: msg }, null, 2)}\n`);
+    }
+    console.error(`Error: ${msg}`);
+    process.exitCode = 1;
   });
 }

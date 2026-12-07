@@ -65,6 +65,12 @@ class OplAntigravityTests(unittest.TestCase):
         for skill in manifest["skills"]:
             if skill["source"] == "bundled_template":
                 self.assertTrue((REPO_ROOT / skill["template_path"]).is_file())
+        agy_bundled = REPO_ROOT / "assets" / "antigravity-plugins" / "agy-fast"
+        self.assertTrue((agy_bundled / "dist" / "benchmark.mjs").is_file())
+        self.assertTrue((agy_bundled / "dist" / "updater.mjs").is_file())
+        agy_ver = opl_antigravity._parse_semver(opl_antigravity._read_plugin_version(agy_bundled))
+        self.assertIsNotNone(agy_ver)
+        self.assertGreaterEqual(agy_ver, (0, 3, 5))
 
     def test_dry_run_makes_zero_mutations(self) -> None:
         self._seed_agy_fast_plugin()
@@ -722,6 +728,106 @@ class OplAntigravityTests(unittest.TestCase):
         self.assertIn("command(gh pr merge --merge --delete-branch)", sidecar["agent_permissions"]["access_grants"])
         self.assertIn(REPO_ROOT.resolve().as_uri(), sidecar["agent_permissions"]["workspace_uris"])
         self.assertTrue(receipt["doctor_readback"]["planes"]["optional_enhancements"]["weekly_audit_sidecar_present"])
+
+    def test_bundled_plugin_upgrade_preserves_local_overrides_and_never_downgrades(self) -> None:
+        opl_antigravity.antigravity_apply(
+            gemini_home=self.gemini_home,
+            agents_home=self.agents_home,
+            root=REPO_ROOT,
+            dry_run=False,
+            run_plugin_doctor=False,
+        )
+        agy_dir = self.gemini_home / "config" / "plugins" / "agy-fast"
+        bundled_dir = REPO_ROOT / "assets" / "antigravity-plugins" / "agy-fast"
+        bundled_ver = opl_antigravity._read_plugin_version(bundled_dir)
+        self.assertIsNotNone(bundled_ver)
+
+        (agy_dir / "plugin.json").write_text(
+            json.dumps({"name": "agy-fast", "version": "0.3.4"}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        for rel in ("dist/benchmark.mjs", "dist/updater.mjs"):
+            (agy_dir / rel).unlink(missing_ok=True)
+        custom_mcp = json.dumps({"mcpServers": {"fast": {"custom": True}}}, indent=2) + "\n"
+        custom_local = "# My Personal Override\nKeep intact.\n"
+        update_state = json.dumps({"knownTagCommits": {"v0.3.4": "abc"}}, indent=2) + "\n"
+        (agy_dir / "mcp_config.json").write_text(custom_mcp, encoding="utf-8")
+        (agy_dir / "rules" / "AGENTS.local.md").write_text(custom_local, encoding="utf-8")
+        (agy_dir / "update-state.json").write_text(update_state, encoding="utf-8")
+
+        doc = opl_antigravity.antigravity_doctor(
+            gemini_home=self.gemini_home,
+            agents_home=self.agents_home,
+            root=REPO_ROOT,
+            days=0,
+            run_plugin_doctor=False,
+        )
+        self.assertEqual(doc["status"], "ready")
+        eb = doc["planes"]["experience_baseline"]
+        self.assertEqual(eb["agy_fast_version"], "0.3.4")
+        self.assertEqual(eb["agy_fast_bundled_version"], bundled_ver)
+        self.assertTrue(eb["agy_fast_outdated"])
+        self.assertTrue(any("0.3.4" in f and str(bundled_ver) in f for f in doc["findings"]))
+        self.assertTrue(any("apply" in a for a in doc["recommended_actions"]))
+
+        dry = opl_antigravity.antigravity_apply(
+            gemini_home=self.gemini_home,
+            agents_home=self.agents_home,
+            root=REPO_ROOT,
+            dry_run=True,
+            run_plugin_doctor=False,
+        )
+        dry_agy = next(a for a in dry["actions"] if a["target"] == "plugin:agy-fast")
+        self.assertEqual(dry_agy["action"], "would_upgrade")
+        self.assertEqual(dry_agy["from_version"], "0.3.4")
+        self.assertEqual(dry_agy["to_version"], bundled_ver)
+        self.assertFalse((agy_dir / "dist" / "benchmark.mjs").exists())
+
+        upg = opl_antigravity.antigravity_apply(
+            gemini_home=self.gemini_home,
+            agents_home=self.agents_home,
+            root=REPO_ROOT,
+            dry_run=False,
+            run_plugin_doctor=False,
+        )
+        upg_agy = next(a for a in upg["actions"] if a["target"] == "plugin:agy-fast")
+        self.assertEqual(upg_agy["action"], "upgraded")
+        self.assertEqual(upg_agy["detail"]["from_version"], "0.3.4")
+        self.assertEqual(upg_agy["detail"]["to_version"], bundled_ver)
+        self.assertEqual(opl_antigravity._read_plugin_version(agy_dir), bundled_ver)
+        self.assertTrue((agy_dir / "dist" / "benchmark.mjs").is_file())
+        self.assertTrue((agy_dir / "dist" / "updater.mjs").is_file())
+        self.assertTrue(upg["backups"])
+        self.assertEqual((agy_dir / "mcp_config.json").read_text(encoding="utf-8"), custom_mcp)
+        self.assertEqual((agy_dir / "rules" / "AGENTS.local.md").read_text(encoding="utf-8"), custom_local)
+        self.assertEqual((agy_dir / "update-state.json").read_text(encoding="utf-8"), update_state)
+        self.assertFalse(upg["doctor_readback"]["planes"]["experience_baseline"]["agy_fast_outdated"])
+
+        idem = opl_antigravity.antigravity_apply(
+            gemini_home=self.gemini_home,
+            agents_home=self.agents_home,
+            root=REPO_ROOT,
+            dry_run=False,
+            run_plugin_doctor=False,
+        )
+        idem_agy = next(a for a in idem["actions"] if a["target"] == "plugin:agy-fast")
+        self.assertEqual(idem_agy["action"], "unchanged")
+        self.assertIsNone(idem["backup_dir"])
+
+        (agy_dir / "plugin.json").write_text(
+            json.dumps({"name": "agy-fast", "version": "9.9.9"}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        newer = opl_antigravity.antigravity_apply(
+            gemini_home=self.gemini_home,
+            agents_home=self.agents_home,
+            root=REPO_ROOT,
+            dry_run=False,
+            run_plugin_doctor=False,
+        )
+        newer_agy = next(a for a in newer["actions"] if a["target"] == "plugin:agy-fast")
+        self.assertEqual(newer_agy["action"], "unchanged")
+        self.assertEqual(opl_antigravity._read_plugin_version(agy_dir), "9.9.9")
 
 
 if __name__ == "__main__":
