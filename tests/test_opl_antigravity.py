@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -57,7 +58,8 @@ class OplAntigravityTests(unittest.TestCase):
         self.assertIn("按分工主动委派 Codex", gemini_tpl)
         self.assertIn("前端页面代码落地", gemini_tpl)
         self.assertIn("主动监督进度、低轮询与超时止损拉回", gemini_tpl)
-        dual_tpl = (REPO_ROOT / "templates/antigravity/opl-flow-dual-carrier.md").read_text(encoding="utf-8")
+        dual = next(skill for skill in manifest["skills"] if skill["id"] == "opl-flow-dual-carrier")
+        dual_tpl = (REPO_ROOT / dual["template_path"]).read_text(encoding="utf-8")
         self.assertIn("Proactive role-based Codex delegation", dual_tpl)
         self.assertIn("frontend UI implementation/polish", dual_tpl)
         for skill in manifest["skills"]:
@@ -88,19 +90,29 @@ class OplAntigravityTests(unittest.TestCase):
         self.assertFalse((self.gemini_home / "config/sidecars/weekly-agy-env-audit/sidecar.json").exists())
 
     def test_apply_fresh_home_is_idempotent_and_reaches_ready(self) -> None:
-        self._seed_agy_fast_plugin()
+        cfg_path = self.gemini_home / "config/config.json"
+        cfg_path.parent.mkdir()
+        preferences = {"userSetting": {"keep": True}, "plugins": {"personal": {"enabled": False}}}
+        cfg_path.write_text(json.dumps(preferences), encoding="utf-8")
         impeccable_src = self.agents_home / "skills" / "impeccable"
         impeccable_src.mkdir(parents=True, exist_ok=True)
         (impeccable_src / "SKILL.md").write_text("---\nname: impeccable\ndescription: ui\n---\n", encoding="utf-8")
 
-        first = opl_antigravity.antigravity_apply(
-            gemini_home=self.gemini_home,
-            agents_home=self.agents_home,
-            root=REPO_ROOT,
-            dry_run=False,
-            run_plugin_doctor=False,
-        )
+        with patch.object(opl_antigravity, "_clone_plugin_repo", side_effect=AssertionError("unexpected network access")):
+            first = opl_antigravity.antigravity_apply(
+                gemini_home=self.gemini_home,
+                agents_home=self.agents_home,
+                root=REPO_ROOT,
+                run_plugin_doctor=False,
+            )
         self.assertEqual(first["doctor_readback"]["status"], "ready")
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        self.assertEqual(cfg["userSetting"], preferences["userSetting"])
+        self.assertEqual(cfg["plugins"]["personal"], preferences["plugins"]["personal"])
+        for pid in ("agy-fast", "codex-supervisor"):
+            action = next(a for a in first["actions"] if a["target"] == f"plugin:{pid}")
+            self.assertEqual(action["detail"]["source"], "bundled_payload")
+            self.assertTrue(cfg["plugins"][pid]["enabled"])
         gemini_md = (self.gemini_home / "GEMINI.md").read_text(encoding="utf-8")
         self.assertIn("<!-- OPL_FLOW_AGY_BASELINE_START -->", gemini_md)
         local_md = (self.gemini_home / "config/plugins/agy-fast/rules/AGENTS.local.md").read_text(encoding="utf-8")
@@ -123,6 +135,25 @@ class OplAntigravityTests(unittest.TestCase):
         )
         self.assertTrue(all(a["action"] == "unchanged" for a in second["actions"]))
         self.assertIsNone(second["backup_dir"])
+
+    def test_missing_bundle_only_falls_back_when_network_install_is_allowed(self) -> None:
+        manifest = opl_antigravity.load_baseline_manifest(REPO_ROOT)
+        supervisor = next(plugin for plugin in manifest["plugins"] if plugin["id"] == "codex-supervisor")
+        supervisor["bundled_path"] = "missing-payload"
+        with (
+            patch.object(opl_antigravity, "load_baseline_manifest", return_value=manifest),
+            patch.object(opl_antigravity, "_install_codex_supervisor_plugin", return_value={"status": "failed"}) as install,
+        ):
+            for install_plugins in (False, True):
+                opl_antigravity.antigravity_apply(
+                    gemini_home=self.gemini_home,
+                    root=REPO_ROOT,
+                    install_plugins=install_plugins,
+                    run_plugin_doctor=False,
+                )
+                if not install_plugins:
+                    install.assert_not_called()
+            install.assert_called_once_with(self.gemini_home.resolve(), supervisor["source"])
 
     def test_apply_preserves_custom_user_rules_and_refuses_overlapping_duplication(self) -> None:
         self._seed_agy_fast_plugin()
@@ -157,7 +188,8 @@ class OplAntigravityTests(unittest.TestCase):
 
     def test_weekly_audit_sidecar_is_readonly_no_wildcards_and_never_auto_enabled(self) -> None:
         self._seed_agy_fast_plugin()
-        cfg_before = (self.gemini_home / "config" / "config.json").read_text(encoding="utf-8")
+        cfg_path = self.gemini_home / "config" / "config.json"
+        cfg_before = json.loads(cfg_path.read_text(encoding="utf-8"))
 
         receipt = opl_antigravity.antigravity_apply(
             gemini_home=self.gemini_home,
@@ -169,7 +201,9 @@ class OplAntigravityTests(unittest.TestCase):
             schedule="0 9 * * 1",
             run_plugin_doctor=False,
         )
-        self.assertEqual((self.gemini_home / "config" / "config.json").read_text(encoding="utf-8"), cfg_before)
+        cfg_after = json.loads(cfg_path.read_text(encoding="utf-8"))
+        self.assertEqual(cfg_after.pop("plugins"), {**cfg_before.pop("plugins"), "codex-supervisor": {"enabled": True}})
+        self.assertEqual(cfg_after, cfg_before)
         sidecar_path = self.gemini_home / "config/sidecars/weekly-agy-env-audit/sidecar.json"
         self.assertTrue(sidecar_path.is_file())
         sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))

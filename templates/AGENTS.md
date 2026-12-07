@@ -30,8 +30,8 @@
 
 ## 双引擎协同与受托执行回执
 
-- 由 Antigravity `codex-supervisor` 或 `opl-flow` Router 带明确文件边界与验收命令委派时，严格遵守 Brief 的文件所有权，禁增外挂 `preflight` / `guard` 脚本，禁越界改写未授权的前端视觉 UI。
-- 跑通指定验收命令后，仅向主控回报 `diff --stat` 与实测摘要。
+- 由 Antigravity `codex-supervisor` 或 `opl-flow` Router 带明确文件边界与验收命令委派时，只改 Brief 授权清单内的文件，禁增外挂 `preflight` / `guard` 脚本，禁越界改写未授权的前端视觉 UI。
+- 跑通指定验收命令后，仅向主控回报 `git diff --stat` 与实测摘要。
 - 遇产品意图或交互歧义，立即暂停相关改动并回报主控拍板。
 
 ## 按需入口
@@ -44,7 +44,7 @@
 | 多 Codex 任务、worktree 集成、恢复或负责人迁移 | `$manage-codex-tasks`。Git 写任务优先独立 worktree，负责登记、按授权吸收和清理。 |
 | 本机规则、模型工作流优化与 Flow 同步 | `$opl-flow` 的 `tune`；先验证本机，再于同一任务同步通用部分至 Flow 主线；已登记 Fleet 时核对旗舰并记录投影。 |
 | 网页与前端任务 | 已安装 `$modern-web-guidance` 时先按任务加载指南，结合现有设计、浏览器支持与实测判断。缺失可选指南时继续。 |
-| 界面设计、重设计、体验审查或视觉打磨 | 已安装 `$impeccable` 时按需选择 critique、audit、polish、adapt 等指引。结合已有产品与设计规范，用对应前端或原生工具验收渲染和交互。 |
+| 界面设计、重设计、体验审查或视觉打磨 | 按需用 `$gemini-frontend-design` 进行网页设计与实现，用 `$impeccable` 进行界面审查和打磨，结合已有设计规范并实测渲染和交互。 |
 | Flow 安装、能力基线或 Fleet | `$opl-flow` 对应入口；安装与生效通过 Framework 和实际 carrier 回读，保留用户定制。 |
 | 任务档案、活跃目标或历史清理 | `$opl-flow` 的 `references/ledger-human-archive.md`：Obsidian＋Bases 保存全量，Linear 投影活跃目标，一项独立成果对应一条记录。 |
 

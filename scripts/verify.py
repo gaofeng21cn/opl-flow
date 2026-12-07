@@ -92,6 +92,8 @@ def check_required_files(repo_root: Path) -> list[str]:
         profile = _load_json_dict(profile_path)
         declared = [
             profile.get("runtime_profile", {}).get("path"),
+            (profile.get("antigravity_profile") or {}).get("path"),
+            profile.get("antigravity_baseline_manifest"),
             profile.get("authoring_source", {}).get("path"),
             *(item.get("path") for item in profile.get("modules", []) if isinstance(item, dict)),
         ]
@@ -102,6 +104,7 @@ def check_required_files(repo_root: Path) -> list[str]:
         declared = [
             *(rule.get("template_path") for rule in manifest.get("rules", []) if isinstance(rule, dict)),
             *(s.get("template_path") for s in manifest.get("skills", []) if isinstance(s, dict) and s.get("source") == "bundled_template"),
+            *(f"{p['bundled_path']}/plugin.json" for p in manifest.get("plugins", []) if p.get("bundled_path")),
             (manifest.get("optional_pretool_guard") or {}).get("template_path"),
         ]
         errors.extend(f"missing {rel}" for rel in declared if isinstance(rel, str) and not (repo_root / rel).is_file())
@@ -131,6 +134,14 @@ def check_plugin_json(repo_root: Path) -> list[str]:
         errors.append("internal references must not contain discoverable Skill frontmatter: " + ", ".join(sorted(bad_refs)))
     marketplace = _load_json_dict(repo_root / ".agents" / "plugins" / "marketplace.json")
     pkg = _load_json_dict(repo_root / "opl-package.json")
+    exports = pkg.get("provides", {}).get("skills", [])
+    default_ids = {skill["id"] for skill in exports if skill.get("exposure", "default") == "default"}
+    if default_ids != set(ROUTER_SKILL_IDS):
+        errors.append("the Flow Package must expose its three router Skills by default")
+    for skill in exports:
+        path = repo_root / skill["path"] / "SKILL.md"
+        if not path.resolve().is_relative_to(repo_root.resolve()) or not path.is_file():
+            errors.append(f"invalid exported Skill path: {skill['path']}")
     if marketplace.get("name") != "opl-flow":
         errors.append("marketplace name must be opl-flow")
     pkg_name = pkg.get("host_hints", {}).get("codex", {}).get("plugin_name")
