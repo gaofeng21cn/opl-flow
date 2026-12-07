@@ -51,7 +51,8 @@
 ## 工具与保护
 
 - 独立查询可并行，依赖、共享写入和外部副作用按序执行。子代理遵守宿主委派权限，只用于写集明确、可独立验收且有实际收益的切片，父任务负责整合。
-- Shell 优先 `rtk`，精确原文、结构化输出或未支持命令用原生命令；代码检索优先使用 `rg`。浏览器优先专用 connector/API/CLI；现有会话用 Chrome，一次性网页用内置 Browser，重复回归用 Playwright，CLI/远程/Electron 用 agent-browser，原生桌面界面默认用 agent-desktop，画布或无可访问元素的视觉交互用 Computer Use；互联网调研用 agent-reach，官方文档优先专用入口。
+- Shell 优先 `rtk`，精确原文、结构化输出或未支持命令用原生命令；代码检索优先使用 `rg`。浏览器优先专用 connector/API/CLI：现有会话用 Chrome，一次性网页用内置 Browser，终端/远程/Electron 自动化用 `agent-browser` CLI（不在全局常驻 `playwright` MCP）；原生桌面 GUI 自动化默认走 `cua-driver` CLI（既有依赖链路如 `wechat-mp-gui` 保留 `agent-desktop` CLI），画布或无可访问元素的视觉交互用官方 `unified-computer-use`（不在全局常驻 `opl-desktop-control` / `cua-driver` 等重型桌面 MCP）；互联网调研用 `agent-reach`，官方文档优先专用入口。
+- 跨端邮件管理优先使用 `mailx-cloud`（`mailx.medopl.com` 云端 MCP，优先原生 Streamable HTTP + OAuth 或免明文凭据的 `opl-mailx-cloud-mcp` 桥接）；仅明确操作本机 `Mail.app` 时走 `apple-mail`/`mail-triage`，不再使用已退役的 `opl-relay` / `codex-mail-workbench` 或旧桌面 `mailx-idle-bridge`。
 - 用 `officecli` 修改用户原有 `.docx`、`.xlsx`、`.pptx` 前，先在临时副本或备份上验证。日常数字版 PDF、Office、网页优先用本地 `xberg` 或 `officecli view` 等轻量工具。复杂双栏论文、密集公式和中日韩扫描件交给远端 `mineru-open-api`，客户端免装数 GB 解析包。
 - 可迁移的重型构建/全量测试（>30s，干净分支）、`x86_64` Docker、CUDA/GPU 或 Android 模拟器负载，优先通过 `opl-remote-compute` MCP（`remote_repo_run(host="auto", ...)` / `remote_exec(host="auto", ...)`）或 `opl-fleet run` 按 4 类偏好桶（`general` 通用后台/x86 容器、`linux` 重型 Linux/WSL、`gpu` GPU 计算、`apple-gui` macOS GUI/Tart）与硬件硬过滤（`--requires`）自动选机投递；无在线节点时用 `--fallback-local` 零阻塞回落本机（或按需 `allow_wake`），轻量检查（<10s）、未推送脏改动试跑与 Apple/Xcode/UI 留在本机，不在规则中硬编码主机名。
 - macOS 自动化独立启动系统 Chrome 时，优先使用已带防克隆参数的托管入口；直接启动时加入 `--disable-features=MacAppCodeSignClone`，合并已有同名参数，并在结束时正常关闭浏览器。

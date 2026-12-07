@@ -280,32 +280,62 @@ selected a capability.
 
 ## Runtime Hygiene & Startup Budget
 
-Keep the Codex startup surface both full-capability for first-party OPL products and official runtimes, and lean against genuine third-party bloat:
+Keep the Codex startup surface both full-capability for first-party OPL products and official runtimes, and lean against heavy redundant MCPs and stale Skill/cache bloat:
 
-- **Preserve OPL ecosystem, official runtimes & active user MCPs (zero degradation)**:
-  Keep all first-party OPL domain plugins (built on the 1-router-skill pattern
-  with concise <=200-char descriptions and `references/` split) and the two
-  unified lazy-started OPL MCP gateways (`opl-connect` progressive discovery +
-  `opl-apps` MiniApp host) enabled globally so OPL App and Codex App maintain
-  full capability parity. Keep all official OpenAI bundled and primary-runtime
-  plugins enabled (`browser`, `chrome`, `computer-use`, `unified-computer-use`,
+- **Preserve active OPL ecosystem & official runtimes (zero degradation)**:
+  Keep all active first-party OPL domain plugins (built on the 1-router-skill
+  pattern with concise <=200-char descriptions and `references/` split) and the
+  active unified OPL MCP gateways (`opl-apps` MiniApp host and
+  `opl-remote-compute`, plus `mailx-cloud` for cross-device mail via
+  `mailx.medopl.com` native OAuth Streamable HTTP or the token-isolated
+  `opl-mailx-cloud-mcp` bridge) enabled globally so OPL App and Codex App
+  maintain full capability parity. Note that `opl connect mcp-stdio` has been
+  removed in current `opl` CLI versions; remove broken `opl-connect` entries
+  and retired `opl-relay` / `codex-mail-workbench` / legacy desktop
+  `mailx-idle-bridge` configs. Keep active official OpenAI bundled and
+  primary-runtime plugins enabled (`browser`, `chrome`, `unified-computer-use`,
   `codex-app-tools`, `latex`, `visualize`, `documents`, `pdf`, `spreadsheets`,
-  `presentations`, `template-creator`). Keep active first-party or
-  skill-referenced user MCPs enabled globally in `config.toml` rather than
-  moving them exclusively into CLI `--profile` overlays, because Codex App GUI
+  `presentations`, `template-creator`). Disable the superseded empty-shell
+  `computer-use@openai-bundled` (1.0.x) plugin, and keep high-noise,
+  low-frequency curated plugins (such as 12-skill `codex-security@openai-curated`)
+  disabled until needed. **Never remove** `node_repl` (bound by
+  `browser`/`chrome` plugin hooks) or `cua_repl` (bound by
+  `unified-computer-use` plugin hooks). Keep active first-party or
+  role-required user MCPs enabled globally in `config.toml` rather than moving
+  them exclusively into CLI `--profile` overlays, because Codex App GUI
   sessions do not pass CLI `--profile` flags.
-- **Prune verified zero-use third-party & structural bloat instead**: Disable
-  only verified zero-use external remote MCPs; uninstall unused `AVAILABLE`
-  third-party remote plugins via `codex plugin remove <id>@openai-curated-remote`;
-  exclude monolithic external scene templates (e.g. `officecli-pitch-deck`,
-  `officecli-academic-paper`) from the default baseline while keeping the lean
-  core skills; maintain one physical copy per global Skill (no duplicates across
-  `~/.codex/skills` and `~/.agents/skills`).
+- **Enforce MCP startup budget & role-based pruning**:
+  - Do not mount heavy duplicate desktop-automation MCPs globally
+    (`opl-desktop-control` / `cua-driver` MCP, 63 tools / ~55K schema tokens
+    each); route desktop GUI work through the `cua-driver` CLI Skill (or
+    `agent-desktop` CLI where required, e.g. `wechat-mp-gui`) and visual canvas
+    interactions through `unified-computer-use`.
+  - Do not mount `playwright` MCP globally when `browser`/`chrome` plugins and
+    `agent-browser` CLI are present; also drop duplicate `playwright` Skill when
+    `playwright-cli` is absent.
+  - Scope high-tool-count business MCPs (e.g. `rednote-steward` /
+    `xiaohongshu`, 41 + 18 tools) by machine role: keep enabled globally on
+    active social-operations nodes, and set `enabled = false` on pure
+    development nodes (invoking `xhs-ops` CLI or `--profile` on demand).
+  - Disable unauthenticated `401` remote MCPs (e.g. `qwennote` until logged in
+    via `codex mcp login`) and zero-use redundant docs MCPs (`openaiDeveloperDocs`
+    when `.system/openai-docs` is active).
+  - Uninstall unused `AVAILABLE` third-party remote plugins via `codex plugin
+    remove <id>@openai-curated-remote`; exclude monolithic external scene
+    templates (`officecli-pitch-deck`, `officecli-academic-paper`,
+    `officecli-data-dashboard`, `officecli-financial-model`,
+    `officecli-word-form`) from the default baseline while keeping the 4 lean
+    core OfficeCLI skills; maintain one physical copy per global Skill (no
+    duplicates across `~/.codex/skills` and `~/.agents/skills`); remove broken
+    symlinks (e.g. `glkvm-control` after rename to `kvm-bridge`), retired empty
+    or disabled skill leftovers (e.g. `hatch-pet`, `codex-primary-runtime`),
+    and stale `plugins/cache` remnants (`plugin-backup-*`, `plugin-install-*`,
+    `opl-agent-fixture.*`, empty marketplace dirs).
 - **Reasoning calibration, modern multi-agent & workspace hygiene**: Respect
   the user's configured interactive `model_reasoning_effort` (for example
   `xhigh`/`ultra`/`max`), and keep low-cost maintenance automation models (such
   as `deepseek-flash`) at `max` unless cost or latency requires throttling;
   enable `multi_agent_v2`, hand off long sessions around 150k–200k tokens, and
   prune orphan `~/.codex/.tmp/git-*` (>7 days), stale/broken local
-  `[marketplaces.*]` paths, and dead `[projects.*]` entries without mutating
-  live SQLite state files.
+  `[marketplaces.*]` paths, temporary `/Documents/Codex/` trust entries, and
+  non-existent `[projects.*]` entries without mutating live SQLite state files.
