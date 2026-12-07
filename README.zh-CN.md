@@ -13,7 +13,11 @@
 <p align="center"><strong>个人跨载体任务总账与单机多会话协调内核 · 内置零反向依赖的自托管算力池 Runner 底座（OPL Fleet）</strong></p>
 
 <p align="center">
-  <img src="assets/branding/opl-flow-coordination.png" alt="OPL Flow 由 Router 接收目标与事件，交给 Worker 形成成果；Ledger 保存持续工作的进展，Fleet 按需提供执行支持" width="100%" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/opl-flow-coordination-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/branding/opl-flow-coordination.png" />
+    <img src="assets/branding/opl-flow-coordination.png" alt="OPL Flow 由 Router 接收目标与事件，交给 Worker 形成成果；Ledger 保存持续工作的进展，Fleet 按需提供执行支持" width="100%" />
+  </picture>
 </p>
 
 OPL Flow 聚焦于**个人跨载体任务总账与单机多会话防撞车协调**，并在仓内内聚一套**零反向业务依赖的自托管算力池底座（OPL Fleet）**——既能让 **Codex 与 AntiGravity** 在单机共享工作区协同推进而不互相覆盖代码，也能让长周期目标跨会话、跨机器稳定接力，同时向 `Remote Compute` MCP 等外部消费者提供纯净独立的 `opl-fleet` CLI 契约。项目采用**单仓分层**架构交付（详见[架构愿景与跨仓边界](docs/architecture-vision.md)）：

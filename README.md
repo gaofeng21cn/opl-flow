@@ -13,7 +13,11 @@
 <p align="center"><strong>Personal cross-carrier objective ledger &amp; session coordinator, with an in-repo self-hosted capability runner pool (OPL Fleet)</strong></p>
 
 <p align="center">
-  <img src="assets/branding/opl-flow-coordination.png" alt="OPL Flow routes goals and events through Router and Worker to outcomes, with Ledger preserving ongoing work and Fleet providing execution support when needed" width="100%" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/opl-flow-coordination-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/branding/opl-flow-coordination.png" />
+    <img src="assets/branding/opl-flow-coordination.png" alt="OPL Flow routes goals and events through Router and Worker to outcomes, with Ledger preserving ongoing work and Fleet providing execution support when needed" width="100%" />
+  </picture>
 </p>
 
 OPL Flow coordinates **Codex and AntiGravity** around one durable objective
