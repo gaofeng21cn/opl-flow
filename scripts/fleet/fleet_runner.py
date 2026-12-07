@@ -605,8 +605,10 @@ def doctor_result(
                 break
     inventory = entry.get("inventory")
     live_inventory = None
+    registry = None
     if local:
-        live_inventory = collect_inventory(node_id, manifest(), node_registry())
+        registry = node_registry()
+        live_inventory = collect_inventory(node_id, manifest(), registry)
     elif ssh_alias and ssh_reachable:
         probe = run(
             [
@@ -632,6 +634,30 @@ def doctor_result(
                 live_inventory = None
     if live_inventory:
         inventory = live_inventory
+    policy = entry.get("policy") or {}
+    baseline = (inventory or {}).get("baseline") or {}
+    docker = ((inventory or {}).get("software") or {}).get("docker") or {}
+    warnings: list[dict[str, Any]] = []
+    if docker.get("daemon_state") == "timeout":
+        warnings.append({"code": "docker_daemon_timeout"})
+    elif docker.get("daemon_ready") is False:
+        expects_docker = any(
+            "docker" in (policy.get(key) or []) for key in ("labels", "required_features")
+        )
+        if not expects_docker:
+            bindings = (registry if registry is not None else node_registry()).get("runner_bindings") or {}
+            expects_docker = any(
+                binding["node_id"] == node_id and "docker" in binding["required_features"]
+                for binding in bindings.values()
+            )
+        if expects_docker:
+            warnings.append({
+                "code": "docker_daemon_unreachable",
+                "daemon_state": docker.get("daemon_state"),
+            })
+    l0_cli = baseline.get("l0_cli") or {}
+    if l0_cli.get("ready") is False:
+        warnings.append({"code": "l0_cli_missing", "missing": l0_cli.get("missing") or []})
     observed = now or utc_now()
     effective_entry = {**entry, "inventory": inventory}
     max_age = int((manifest().get("inventory") or {}).get("max_age_hours", 36))
@@ -752,6 +778,7 @@ def doctor_result(
         "inventory_fresh": fresh,
         "codex_ready": codex_ready,
         "live_inventory": bool(live_inventory),
+        "warnings": warnings,
         "features": sorted(
             node_features(
                 effective_entry,

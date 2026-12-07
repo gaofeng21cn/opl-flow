@@ -272,7 +272,7 @@ class FleetInventoryTests(unittest.TestCase):
             ["git", "--version"], 0, "git version 2.50.0\n", ""
         )
         with (
-            mock.patch.object(inventory.shutil, "which", side_effect=["/usr/bin/git", None]),
+            mock.patch.object(inventory, "software_executable", side_effect=["/usr/bin/git", None]),
             mock.patch.object(inventory, "run", return_value=completed),
         ):
             result = inventory.software_versions(["git", "docker"])
@@ -291,7 +291,7 @@ class FleetInventoryTests(unittest.TestCase):
         ):
             result = inventory.software_versions(["brew"])
         self.assertEqual(result["brew"], {"present": True, "version": "Homebrew 4.6.0"})
-        command.assert_called_once_with(["/opt/homebrew/bin/brew", "--version"])
+        command.assert_called_once_with(["/opt/homebrew/bin/brew", "--version"], timeout_seconds=3.0)
 
     def test_versions_support_otty_as_the_terminal_owner(self) -> None:
         completed = inventory.subprocess.CompletedProcess(
@@ -303,7 +303,7 @@ class FleetInventoryTests(unittest.TestCase):
         ):
             result = inventory.software_versions(["otty"])
         self.assertEqual(result["otty"], {"present": True, "version": "otty 1.3.1"})
-        command.assert_called_once_with(["/opt/homebrew/bin/otty", "--version"])
+        command.assert_called_once_with(["/opt/homebrew/bin/otty", "--version"], timeout_seconds=3.0)
 
     def test_versions_include_owner_installed_user_bin(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -321,7 +321,100 @@ class FleetInventoryTests(unittest.TestCase):
             ):
                 result = inventory.software_versions(["codegraph"])
         self.assertEqual(result["codegraph"], {"present": True, "version": "1.5.0"})
-        command.assert_called_once_with([str(executable), "--version"])
+        command.assert_called_once_with([str(executable), "--version"], timeout_seconds=3.0)
+
+    def test_versions_find_system_fallbacks_without_shell_path(self) -> None:
+        for system in ("Darwin", "Linux"):
+            for directory in ("/opt/homebrew/bin", "/usr/local/bin"):
+                with (
+                    self.subTest(system=system, directory=directory),
+                    mock.patch.object(inventory.platform, "system", return_value=system),
+                    mock.patch.object(inventory.shutil, "which", return_value=None),
+                    mock.patch.object(inventory.Path, "is_file", autospec=True,
+                                      side_effect=lambda path: str(path) == f"{directory}/docker"),
+                    mock.patch.object(inventory.os, "access", return_value=True),
+                ):
+                    self.assertEqual(inventory.software_executable("docker"), f"{directory}/docker")
+
+    def test_docker_versions_probe_daemon_with_three_second_timeout(self) -> None:
+        probe = ["/bin/docker", "info", "--format", "{{.ServerVersion}}\t{{.OperatingSystem}}"]
+        completed = inventory.subprocess.CompletedProcess
+        client = completed(["docker", "--version"], 0, "Docker version 29.0.0\n", "")
+        scenarios = [
+            ("ready", completed(probe, 0, "29.0.1\tOrbStack /Users/owner\n", "")),
+            ("timeout", inventory.subprocess.TimeoutExpired(probe, 3.0)),
+            ("unreachable", completed(probe, 1, "", "Cannot connect to the Docker daemon")),
+            ("unreachable", OSError("Docker executable disappeared")),
+            ("missing", None),
+        ]
+        for state, daemon_result in scenarios:
+            present = state != "missing"
+            with (
+                self.subTest(state=state),
+                mock.patch.object(inventory, "software_executable", return_value="/bin/docker" if present else None),
+                mock.patch.object(inventory, "run", side_effect=[client, daemon_result]) as command,
+            ):
+                entry = inventory.software_versions(["docker"])["docker"]
+            expected = {
+                "present": present,
+                "version": "Docker version 29.0.0" if present else None,
+                "daemon_ready": state == "ready",
+                "daemon_state": state,
+                "server_version": "29.0.1" if state == "ready" else None,
+            }
+            if state == "ready":
+                expected["runtime"] = "OrbStack $HOME"
+            self.assertEqual(entry, expected)
+            if present:
+                self.assertEqual(command.call_args_list, [
+                    mock.call(["/bin/docker", "--version"], timeout_seconds=3.0),
+                    mock.call(probe, timeout_seconds=3.0),
+                ])
+            else:
+                command.assert_not_called()
+            sample = fixture()
+            sample["software"]["docker"] = entry
+            self.assertEqual(inventory.validate_inventory(sample), sample)
+
+    def test_inventory_reports_l0_versions_independently_of_allowlist(self) -> None:
+        expected_flags = {
+            "git": "--version", "gh": "--version", "rg": "--version",
+            "fd": "--version", "jq": "--version", "zstd": "--version",
+            "tmux": "-V", "ffmpeg": "-version",
+        }
+
+        def version(command, *, timeout_seconds):
+            name = Path(command[0]).name
+            self.assertEqual(command[1:], [expected_flags[name]])
+            return inventory.subprocess.CompletedProcess(command, 0, f"{name} 1.0\nignored\n", "")
+
+        for missing in ([], ["fd", "zstd"]):
+            with (
+                self.subTest(missing=missing),
+                mock.patch.object(inventory.platform, "system", return_value="Linux"),
+                mock.patch.object(inventory.platform, "release", return_value="6.8.0"),
+                mock.patch.object(inventory, "nvidia_gpus", return_value=[]),
+                mock.patch.object(inventory, "codex_status", return_value={}),
+                mock.patch.object(inventory, "ssh_status", return_value={}),
+                mock.patch.object(inventory, "tailscale_status", return_value={}),
+                mock.patch.object(inventory, "software_executable",
+                                  side_effect=lambda name: None if name in missing else f"/bin/{name}"),
+                mock.patch.object(inventory, "run", side_effect=version) as command,
+            ):
+                payload = inventory.collect_inventory(
+                    "fictional-node", {"inventory": {"software_allowlist": ["git"]}}, {},
+                )
+            self.assertEqual(command.call_count, len(expected_flags) - len(missing))
+            self.assertEqual(set(payload["software"]), {"git"})
+            self.assertEqual(payload["baseline"]["l0_cli"], {
+                "ready": not missing,
+                "missing": missing,
+                "tools": {
+                    tool: {"present": tool not in missing, "version": None if tool in missing else f"{tool} 1.0"}
+                    for tool in expected_flags
+                },
+            })
+            self.assertEqual(inventory.validate_inventory(payload), payload)
 
     def test_wsl_remote_control_accepts_normalized_task_principal(self) -> None:
         captured: list[str] = []

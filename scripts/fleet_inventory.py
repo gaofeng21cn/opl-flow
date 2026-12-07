@@ -33,10 +33,18 @@ SENSITIVE_TEXT = (
     re.compile(r"/home/[^/\s]+"),
     re.compile(r"[A-Za-z]:\\Users\\[^\\\s]+", re.IGNORECASE),
 )
+L0_CLI_BASELINE = ("git", "gh", "rg", "fd", "jq", "zstd", "tmux", "ffmpeg")
 VERSION_COMMANDS = {
     "brew": ["brew", "--version"],
     "git": ["git", "--version"],
     "gh": ["gh", "--version"],
+    "rg": ["rg", "--version"],
+    "fd": ["fd", "--version"],
+    "jq": ["jq", "--version"],
+    "zstd": ["zstd", "--version"],
+    "tmux": ["tmux", "-V"],
+    "ffmpeg": ["ffmpeg", "-version"],
+    "mlx_lm": ["mlx_lm.generate", "--help"],
     "python": ["python3", "--version"],
     "node": ["node", "--version"],
     "npm": ["npm", "--version"],
@@ -446,24 +454,62 @@ def tailscale_status(is_wsl: bool) -> dict[str, Any]:
     return {"installed": False, "online": False, "version": None, "owner": None}
 
 
+def software_executable(name: str) -> str | None:
+    executable = shutil.which(name)
+    if executable:
+        return executable
+    directories = [Path.home() / ".local/bin", Path.home() / ".local/share/pnpm"]
+    if platform.system() in {"Darwin", "Linux"}:
+        directories.extend((Path("/opt/homebrew/bin"), Path("/usr/local/bin")))
+    for directory in directories:
+        candidate = directory / name
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
+def docker_runtime_status(executable: str | None) -> dict[str, Any]:
+    status = {"daemon_ready": False, "daemon_state": "missing", "server_version": None}
+    if not executable:
+        return status
+    status["daemon_state"] = "unreachable"
+    try:
+        result = run(
+            [executable, "info", "--format", "{{.ServerVersion}}\t{{.OperatingSystem}}"],
+            timeout_seconds=3.0,
+        )
+    except subprocess.TimeoutExpired:
+        status["daemon_state"] = "timeout"
+        return status
+    except OSError:
+        return status
+    if result.returncode == 0:
+        server_version, _, runtime = result.stdout.partition("\t")
+        status.update(
+            daemon_ready=True,
+            daemon_state="ready",
+            server_version=clean_text(server_version) or None,
+            runtime=clean_text(runtime) or None,
+        )
+    return status
+
+
 def software_versions(allowlist: list[str]) -> dict[str, dict[str, Any]]:
     software: dict[str, dict[str, Any]] = {}
     for software_id in allowlist:
         command = VERSION_COMMANDS.get(software_id)
         if not command:
             raise InventoryError(f"unsupported software inventory id: {software_id}")
-        executable = shutil.which(command[0])
-        if not executable:
-            for directory in (
-                Path.home() / ".local/bin",
-                Path.home() / ".local/share/pnpm",
-            ):
-                candidate = directory / command[0]
-                if candidate.is_file() and os.access(candidate, os.X_OK):
-                    executable = str(candidate)
-                    break
-        version = first_line(run([executable, *command[1:]])) if executable else None
+        executable = software_executable(command[0])
+        version = None
+        if executable:
+            try:
+                version = first_line(run([executable, *command[1:]], timeout_seconds=3.0))
+            except (OSError, subprocess.TimeoutExpired):
+                pass
         software[software_id] = {"present": bool(executable), "version": version}
+        if software_id == "docker":
+            software[software_id].update(docker_runtime_status(executable))
     return software
 
 
@@ -746,6 +792,19 @@ def scheduling_status(
     }
 
 
+def native_linux_capabilities() -> dict[str, Any]:
+    load_per_core = round(os.getloadavg()[0] / max(os.cpu_count() or 1, 1), 3)
+    return {
+        "power": {"source": "unknown"},
+        "gui": {"interactive_session": False, "idle_seconds": None},
+        "workload": {
+            "load_1_per_core": load_per_core,
+            "busy": load_per_core >= 0.75,
+            "thermal_state": "unknown",
+        },
+    }
+
+
 def collect_inventory(
     node_id: str,
     control: dict[str, Any],
@@ -789,7 +848,15 @@ def collect_inventory(
     disk = shutil.disk_usage(Path.home())
     inventory_spec = control.get("inventory") or {}
     allowlist = [str(item) for item in inventory_spec.get("software_allowlist", [])]
-    capabilities = wsl_capabilities() if is_wsl else mac_capabilities()
+    if is_wsl:
+        capabilities = wsl_capabilities()
+    elif platform.system() == "Darwin":
+        capabilities = mac_capabilities()
+    else:
+        capabilities = native_linux_capabilities()
+    versions = software_versions(list(dict.fromkeys((*allowlist, *L0_CLI_BASELINE))))
+    l0_tools = {tool: versions[tool] for tool in L0_CLI_BASELINE}
+    missing = [tool for tool, detail in l0_tools.items() if not detail["present"]]
     payload = {
         "schema": "codex_fleet_inventory.v1",
         "node_id": node_id,
@@ -806,9 +873,10 @@ def collect_inventory(
             "codex": codex_status(is_wsl),
             "ssh": ssh_status(is_wsl),
             "tailscale": tailscale_status(is_wsl),
+            "l0_cli": {"ready": not missing, "missing": missing, "tools": l0_tools},
         },
         "remote_control": remote_control_status(is_wsl),
-        "software": software_versions(allowlist),
+        "software": {tool: versions[tool] for tool in allowlist},
         "specialized_software": specialized_software(
             registry.get("specialized_software", []),
             is_wsl,
