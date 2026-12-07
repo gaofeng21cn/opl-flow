@@ -31,6 +31,7 @@ CORE_ENTRYPOINT_FILES = (
     "scripts/opl_workflow.py",
     "scripts/opl_fleet.py",
     "scripts/opl_antigravity.py",
+    "scripts/opl_codex.py",
     "scripts/fleet/__init__.py",
     "decision-dashboard/package.json",
 )
@@ -42,6 +43,7 @@ CORE_TEST_MODULES = (
     "tests/test_worktree_fleet_audit.py",
     "tests/test_worktree_lifecycle.py",
     "tests/test_opl_antigravity.py",
+    "tests/test_opl_codex.py",
     "tests/test_opl_workflow.py",
     "tests/test_opl_supervisor.py",
     "tests/test_opl_events.py",

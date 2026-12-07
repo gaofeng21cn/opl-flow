@@ -705,6 +705,24 @@ class OplAntigravityTests(unittest.TestCase):
         self.assertEqual(dm["exit_plan_mode_calls"], 1)
         self.assertEqual(dm["plan_review_handbacks"], 1)
 
+    def test_weekly_audit_sidecar_auto_optimize_mode(self) -> None:
+        self._seed_agy_fast_plugin()
+        receipt = opl_antigravity.antigravity_apply(
+            gemini_home=self.gemini_home,
+            agents_home=self.agents_home,
+            root=REPO_ROOT,
+            dry_run=False,
+            with_weekly_audit=True,
+            auto_optimize=True,
+            run_plugin_doctor=False,
+        )
+        sidecar_path = self.gemini_home / "config/sidecars/weekly-agy-env-audit/sidecar.json"
+        sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+        self.assertIn("gh pr merge --merge --delete-branch", sidecar["args"][-1])
+        self.assertIn("command(gh pr merge --merge --delete-branch)", sidecar["agent_permissions"]["access_grants"])
+        self.assertIn(REPO_ROOT.resolve().as_uri(), sidecar["agent_permissions"]["workspace_uris"])
+        self.assertTrue(receipt["doctor_readback"]["planes"]["optional_enhancements"]["weekly_audit_sidecar_present"])
+
 
 if __name__ == "__main__":
     unittest.main()

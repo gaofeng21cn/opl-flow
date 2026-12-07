@@ -339,3 +339,10 @@ Keep the Codex startup surface both full-capability for first-party OPL products
   prune orphan `~/.codex/.tmp/git-*` (>7 days), stale/broken local
   `[marketplaces.*]` paths, temporary `/Documents/Codex/` trust entries, and
   non-existent `[projects.*]` entries without mutating live SQLite state files.
+
+### Session Execution Efficiency, Memory Budget & Weekly Audit
+
+- **Global memory budget & headless isolation**: Keep `memories/memory_summary.md <= 16 KB` (warn at `16 KB`, cap at `24 KB`) and `memories/MEMORY.md <= 128 KB`. Global memory auto-injection inflates cold-start tokens and can leak stale constraints across projects; pass `-c memories.use_memories=false -c memories.generate_memories=false` on headless/delegated `codex exec` and `codex app-server` entrypoints (including `codex-supervisor`), and disable global `[memories]` auto-injection when stale summaries bloat startup context.
+- **Code Mode batching & output discipline**: Batch independent read-only probes into a single `exec` script (for example via `Promise.all`) and filter/truncate inside the script (`<= 60` lines) before calling `text()`; avoid high-frequency empty `write_stdin("")`, consecutive `sleep`, or empty `wait_agent` polling loops; route noisy git/build/test CLI outputs through `rtk`.
+- **Milestone handoff & sticky-slot hygiene**: Target `150k–200k` tokens per session for clean milestone handoff before repeated `250k+` compactions; avoid running multiple heavy high-context sessions simultaneously against sticky-session gateway queues so KV cache hits do not reset mid-turn.
+- **Weekly audit & auto-optimization**: Run `python3 scripts/opl_workflow.py codex doctor|apply|stamp-baseline` with `--since-last-optimization` (falling back to `--days 7`) to audit cache drops, `exec` 1-op rate, empty polling, memory/rule budgets, and dead skills/MCPs. Pass `--with-weekly-audit` (plus opt-in `--auto-optimize` when local self-healing + sanitized `opl-flow` PR sync is desired) to materialize `codex-weekly-audit.py` and the scheduled sidecar alongside `weekly-agy-env-audit`.

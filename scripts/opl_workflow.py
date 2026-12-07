@@ -15,7 +15,7 @@ from typing import Any, Iterable
 
 try:
     from . import opl_runtime as runtime  # noqa: F401
-    from . import opl_antigravity, opl_antigravity_bridge, opl_codex_bridge, opl_dsh_bridge, opl_events, opl_execution, opl_ledger, opl_service, opl_session_discovery, opl_supervisor
+    from . import opl_antigravity, opl_antigravity_bridge, opl_codex, opl_codex_bridge, opl_dsh_bridge, opl_events, opl_execution, opl_ledger, opl_service, opl_session_discovery, opl_supervisor
     from .fleet import fleet_execution
     from .opl_task_owner import (
         TaskOwnerError,
@@ -31,6 +31,7 @@ except ImportError:  # Direct script execution.
     import opl_runtime as runtime  # noqa: F401
     import opl_antigravity
     import opl_antigravity_bridge
+    import opl_codex
     import opl_codex_bridge
     import opl_dsh_bridge
     import opl_events
@@ -1179,6 +1180,7 @@ def parser() -> argparse.ArgumentParser:
     approve_p.add_argument("--json", action="store_true")
 
     opl_antigravity.add_antigravity_subparser(commands)
+    opl_codex.add_codex_subparser(commands)
     return root
 
 
@@ -1264,6 +1266,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "antigravity":
             result = opl_antigravity.dispatch_antigravity(args)
+            print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+            return 0
+        if args.command == "codex":
+            result = opl_codex.dispatch_codex(args)
             print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
             return 0
         if args.command == "worker":
