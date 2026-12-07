@@ -30,8 +30,9 @@ AntiGravity imposes concrete runtime budgets and isolation boundaries:
 5. **Swarm worker isolation**: AntiGravity does not mount MCP servers,
    `user_rules`, or `SessionStart` snapshots into Swarm workers. Coordinator
    briefs for coding/audit workers must include owned paths, explicit
-   `agy-fast --cli` syntax (`--text`/`--regex`/`--glob`/`--git`, `outline`,
-   `edit --best-effort --stdin`, `check --compact`), and acceptance commands.
+   `agy-fast --cli` syntax (`--text`/`--regex`/`--symbol`/`--related`/`--glob`/`--git`,
+   `outline`, `slice`, `edit --path/--old/--new` / `--json-b64` / `--best-effort --stdin`,
+   `check --compact`, or generated via `install.mjs swarm-brief`), and acceptance commands.
 6. **Proactive role-based Codex Supervisor delegation & stall-pullback discipline**:
    AntiGravity may proactively delegate well-bounded pure non-UI code
    implementation, test/fix loops, local/remote terminal operations, and
@@ -92,7 +93,7 @@ unmarked headings):
 python3 scripts/opl_workflow.py antigravity apply --json
 ```
 
-Apply installs missing `agy-fast` and `codex-supervisor` from the Package.
+Apply installs missing `agy-fast` (bundled baseline `0.3.5`, including `dist/benchmark.mjs` and `dist/updater.mjs`) and `codex-supervisor` from the Package, and upgrades older installed bundled plugins in-place while preserving `mcp_config.json`, `rules/AGENTS.local.md`, and `update-state.json` (never downgrading newer versions). `antigravity doctor` reports version drift against the bundled baseline.
 To allow upstream downloads for plugins whose bundled payload is unavailable:
 
 ```bash

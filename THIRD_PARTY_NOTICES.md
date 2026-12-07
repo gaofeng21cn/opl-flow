@@ -5,10 +5,10 @@
 OPL Flow bundles the following plugins under the MIT License. The bundled
 copies retain the full upstream license texts.
 
-| Upstream | Copyright | License |
-| --- | --- | --- |
-| [INK-Q/agy-fast](https://github.com/INK-Q/agy-fast) | Copyright (c) 2026 agy-fast contributors | [MIT](assets/antigravity-plugins/agy-fast/LICENSE) |
-| [cxgit12138/codex-supervisor](https://github.com/cxgit12138/codex-supervisor) | Copyright (c) 2026 cxgit12138 | [MIT](assets/antigravity-plugins/codex-supervisor/LICENSE) |
+| Upstream | Bundled Baseline | Copyright | License |
+| --- | --- | --- | --- |
+| [INK-Q/agy-fast](https://github.com/INK-Q/agy-fast) | `0.3.5` (`dev@ec2f95d`) | Copyright (c) 2026 agy-fast contributors | [MIT](assets/antigravity-plugins/agy-fast/LICENSE) |
+| [cxgit12138/codex-supervisor](https://github.com/cxgit12138/codex-supervisor) | `1.4.0` | Copyright (c) 2026 cxgit12138 | [MIT](assets/antigravity-plugins/codex-supervisor/LICENSE) |
 
 ## Matt Pocock Skills
 
