@@ -51,8 +51,13 @@ class PackageDescriptorTests(unittest.TestCase):
             self.assertTrue((repository_file(skill["path"]) / "SKILL.md").is_file())
 
         profile = load_json(REPO_ROOT / "profile" / "manifest.json")
-        paths = [profile["runtime_profile"]["path"], profile["authoring_source"]["path"],
-                 *(module["path"] for module in profile["modules"])]
+        paths = [
+            profile["runtime_profile"]["path"],
+            profile["antigravity_profile"]["path"],
+            profile["antigravity_baseline_manifest"],
+            profile["authoring_source"]["path"],
+            *(module["path"] for module in profile["modules"]),
+        ]
         self.assertTrue(all(repository_file(item).is_file() for item in paths))
         self.assertTrue((REPO_ROOT / "contracts" / self.policy["$schema"]).is_file())
 

@@ -186,6 +186,10 @@
         "linear-ledger-projection",
         "multi-machine-fleet"
       ]
+    },
+    "agy": {
+      "sync_enabled": true,
+      "plugin_name": "opl-flow"
     }
   }
 }

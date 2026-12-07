@@ -1082,7 +1082,52 @@ def _clone_plugin_repo(
     return None
 
 
+def _enable_plugin_in_config(gemini_home: Path, plugin_id: str) -> None:
+    cfg_path = gemini_home / "config" / "config.json"
+    data: dict[str, Any] = {}
+    if cfg_path.is_file():
+        try:
+            loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+        except Exception:
+            data = {}
+    plugins = data.get("plugins")
+    if not isinstance(plugins, dict):
+        plugins = {}
+        data["plugins"] = plugins
+    entry = plugins.get(plugin_id)
+    if not isinstance(entry, dict):
+        entry = {}
+    entry["enabled"] = True
+    plugins[plugin_id] = entry
+    atomic_write_text(cfg_path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+
+def _install_bundled_plugin(gemini_home: Path, plugin_id: str, base: Path | None = None) -> dict[str, Any] | None:
+    root = base or flow_root()
+    bundled = root / "assets" / "antigravity-plugins" / plugin_id
+    if not (bundled / "plugin.json").is_file():
+        return None
+    target_dir = gemini_home / "config" / "plugins" / plugin_id
+    target_dir.parent.mkdir(parents=True, exist_ok=True)
+    if target_dir.exists() and not (target_dir / "plugin.json").is_file():
+        return {
+            "status": "failed",
+            "step": "precheck",
+            "stderr": f"target directory already exists without plugin.json: {target_dir}",
+        }
+    if target_dir.exists():
+        shutil.rmtree(target_dir)
+    shutil.copytree(bundled, target_dir)
+    _enable_plugin_in_config(gemini_home, plugin_id)
+    return {"status": "installed", "source": "bundled_payload", "path": str(target_dir)}
+
+
 def _install_agy_fast_plugin(gemini_home: Path) -> dict[str, Any]:
+    bundled = _install_bundled_plugin(gemini_home, "agy-fast")
+    if bundled is not None:
+        return bundled
     git_bin = shutil.which("git")
     node_bin = shutil.which("node")
     if not git_bin or not node_bin:
@@ -1107,7 +1152,10 @@ def _install_agy_fast_plugin(gemini_home: Path) -> dict[str, Any]:
 
 
 def _install_codex_supervisor_plugin(gemini_home: Path) -> dict[str, Any]:
-    """Install optional codex-supervisor plugin via non-interactive shallow clone."""
+    """Install codex-supervisor plugin from bundled offline payload or shallow clone fallback."""
+    bundled = _install_bundled_plugin(gemini_home, "codex-supervisor")
+    if bundled is not None:
+        return bundled
     git_bin = shutil.which("git")
     if not git_bin:
         return {"status": "failed", "reason": "git is required to install codex-supervisor"}

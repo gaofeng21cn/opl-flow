@@ -5,6 +5,11 @@
     "path": "templates/AGENTS.md",
     "required": true
   },
+  "antigravity_profile": {
+    "path": "templates/antigravity/GEMINI.md",
+    "required": true
+  },
+  "antigravity_baseline_manifest": "templates/antigravity/baseline-manifest.json",
   "authoring_source": {
     "path": "templates/TASTE.md",
     "runtime_required": false

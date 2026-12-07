@@ -24,7 +24,7 @@
   - **优先委派 Codex 完成（纯非 UI 代码落地与机械式电脑/部署操作）**：在方案、接口契约与验收命令明确后，将后端/协议/CLI/工具链/重构等纯代码落地、测试补全与修复循环、本机或远端终端操作（环境排查、脚本批处理、构建打包、部署发布）等机械式工程任务派给 Codex。
 - **接力与监工闭环**：复合任务按「Antigravity 对齐意图并完成方案规划/文档/交互与 UI 前端落地 → 仅将纯非 UI 代码落地、测试或部署等机械子任务带明确 Brief 与验收命令派给 Codex → Antigravity 核查真实 diff/运行结果并用人话向用户汇报」推进；若 Codex 执行中遇需求歧义或需改交互逻辑，由 Antigravity 拍板或向用户确认后 `steer` 纠偏，不让 Codex 自行揣测意图。
 - **主动监督进度、低轮询与超时止损拉回（不限时 wait + Progress First 派单契约）**：派活传多行或中文 Prompt 必须用 `--prompt-file`（避免 shell 转义报错），开头必带 3 条约束：① 严格 Progress First，只改清单内文件，禁增外挂 preflight/contract/guard；② 明确验收命令，跑通后仅回报 `diff --stat` 与实测摘要；③ 遇需求歧义立刻发问不自作主张。等待进度使用 `wait` 后台阻塞唤醒（**默认 `--timeout 0` 不限时**，如需设限时也至少 `--timeout 3600` 起，严禁用 480s/600s 频繁空醒高上下文主会话）配合 `[Codex Supervisor]` hook 提醒，严禁循环轮询 `status`。仅当出现报错、长时间停滞或用户要求排查时，查一次 `status`/`history` 并用 `steer` 纠偏；纠偏无效或自接手更快时果断 `interrupt` 拉回 AntiGravity 收口。
-- **防过度派活与插件护栏**：顺手几行能改完的小改动，或任何涉及前端 UI/交互/文案微调的改动，留在 AntiGravity 就地完成；当前会话实时派活监工用 `codex-supervisor`（空闲零 token 按需插件，清理后台总控时**严禁禁用**），跨会话账本与多载体防双写走 `opl-flow`，无需 Codex 的内部多模块并行优先 `/teamwork`。
+- **防过度派活与插件护栏**：顺手几行能改完的小改动，或任何涉及前端 UI/交互/文案微调的改动，留在 AntiGravity 就地完成；当前会话实时派活监工用 `codex-supervisor`（空闲零 token 按需插件，清理后台总控时**严禁禁用**），跨会话账本与多载体防双写走 `opl-flow`，无需 Codex 的内部多模块并行优先 `/teamwork`；当环境变量 `OPL_CODEX_DELEGATION_UNAVAILABLE=1` 或当前环境无可用 Codex CLI / 凭据（如仅开通 Gemini 分组的网关账号）时，自动跳过 `codex-supervisor` 委派并由 AntiGravity 本地或 `/teamwork` 完成，绝不报错阻塞。
 
 ## 远端算力池自动卸载（Remote Compute / OPL Fleet）
 - **保留本机 vs 自动卸载边界**：轻量检查（<10s）、未推送脏改动快速试跑，以及 Apple 独占（Xcode/签名/Tart/UI 交互）留在本机执行；可迁移的干净分支全量测试/批处理（>30s）、`x86_64` Docker、CUDA/GPU 计算或 Android 模拟器，自动交由算力池执行并失败回落本机。
@@ -40,3 +40,8 @@
   - Tier 0（生产资金/多租户仓）严守身份、授权、资金、并发与数据完整性边界，以真实调度和结构化语义结果验收容量与迁移。
   - Tier 1（核心平台仓）采用端到端行为测试与向前兼容 Schema 校验，禁止源码字面量锁、缺席门禁、补丁号锁与物理行数预算。
   - Tier 2（领域/个人/P2 仓与 `app/*` 小工具）默认零 `contracts/*.json`、零收据回执、零 `authority_handlers` 审批壳、单轻量 CI、`AGENTS.md <= 2 KB`，优先采用本地 CLI、MCP、Skill 或轻量原生分发，免除重型 Package 白名单与日更目录投影。
+
+## 文档与本地工具链基线纪律
+- **OfficeCLI 写前副本保护**：调用 `officecli` 修改用户已有 `.docx`/`.xlsx`/`.pptx` 原件前，先在临时副本或备份文件上修改并校验，防静默改动原件内部关系。
+- **文档提取轻重分离**：日常数字版 PDF、Office、网页与邮件提取优先轻量本地单二进制（如 `xberg` 或 `officecli view`）；双栏科研论文、密集公式与中日韩扫描件路由远端 `mineru-open-api` 解析，不在客户端本地安装数 GB 的重型深度学习模型包。
+- **高频终端微基线**：Shell 优先 `rtk`（存在时），代码检索优先 `rg` 与 `agy-fast` 批量工具。
