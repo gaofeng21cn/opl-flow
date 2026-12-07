@@ -177,6 +177,9 @@ class OplAntigravityTests(unittest.TestCase):
         self.assertEqual(sidecar["restart_policy"], "always")
         self.assertEqual(sidecar["args"][0], "CRON_TZ=Asia/Shanghai 0 9 * * 1")
         self.assertIn("--", sidecar["args"])
+        prompt = sidecar["args"][-1]
+        self.assertIn("agent-session-vault", prompt)
+        self.assertIn("back to opl-flow", prompt)
         grants = sidecar["agent_permissions"]["access_grants"]
         for bad in ("command(*)", "read_file(*)", "read_file(/)", "write_file(*)", "mcp(*)"):
             self.assertNotIn(bad, grants)
