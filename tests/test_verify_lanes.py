@@ -88,7 +88,7 @@ class VerifyLaneTests(unittest.TestCase):
         self.assertEqual(plugin["license"], "Apache-2.0")
         self.assertIn("Apache License", license_text)
         self.assertIn("Version 2.0, January 2004", license_text)
-        self.assertIn("Copyright 2026 Gaofeng", license_text)
+        self.assertIn("Licensed under the Apache License, Version 2.0", license_text)
 
     def test_full_lane_runs_the_complete_current_suite(self) -> None:
         core = contract_test_modules("core")

@@ -145,8 +145,7 @@ packages.
 | OPL Flow | Two-layer personal control plane: Profile/Skills baseline, zero-token multi-carrier Router, Beads/Dolt Ledger adapter, Fleet engine, Worktree custody/absorption audit, and canonical `decision-dashboard` MCP App |
 | OPL Framework (`one-person-lab`) | Generic `opl pack` lifecycle, `opld` / `Runway` / application-scoped refs-only `packages/ledger`, Profile template readback, and build-time Full capability lock compiler |
 | OPL App (`one-person-lab-app`) & Studio / DSH Hosts | Desktop product truth, Auto default model authority, Full bundle assembly, and thin host shell integration for the Flow MCP App |
-| OPL Fleet Host & Link (`app/opl-fleet-host`, `app/opl-fleet-link`) | Privileged desktop host daemon, primary `OPL Fleet Bridge` status bar (`priority=100`), 45s live probes (`live_probes.json`), remote job reaper, and multi-Harness E2EE computer companion |
-| OPL Fleet Agent (`app/opl-fleet-agent`) | Read-only local token accounting, pluggable fail-open 3-pool fuel gauges, sanitized telemetry, and host doctor (no scheduling or lease authority) |
+| OPL Fleet Bridge (`app/opl-fleet-bridge`) | Unified desktop host daemon (`opl-agent-daemon`), primary `OPL Fleet Bridge` status bar, 3-pool fuel & pulse telemetry, 45s live probes (`live_probes.json`), remote job reaper, and multi-Harness E2EE `opl-link-host` companion |
 | OPL Release & Catalog (`opl-release`, `opl-catalog`) | Horizontal multi-product release automation, standard receipts, and package catalog trust root |
 | Standard Agents (`mas`, `mag`, `rca`, `oma`, `obf`, `med-autocast`) | Domain facts, quality verdicts, artifact authority, owner receipts, and human gates |
 | OPL Ledger / Beads + Obsidian + Linear | Durable personal objectives (Beads/Dolt), complete human archive (Obsidian + Bases), and optional active-goal portal (Linear) |
