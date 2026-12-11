@@ -500,7 +500,10 @@ class OplAppContributionTests(unittest.TestCase):
         html = (REPO_ROOT / "decision-dashboard/index.html").read_text(encoding="utf-8")
         self.assertLess(len(html.encode("utf-8")), 8 * 1024 * 1024)
         self.assertIn('data-opl-family="opl-apps"', html)
-        self.assertIn("OPL Apps · OPL Flow", html)
+        self.assertTrue(
+            "OPL Apps · OPL Flow" in html
+            or ('<span class="opl-wb-parent">OPL</span>' in html and '<span class="opl-wb-product">Flow</span>' in html)
+        )
         self.assertIn('<meta name="color-scheme" content="light dark">', html)
         self.assertIn("overscroll-behavior: contain", html)
         self.assertIn("MIT License", html)

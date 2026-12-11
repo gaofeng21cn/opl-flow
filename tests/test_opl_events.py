@@ -10,6 +10,7 @@ import unittest
 from unittest import mock
 
 from scripts import opl_events as events
+from scripts import opl_supervisor as supervisor
 from scripts import opl_workflow as workflow
 
 
@@ -317,6 +318,139 @@ else:
             ):
                 rc = workflow.main(["inbox", "list", "--instance", str(instance), "--event-state-dir", str(state_dir)])
                 self.assertEqual(rc, 0)
+
+    def test_router_tick_lease_renewal_timeout_superseded_claim_and_obsidian_watermark(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            instance = root / "instance"
+            instance.mkdir()
+            state_dir = root / "events"
+            cursor_file = root / "cursor.json"
+            vault_dir = root / "vault"
+            bd = self._mock_bd(root)
+
+            snap = {
+                "issues": [
+                    {
+                        "id": "opl-9",
+                        "title": "State machine verification",
+                        "status": "open",
+                        "metadata": {
+                            "execution_mode": "backlog",
+                            "classification": "managed_objective",
+                            "remaining": ["verify"],
+                        },
+                    }
+                ],
+                "validation_errors": [],
+            }
+
+            # 1) Direct renew_claim_lease extends lease while active, and detects supersession if stolen
+            events.emit_event(
+                state_dir,
+                event_type="human_intake",
+                objective_id="opl-9",
+                source="cli:intake",
+                idempotency_key="lease-test-1",
+            )
+            claimed1 = events.claim_events(state_dir, consumer_id="c1", lease_seconds=10, now="2026-12-11T00:00:00Z")
+            tok1 = str(claimed1["claim_token"])
+            ev_id = claimed1["events"][0]["event_id"]
+            renewed = events.renew_claim_lease(
+                state_dir,
+                claim_token=tok1,
+                event_ids=[ev_id],
+                lease_seconds=30,
+                now="2026-12-11T00:00:05Z",
+            )
+            self.assertTrue(renewed["active"])
+            self.assertEqual(renewed["claim_expires_at"], "2026-12-11T00:00:35Z")
+
+            # Expire and steal with consumer c2 -> old tok1 renewal reports superseded
+            claimed2 = events.claim_events(state_dir, consumer_id="c2", lease_seconds=30, now="2026-12-11T00:01:00Z")
+            self.assertEqual(len(claimed2["events"]), 1)
+            stale_renew = events.renew_claim_lease(
+                state_dir,
+                claim_token=tok1,
+                event_ids=[ev_id],
+                lease_seconds=30,
+                now="2026-12-11T00:01:01Z",
+            )
+            self.assertFalse(stale_renew["active"])
+            self.assertTrue(stale_renew["superseded"])
+            events.ack_events(state_dir, event_ids=[ev_id], claim_token=str(claimed2["claim_token"]), outcome="acked")
+
+            # 2) Without obsidian_vault_dir, router_tick withholds obsidian_fingerprints so supervisor doesn't lose deltas
+            events.emit_event(
+                state_dir,
+                event_type="human_intake",
+                objective_id="opl-9",
+                source="cli:intake",
+                idempotency_key="lease-test-2",
+            )
+            timed_out_tick = events.router_tick(
+                instance,
+                str(bd),
+                state_dir=state_dir,
+                cursor_path=cursor_file,
+                snapshot=snap,
+                lease_seconds=10,
+                lease_heartbeat_seconds=0.05,
+                hook_timeout_seconds=0.12,
+                control_hook_argv=[sys.executable, "-c", "import time; time.sleep(2)"],
+            )
+            self.assertEqual(timed_out_tick["hook_results"][0]["status"], "timed_out")
+            saved_cursor = supervisor.load_cursor(cursor_file)
+            self.assertNotIn("opl-9", saved_cursor["obsidian_fingerprints"])
+
+            # Retryable event can be claimed; simulate mid-hook lease theft and verify router_tick handles superseded_claim gracefully
+            def steal_during_hook(argv, **kwargs):
+                all_claimed = events.list_events(state_dir, status="claimed")
+                self.assertEqual(len(all_claimed), 1)
+                # Force expire and steal by an external worker
+                future_claim = events.claim_events(state_dir, consumer_id="stealer", now="2099-01-01T00:00:00Z")
+                events.ack_events(
+                    state_dir,
+                    event_ids=[e["event_id"] for e in future_claim["events"]],
+                    claim_token=str(future_claim["claim_token"]),
+                    outcome="acked",
+                )
+                return events.subprocess.CompletedProcess(argv, 0, "{}", "")
+
+            with mock.patch("scripts.opl_events.subprocess.run", side_effect=steal_during_hook):
+                superseded_tick = events.router_tick(
+                    instance,
+                    str(bd),
+                    state_dir=state_dir,
+                    cursor_path=cursor_file,
+                    snapshot=snap,
+                    control_hook_argv=["fake-hook"],
+                )
+            self.assertEqual(superseded_tick["hook_results"][0]["status"], "superseded_claim")
+
+            # 3) Providing obsidian_vault_dir executes sync_obsidian_archive and commits obsidian_fingerprints
+            obs_tick = events.router_tick(
+                instance,
+                str(bd),
+                state_dir=state_dir,
+                cursor_path=cursor_file,
+                snapshot=snap,
+                obsidian_vault_dir=vault_dir,
+            )
+            self.assertEqual(obs_tick["status"], "obsidian_synced")
+            self.assertTrue((vault_dir / "opl-9.md").is_file())
+            synced_cursor = supervisor.load_cursor(cursor_file)
+            self.assertIn("opl-9", synced_cursor["obsidian_fingerprints"])
+
+            next_idle = events.router_tick(
+                instance,
+                str(bd),
+                state_dir=state_dir,
+                cursor_path=cursor_file,
+                snapshot=snap,
+                obsidian_vault_dir=vault_dir,
+            )
+            self.assertEqual(next_idle["status"], "idle")
 
 
 if __name__ == "__main__":

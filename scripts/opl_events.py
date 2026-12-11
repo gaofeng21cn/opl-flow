@@ -16,6 +16,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from typing import Annotated, Any, Callable, Iterable, Iterator
 import uuid
@@ -349,6 +350,103 @@ def ack_events(
             updated.append(deepcopy(item))
         _write_inbox(state_dir, inbox)
     return {"outcome": outcome, "updated": updated}
+
+
+def renew_claim_lease(
+    state_dir: Path,
+    *,
+    claim_token: str,
+    event_ids: list[str] | tuple[str, ...] | None = None,
+    lease_seconds: int = 300,
+    now: str | dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Extend claim_expires_at only if target events remain claimed under claim_token."""
+    if not claim_token or not str(claim_token).strip():
+        raise EventControlError("claim_token is required")
+    if lease_seconds <= 0:
+        raise EventControlError("lease_seconds must be positive")
+    target_ids = {str(eid).strip() for eid in (event_ids or ()) if str(eid).strip()}
+    now_dt = _parse_utc(now) if isinstance(now, str) else (now or _utc_now())
+    expires_iso = _iso_utc(now_dt + dt.timedelta(seconds=int(lease_seconds)))
+    now_iso = _iso_utc(now_dt)
+
+    with _inbox_lock(state_dir):
+        inbox = _read_inbox(state_dir)
+        by_id = {item["event_id"]: item for item in inbox["events"] if isinstance(item, dict) and "event_id" in item}
+        if target_ids:
+            for eid in sorted(target_ids):
+                item = by_id.get(eid)
+                if item is None or item.get("status") != "claimed" or item.get("claim_token") != claim_token:
+                    return {"active": False, "superseded": True, "claim_expires_at": None, "renewed_count": 0}
+            matched = [by_id[eid] for eid in sorted(target_ids)]
+        else:
+            matched = [
+                item
+                for item in inbox["events"]
+                if isinstance(item, dict) and item.get("status") == "claimed" and item.get("claim_token") == claim_token
+            ]
+            if not matched:
+                return {"active": False, "superseded": True, "claim_expires_at": None, "renewed_count": 0}
+        for item in matched:
+            item["claim_expires_at"] = expires_iso
+            item["updated_at"] = now_iso
+        _write_inbox(state_dir, inbox)
+    return {"active": True, "superseded": False, "claim_expires_at": expires_iso, "renewed_count": len(matched)}
+
+
+def _run_hook_with_lease_heartbeat(
+    exec_argv: list[str],
+    *,
+    input_text: str,
+    inbox_dir: Path,
+    claim_token: str,
+    event_ids: list[str],
+    lease_seconds: int,
+    heartbeat_seconds: float | None,
+    timeout_seconds: float | None,
+) -> tuple[subprocess.CompletedProcess[str] | None, subprocess.TimeoutExpired | None, bool]:
+    stop_evt = threading.Event()
+    superseded = False
+    interval = (
+        float(heartbeat_seconds)
+        if heartbeat_seconds is not None and heartbeat_seconds > 0
+        else max(0.05, min(float(lease_seconds) / 3.0, 60.0))
+    )
+
+    def _heartbeat() -> None:
+        nonlocal superseded
+        while not stop_evt.wait(interval):
+            try:
+                res = renew_claim_lease(
+                    inbox_dir,
+                    claim_token=claim_token,
+                    event_ids=event_ids,
+                    lease_seconds=lease_seconds,
+                )
+                if not res["active"]:
+                    superseded = True
+                    return
+            except Exception:
+                return
+
+    hb_thread = threading.Thread(target=_heartbeat, name="opl-router-claim-heartbeat", daemon=True)
+    hb_thread.start()
+    run_kwargs: dict[str, Any] = {
+        "input": input_text,
+        "capture_output": True,
+        "text": True,
+        "check": False,
+    }
+    if timeout_seconds is not None and timeout_seconds > 0:
+        run_kwargs["timeout"] = float(timeout_seconds)
+    try:
+        proc = subprocess.run(exec_argv, **run_kwargs)
+        return proc, None, superseded
+    except subprocess.TimeoutExpired as exc:
+        return None, exc, superseded
+    finally:
+        stop_evt.set()
+        hb_thread.join(timeout=1.0)
 
 
 def _priority_label(priority: int | str) -> str:
@@ -1144,13 +1242,16 @@ def router_tick(
     auto_discover_sessions: bool = False,
     discovery_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     local_sessions: dict[str, Any] | None = None,
+    obsidian_vault_dir: Path | None = None,
+    lease_seconds: int = 300,
+    lease_heartbeat_seconds: float | None = None,
+    hook_timeout_seconds: float | None = 1800.0,
     dry_run: bool = False,
     runner: opl_ledger.Runner | None = None,
 ) -> dict[str, Any]:
     """Execute one bounded event-driven Router tick. Exits idle with 0 agent turns if no events."""
     inbox_dir = state_dir or default_event_state_dir(instance_root)
     c_path = cursor_path or opl_supervisor.default_cursor_path(instance_root)
-    cursor = opl_supervisor.load_cursor(c_path)
     snap = snapshot if snapshot is not None else (snapshot_fn() if snapshot_fn else _collect_ledger_snapshot(instance_root, bd, runner=runner))
     obs = dict(observations or {})
 
@@ -1164,40 +1265,65 @@ def router_tick(
     if discovered_sessions is not None:
         obs = _merge_discovered_observations(obs, opl_session_discovery.build_bound_observations(discovered_sessions))
 
-    existing_pending = list_events(inbox_dir, status="pending") + list_events(inbox_dir, status="failed_retryable")
-    plan = opl_supervisor.detect_changes(
-        snap,
-        cursor=cursor,
-        threads=obs.get("threads"),
-        antigravity_conversations=obs.get("antigravity_conversations"),
-        dsh_sessions=obs.get("dsh_sessions"),
-        linear_issues=obs.get("linear_issues"),
-        linear_comments=obs.get("linear_comments"),
-        pending_events=existing_pending,
-        worktree_ledger=worktree_ledger,
-        authorized_accounts=obs.get("authorized_accounts"),
-        now=obs.get("now"),
-    )
-
     emitted_count = 0
-    if not dry_run:
-        for ev in plan["events"]:
-            if "event_id" in ev and ev.get("status"):
-                continue  # Already in inbox
-            res = emit_event(
-                inbox_dir,
-                event_type=ev["event_type"],
-                objective_id=ev["objective_id"],
-                parent_objective_id=ev.get("parent_objective_id"),
-                attempt_id=ev.get("attempt_id"),
-                source=ev["source"],
-                idempotency_key=ev["idempotency_key"],
-                payload=ev.get("payload"),
-                now=ev.get("created_at"),
-            )
-            if not res["deduplicated"]:
-                emitted_count += 1
-        opl_supervisor.save_cursor(c_path, plan["next_cursor"])
+    obsidian_sync_receipt: dict[str, Any] | None = None
+    with opl_supervisor.cursor_lock(c_path):
+        cursor = opl_supervisor.load_cursor(c_path)
+        existing_pending = list_events(inbox_dir, status="pending") + list_events(inbox_dir, status="failed_retryable")
+        plan = opl_supervisor.detect_changes(
+            snap,
+            cursor=cursor,
+            threads=obs.get("threads"),
+            antigravity_conversations=obs.get("antigravity_conversations"),
+            dsh_sessions=obs.get("dsh_sessions"),
+            linear_issues=obs.get("linear_issues"),
+            linear_comments=obs.get("linear_comments"),
+            pending_events=existing_pending,
+            worktree_ledger=worktree_ledger,
+            authorized_accounts=obs.get("authorized_accounts"),
+            now=obs.get("now"),
+        )
+
+        if not dry_run:
+            for ev in plan["events"]:
+                if "event_id" in ev and ev.get("status"):
+                    continue  # Already in inbox
+                res = emit_event(
+                    inbox_dir,
+                    event_type=ev["event_type"],
+                    objective_id=ev["objective_id"],
+                    parent_objective_id=ev.get("parent_objective_id"),
+                    attempt_id=ev.get("attempt_id"),
+                    source=ev["source"],
+                    idempotency_key=ev["idempotency_key"],
+                    payload=ev.get("payload"),
+                    now=ev.get("created_at"),
+                )
+                if not res["deduplicated"]:
+                    emitted_count += 1
+
+            cursor_to_save = deepcopy(plan["next_cursor"])
+            prev_obsidian_fps = deepcopy(cursor.get("obsidian_fingerprints") or {})
+            synced_obsidian_beads: set[str] = set()
+            if obsidian_vault_dir is not None and plan["obsidian_actions"]:
+                action_beads = {str(act.get("bead_id")) for act in plan["obsidian_actions"] if act.get("bead_id")}
+                target_issues = [
+                    item
+                    for item in snap.get("issues", [])
+                    if isinstance(item, dict) and str(item.get("id")) in action_beads
+                ]
+                obsidian_sync_receipt = opl_supervisor.sync_obsidian_archive(obsidian_vault_dir, target_issues)
+                for item in obsidian_sync_receipt.get("notes", []):
+                    if item.get("status") in {"created", "updated", "unchanged"} and item.get("bead_id"):
+                        synced_obsidian_beads.add(str(item["bead_id"]))
+
+            next_obs_fps = dict(prev_obsidian_fps)
+            proposed_obs_fps = cursor_to_save.get("obsidian_fingerprints") or {}
+            for bid in synced_obsidian_beads:
+                if bid in proposed_obs_fps:
+                    next_obs_fps[bid] = proposed_obs_fps[bid]
+            cursor_to_save["obsidian_fingerprints"] = next_obs_fps
+            opl_supervisor.save_cursor(c_path, cursor_to_save)
 
     pending_now = (
         plan["events"]
@@ -1211,7 +1337,8 @@ def router_tick(
         else None
     )
 
-    if not pending_now and not plan["validation_errors"] and not plan["linear_actions"] and not plan["obsidian_actions"]:
+    has_obsidian_work = bool(plan["obsidian_actions"]) and (dry_run or obsidian_vault_dir is not None)
+    if not pending_now and not plan["validation_errors"] and not plan["linear_actions"] and not has_obsidian_work:
         return {
             "schema": "opl_router_tick.v1",
             "status": "idle",
@@ -1256,6 +1383,7 @@ def router_tick(
                 inbox_dir,
                 consumer_id=f"router:{root_id}",
                 objective_ids=target_objectives,
+                lease_seconds=lease_seconds,
             )
             claimed_events = claimed["events"]
             if not claimed_events:
@@ -1275,50 +1403,88 @@ def router_tick(
                 resolved_bridge, exec_argv = None, control_hook_argv
             assert exec_argv is not None
             hook_invoked = True
-            proc = subprocess.run(
-                exec_argv,
-                input=json.dumps(turn_plan, ensure_ascii=False),
-                capture_output=True,
-                text=True,
-                check=False,
-            )
             event_ids = [ev["event_id"] for ev in claimed_events]
-            if proc.returncode == 0:
-                ack_events(inbox_dir, event_ids=event_ids, claim_token=claimed["claim_token"], outcome="acked")
-                hook_results.append(
-                    {
-                        "root_objective_id": root_id,
-                        "status": "acked",
-                        "event_count": len(event_ids),
-                        **({"bridge": resolved_bridge} if resolved_bridge is not None else {}),
-                    }
-                )
-            else:
-                ack_events(
-                    inbox_dir,
-                    event_ids=event_ids,
-                    claim_token=claimed["claim_token"],
-                    outcome="failed_retryable",
-                    error=(proc.stderr or proc.stdout or f"hook exit {proc.returncode}").strip(),
-                )
-                hook_results.append(
-                    {
-                        "root_objective_id": root_id,
-                        "status": "failed_retryable",
-                        "returncode": proc.returncode,
-                        **({"bridge": resolved_bridge} if resolved_bridge is not None else {}),
-                    }
-                )
+            claim_tok = str(claimed["claim_token"])
+            proc, timeout_exc, lease_superseded = _run_hook_with_lease_heartbeat(
+                exec_argv,
+                input_text=json.dumps(turn_plan, ensure_ascii=False),
+                inbox_dir=inbox_dir,
+                claim_token=claim_tok,
+                event_ids=event_ids,
+                lease_seconds=lease_seconds,
+                heartbeat_seconds=lease_heartbeat_seconds,
+                timeout_seconds=hook_timeout_seconds,
+            )
+            bridge_meta = {"bridge": resolved_bridge} if resolved_bridge is not None else {}
+            try:
+                if timeout_exc is not None:
+                    ack_events(
+                        inbox_dir,
+                        event_ids=event_ids,
+                        claim_token=claim_tok,
+                        outcome="failed_retryable",
+                        error=f"hook timed out after {hook_timeout_seconds}s",
+                    )
+                    hook_results.append(
+                        {
+                            "root_objective_id": root_id,
+                            "status": "timed_out",
+                            "event_count": len(event_ids),
+                            **bridge_meta,
+                        }
+                    )
+                elif proc is not None and proc.returncode == 0:
+                    ack_events(inbox_dir, event_ids=event_ids, claim_token=claim_tok, outcome="acked")
+                    hook_results.append(
+                        {
+                            "root_objective_id": root_id,
+                            "status": "acked",
+                            "event_count": len(event_ids),
+                            **bridge_meta,
+                        }
+                    )
+                else:
+                    rc = proc.returncode if proc is not None else -1
+                    err_msg = ((proc.stderr or proc.stdout) if proc is not None else "") or f"hook exit {rc}"
+                    ack_events(
+                        inbox_dir,
+                        event_ids=event_ids,
+                        claim_token=claim_tok,
+                        outcome="failed_retryable",
+                        error=err_msg.strip(),
+                    )
+                    hook_results.append(
+                        {
+                            "root_objective_id": root_id,
+                            "status": "failed_retryable",
+                            "returncode": rc,
+                            **bridge_meta,
+                        }
+                    )
+            except EventControlError as exc:
+                if "claim_token mismatch or not claimed" in str(exc) or lease_superseded:
+                    hook_results.append(
+                        {
+                            "root_objective_id": root_id,
+                            "status": "superseded_claim",
+                            "event_count": len(event_ids),
+                            "error": str(exc),
+                            **bridge_meta,
+                        }
+                    )
+                else:
+                    raise
 
     return {
         "schema": "opl_router_tick.v1",
-        "status": "dispatched" if hook_invoked else "events_pending",
-        "wake_agent": True,
+        "status": "dispatched" if hook_invoked else ("obsidian_synced" if obsidian_sync_receipt is not None and not pending_now else "events_pending"),
+        "wake_agent": bool(pending_now or plan["validation_errors"] or plan["linear_actions"]),
         "emitted_events": emitted_count,
         "turns": turns,
         "hook_invoked": hook_invoked,
         "hook_results": hook_results,
         "supervisor_plan": plan,
+        **({"obsidian_sync": obsidian_sync_receipt} if obsidian_sync_receipt is not None else {}),
         **({"sessions": sanitized_sessions} if sanitized_sessions is not None else {}),
     }
 
@@ -1336,6 +1502,10 @@ def router_watch(
     control_hook_resolver: Callable[[dict[str, Any], str | None, list[dict[str, Any]], dict[str, Any]], tuple[str, list[str]]] | None = None,
     auto_discover_sessions: bool = True,
     discovery_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    obsidian_vault_dir: Path | None = None,
+    lease_seconds: int = 300,
+    lease_heartbeat_seconds: float | None = None,
+    hook_timeout_seconds: float | None = 1800.0,
     runner: opl_ledger.Runner | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
@@ -1371,6 +1541,10 @@ def router_watch(
                 control_hook_resolver=control_hook_resolver,
                 auto_discover_sessions=auto_discover_sessions,
                 discovery_fn=discovery_fn,
+                obsidian_vault_dir=obsidian_vault_dir,
+                lease_seconds=lease_seconds,
+                lease_heartbeat_seconds=lease_heartbeat_seconds,
+                hook_timeout_seconds=hook_timeout_seconds,
                 runner=runner,
             )
             ticks.append(

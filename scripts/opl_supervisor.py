@@ -79,6 +79,10 @@ def default_cursor_path(instance_root: Path) -> Path:
     return Path.home() / ".local/state/opl-flow/supervisor" / digest / "cursor.json"
 
 
+def cursor_lock(path: Path):
+    return runtime.file_lock(path.with_name(f"{path.name}.lock"), private_dir=True, mode=0o600)
+
+
 def empty_cursor() -> dict[str, Any]:
     return {
         "schema": CURSOR_SCHEMA,
