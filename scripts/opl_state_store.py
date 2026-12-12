@@ -66,6 +66,59 @@ def _open_sqlite(db_path: Path, *, private_dir: bool = False) -> sqlite3.Connect
     return conn
 
 
+def _acquire_thread_local_sqlite(
+    db_path: Path,
+    *,
+    private_dir: bool = False,
+) -> tuple[sqlite3.Connection, set[object]]:
+    resolved = str(db_path.expanduser().resolve())
+    pid = os.getpid()
+    pool: dict[tuple[str, int], tuple[sqlite3.Connection, tuple[int, int], set[object]]] | None = getattr(
+        _THREAD_LOCAL, "conns", None
+    )
+    if pool is None:
+        pool = {}
+        _THREAD_LOCAL.conns = pool
+
+    key = (resolved, pid)
+    cached = pool.get(key)
+    if cached is not None:
+        conn, cached_ident, schemas = cached
+        try:
+            st = os.stat(db_path)
+            if (st.st_dev, st.st_ino) == cached_ident and not conn.in_transaction:
+                return conn, schemas
+        except OSError:
+            pass
+        pool.pop(key, None)
+        with contextlib.suppress(Exception):
+            conn.close()
+
+    if len(pool) >= 32:
+        oldest_key = next(iter(pool))
+        old_conn, _, _ = pool.pop(oldest_key)
+        with contextlib.suppress(Exception):
+            old_conn.close()
+
+    conn = _open_sqlite(db_path, private_dir=private_dir)
+    st = os.stat(db_path)
+    schemas = set()
+    pool[key] = (conn, (st.st_dev, st.st_ino), schemas)
+    return conn, schemas
+
+
+def close_thread_local_connections() -> None:
+    pool: dict[tuple[str, int], tuple[sqlite3.Connection, tuple[int, int], set[object]]] | None = getattr(
+        _THREAD_LOCAL, "conns", None
+    )
+    if not pool:
+        return
+    for conn, _, _ in list(pool.values()):
+        with contextlib.suppress(Exception):
+            conn.close()
+    pool.clear()
+
+
 @contextlib.contextmanager
 def sqlite_transaction(
     db_path: Path,
@@ -74,22 +127,23 @@ def sqlite_transaction(
     private_dir: bool = False,
     init_schema: Callable[[sqlite3.Connection], None] | None = None,
 ) -> Iterator[sqlite3.Connection]:
-    """Open a WAL SQLite connection and wrap work in an explicit transaction."""
-    conn = _open_sqlite(db_path, private_dir=private_dir)
+    """Reuse a thread-local WAL SQLite connection and wrap work in an explicit transaction."""
+    conn, initialized_schemas = _acquire_thread_local_sqlite(db_path, private_dir=private_dir)
+    schema_token = getattr(init_schema, "__qualname__", init_schema)
+    if init_schema is not None and schema_token not in initialized_schemas:
+        init_schema(conn)
+        initialized_schemas.add(schema_token)
+    conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
     try:
-        if init_schema is not None:
-            init_schema(conn)
-        conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-        try:
-            yield conn
-            conn.execute("COMMIT")
-        except BaseException:
-            if conn.in_transaction:
+        yield conn
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            with contextlib.suppress(sqlite3.Error):
                 conn.execute("ROLLBACK")
-            raise
+        raise
+    if write:
         _enforce_sqlite_perms(db_path)
-    finally:
-        conn.close()
 
 
 def _archive_legacy_json(legacy_path: Path) -> None:

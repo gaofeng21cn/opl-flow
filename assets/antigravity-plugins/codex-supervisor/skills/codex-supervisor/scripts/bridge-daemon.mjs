@@ -244,11 +244,70 @@ process.stderr.on("error", () => {});
 
 fs.mkdirSync(LOGS_DIR, { recursive: true, mode: 0o700 });
 
+const DAEMON_LOG_MAX_BYTES = Number(process.env.CODEX_BRIDGE_DAEMON_LOG_MAX_BYTES ?? 10 * 1024 * 1024);
+const THREAD_LOG_MAX_BYTES = Number(process.env.CODEX_BRIDGE_THREAD_LOG_MAX_BYTES ?? 16 * 1024 * 1024);
+const THREAD_LOG_RETENTION_MS = Number(process.env.CODEX_BRIDGE_LOG_RETENTION_MS ?? 7 * 24 * 60 * 60 * 1000);
+
+const pendingLogBuffers = new Map();
+const activeLogFlushes = new Set();
+let lastStaleLogPruneMs = 0;
+
+function rotateLogSyncIfNeeded(filePath, maxBytes) {
+  try {
+    const st = fs.statSync(filePath);
+    if (st.size >= maxBytes) {
+      fs.renameSync(filePath, `${filePath}.1`);
+    }
+  } catch {}
+}
+
+async function drainAsyncLogFile(filePath, maxBytes) {
+  if (activeLogFlushes.has(filePath)) return;
+  activeLogFlushes.add(filePath);
+  try {
+    while (pendingLogBuffers.has(filePath)) {
+      const chunks = pendingLogBuffers.get(filePath);
+      pendingLogBuffers.delete(filePath);
+      if (!chunks || chunks.length === 0) continue;
+      const payload = chunks.join("");
+      try {
+        const st = await fs.promises.stat(filePath).catch(() => null);
+        if (st && st.size + Buffer.byteLength(payload, "utf8") > maxBytes && st.size > 0) {
+          await fs.promises.rename(filePath, `${filePath}.1`).catch(() => {});
+        }
+        await fs.promises.appendFile(filePath, payload, { encoding: "utf8", mode: 0o600 });
+      } catch {}
+    }
+  } finally {
+    activeLogFlushes.delete(filePath);
+  }
+}
+
+function enqueueAsyncLogAppend(filePath, line, maxBytes) {
+  let buf = pendingLogBuffers.get(filePath);
+  if (!buf) {
+    buf = [];
+    pendingLogBuffers.set(filePath, buf);
+  }
+  buf.push(line);
+  void drainAsyncLogFile(filePath, maxBytes);
+}
+
+function flushPendingLogsSync() {
+  for (const [filePath, chunks] of pendingLogBuffers.entries()) {
+    pendingLogBuffers.delete(filePath);
+    if (!chunks || chunks.length === 0) continue;
+    const maxBytes = filePath === DAEMON_LOG ? DAEMON_LOG_MAX_BYTES : THREAD_LOG_MAX_BYTES;
+    try {
+      rotateLogSyncIfNeeded(filePath, maxBytes);
+      fs.appendFileSync(filePath, chunks.join(""), { encoding: "utf8", mode: 0o600 });
+    } catch {}
+  }
+}
+
 function logDaemon(msg) {
   const line = `[${new Date().toISOString()}] ${msg}\n`;
-  try {
-    fs.appendFileSync(DAEMON_LOG, line, "utf8");
-  } catch {}
+  enqueueAsyncLogAppend(DAEMON_LOG, line, DAEMON_LOG_MAX_BYTES);
 }
 
 /**
@@ -908,7 +967,33 @@ function enqueueHookNotification(st, ev) {
   return item;
 }
 
+function pruneStaleThreadLogs(now = Date.now()) {
+  if (now - lastStaleLogPruneMs < Math.min(IDLE_SWEEP_MS, 60_000)) return;
+  lastStaleLogPruneMs = now;
+  const activePaths = new Set();
+  for (const st of threads.values()) {
+    if (st.logPath) {
+      activePaths.add(st.logPath);
+      activePaths.add(`${st.logPath}.1`);
+    }
+  }
+  void fs.promises.readdir(LOGS_DIR).then(async (entries) => {
+    for (const name of entries) {
+      if (!name.endsWith(".jsonl") && !name.endsWith(".jsonl.1")) continue;
+      const fullPath = path.join(LOGS_DIR, name);
+      if (activePaths.has(fullPath) || pendingLogBuffers.has(fullPath)) continue;
+      try {
+        const st = await fs.promises.stat(fullPath);
+        if (now - st.mtimeMs > THREAD_LOG_RETENTION_MS) {
+          await fs.promises.unlink(fullPath).catch(() => {});
+        }
+      } catch {}
+    }
+  }).catch(() => {});
+}
+
 function pruneExpiredBatchesAndNotifications(now = Date.now()) {
+  pruneStaleThreadLogs(now);
   const affectedConvs = new Set();
   for (const [bid, batch] of activeBatches.entries()) {
     if (now >= batch.expiresAt) {
@@ -1065,7 +1150,8 @@ function getThreadState(threadId) {
 
 function appendThreadLog(st, record) {
   try {
-    fs.appendFileSync(st.logPath, JSON.stringify({ ts: new Date().toISOString(), ...record }) + "\n", "utf8");
+    const line = JSON.stringify({ ts: new Date().toISOString(), ...record }) + "\n";
+    enqueueAsyncLogAppend(st.logPath, line, THREAD_LOG_MAX_BYTES);
   } catch {}
 }
 
@@ -3632,6 +3718,7 @@ function unlinkOwnedStateFile(filePath) {
 function cleanupAndExit(code = 0) {
   if (shuttingDown) return;
   shuttingDown = true;
+  flushPendingLogsSync();
   unlinkOwnedStateFile(STATE_FILE);
   unlinkOwnedStateFile(HOOK_STATE_FILE);
   try {

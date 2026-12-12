@@ -192,6 +192,22 @@ class OplCodexBridgeTests(unittest.TestCase):
             recorded = json.loads(log_file.read_text(encoding="utf-8"))
             self.assertIn("--worktree", recorded["args"])
 
+    def test_se011b_bridge_daemon_async_log_queue_rotation_and_retention(self) -> None:
+        daemon_src = (
+            Path(__file__).resolve().parents[1]
+            / "assets/antigravity-plugins/codex-supervisor/skills/codex-supervisor/scripts/bridge-daemon.mjs"
+        ).read_text(encoding="utf-8")
+        self.assertIn("enqueueAsyncLogAppend", daemon_src)
+        self.assertIn("flushPendingLogsSync", daemon_src)
+        self.assertIn("pruneStaleThreadLogs", daemon_src)
+        self.assertIn("THREAD_LOG_MAX_BYTES", daemon_src)
+        self.assertIn("DAEMON_LOG_MAX_BYTES", daemon_src)
+        # Ensure hot-path logDaemon and appendThreadLog no longer block on fs.appendFileSync directly.
+        log_daemon_block = daemon_src.split("function logDaemon(msg)", 1)[1].split("}", 1)[0]
+        append_thread_block = daemon_src.split("function appendThreadLog(st, record)", 1)[1].split("\n}\n", 1)[0]
+        self.assertNotIn("appendFileSync", log_daemon_block)
+        self.assertNotIn("appendFileSync", append_thread_block)
+
 
 if __name__ == "__main__":
     unittest.main()

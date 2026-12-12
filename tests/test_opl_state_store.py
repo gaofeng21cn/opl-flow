@@ -376,6 +376,39 @@ class OplStateStoreAndRuntimeTests(unittest.TestCase):
                 ["run-5", "run-4", "run-3", "run-2", "run-1"],
             )
 
+    def test_se005a_thread_local_connection_reuse_and_schema_init_once(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "reuse.sqlite3"
+            init_calls = 0
+
+            def init_fn(conn):
+                nonlocal init_calls
+                init_calls += 1
+                conn.executescript("CREATE TABLE IF NOT EXISTS items (k TEXT PRIMARY KEY, v TEXT);")
+
+            with state_store.sqlite_transaction(db_path, write=True, init_schema=init_fn) as c1:
+                cid1 = id(c1)
+                c1.execute("INSERT INTO items (k, v) VALUES ('a', '1')")
+
+            with state_store.sqlite_transaction(db_path, write=False, init_schema=init_fn) as c2:
+                cid2 = id(c2)
+                row = c2.execute("SELECT v FROM items WHERE k = 'a'").fetchone()
+                self.assertEqual(row["v"], "1")
+
+            self.assertEqual(cid1, cid2)
+            self.assertEqual(init_calls, 1)
+
+            # Replacing/unlinking the DB file invalidates the cached inode and re-runs schema init cleanly.
+            db_path.unlink()
+            for suffix in ("-wal", "-shm"):
+                Path(f"{db_path}{suffix}").unlink(missing_ok=True)
+
+            with state_store.sqlite_transaction(db_path, write=False, init_schema=init_fn) as c3:
+                rows = c3.execute("SELECT COUNT(*) FROM items").fetchone()[0]
+                self.assertEqual(rows, 0)
+            self.assertEqual(init_calls, 2)
+            state_store.close_thread_local_connections()
+
 
 if __name__ == "__main__":
     unittest.main()
