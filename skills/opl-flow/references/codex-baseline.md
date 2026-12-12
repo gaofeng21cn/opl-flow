@@ -97,22 +97,20 @@ guidance.
    Report source synchronization, publication, installation, and fresh discovery
    separately, according to the user's requested endpoint.
 
-For GPT-6 Astra, the official family guide inspected on 2026-10-23 emphasizes continued
-execution within existing authorization, explicit user/Skill precedence,
-focused clarification, concise prose, intentional delegation, and verification
-proportional to the change. Preserve an existing supported reasoning effort;
-start `none`/`minimal` workloads at `low` when migration is requested. Tool use
-requires Responses; custom `temperature`, `top_p`, and log probabilities are
-unsupported. Async tools and mid-turn steering are harness capabilities: do not
-invent local config switches or redesign the harness solely to mirror an API
-feature list.
+For GPT-6.3 Astra, the [official prompting guide](https://developers.openai.com/api/docs/guides/latest-model/gpt-6.3-astra.md#prompting-best-practices)
+reviewed on 2026-12-12 recommends starting from the existing prompt. Remove
+broad style, formatting or design instructions one at a time. Keep the
+project's actual constraints and success criteria. Compare the same tasks
+at the same reasoning effort, with equivalent access to tools and files.
+Keep user choices such as `max`. Persistent mode is a separate choice.
 
-Sources:
-- https://developers.openai.com/api/docs/guides/latest-model
-- https://developers.openai.com/codex/guides/agents-md
-
-Refresh the model guide during the next model upgrade rather than assuming this
-dated summary establishes future compatibility.
+Check what a fresh session actually sees. Codex can [shorten descriptions
+or omit entries](https://learn.chatgpt.com/docs/build-skills) in a large catalog.
+For evidence of overlap, distinguish a Skill listed at startup from a guide
+opened during execution. Inspect the tasks behind repeated reads before
+combining responsibilities. A product's name may change while its invocation
+ID stays stable. Check the current manifest, source and installed entry
+before changing a route. Refresh the model guide on the next upgrade.
 
 ### Keep Instructions At Their Narrowest Useful Scope
 

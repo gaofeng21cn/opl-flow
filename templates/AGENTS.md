@@ -41,15 +41,15 @@
 
 ## 按需入口
 
-普通小改直接完成。按实际能力选择 Skill，只读相关模式；链接、扩展名或宽泛关键词不构成调用理由，缺失可选指南不阻塞已知路径。
+普通小改直接完成。按当前要交付的结果选主入口，复用本轮已读的指引。遇到独立子任务或缺少具体能力时再读对应章节。用户点名的工具和既有工作流优先，缺少可选指南时继续。
 
 | 场景 | 入口 |
 | --- | --- |
 | 多步开发、架构、文档、评审、CI/PR 或交付 | `$software-development`；先跑通最小可交差主链路再演进结构，真实发布、部署、迁移或破坏性边界再加载 `production-change`。 |
 | 多 Codex 任务、worktree 集成、恢复或负责人迁移 | `$manage-codex-tasks`。Git 写任务优先独立 worktree，负责登记、按授权吸收和清理。 |
 | 本机规则、模型工作流优化与 Flow 同步 | `$opl-flow` 的 `tune`；先验证本机，再于同一任务同步通用部分至 Flow 主线；已登记 Fleet 时核对旗舰并记录投影。 |
-| 网页与前端任务 | 已安装 `$modern-web-guidance` 时先按任务加载指南，结合现有设计、浏览器支持与实测判断。缺失可选指南时继续。 |
-| 界面设计、重设计、体验审查或视觉打磨 | 按需用 `$gemini-frontend-design` 进行网页设计与实现，用 `$impeccable` 进行界面审查和打磨，结合已有设计规范并实测渲染和交互。 |
+| 前端实现与设计 | 浏览器 API、交互或兼容性问题查 `$modern-web-guidance`。新设计按需用 `$gemini-frontend-design`，审查和打磨用 `$impeccable`。沿用现有设计并实测改动。 |
+| 课件和 Office 文件 | 已有课件沿用原流程。制作整套幻灯片时，已安装 OPL SlideForge 时优先用它，按当前阶段取专业指引。只查文字或数值可直接读取。指定 OfficeCLI 编辑单一格式时直接用对应格式 Skill，跨格式或命令排错再查 `$officecli`。 |
 | Flow 安装、能力基线或 Fleet | `$opl-flow` 对应入口；安装与生效通过 Framework 和实际 carrier 回读，保留用户定制。 |
 | 任务档案、活跃目标或历史清理 | `$opl-flow` 的 `references/ledger-human-archive.md`：Obsidian＋Bases 保存全量，Linear 投影活跃目标，一项独立成果对应一条记录。 |
 
@@ -61,7 +61,7 @@
 - **长会话里程碑收口与记忆隔离**：单会话上下文达到约 `150k–200k` tokens 或完成一个独立 PR/阶段后，主动输出 `<= 6` 行交接摘要并建议新开线程，避免拖入 `250k+` 反复压缩；无头/受托 `codex exec` 或 `codex app-server` 入口默认追加 `-c memories.use_memories=false -c memories.generate_memories=false`，避免跨项目全局记忆膨胀与指令污染。
 - Shell 优先 `rtk`，精确原文、结构化输出或未支持命令用原生命令；代码检索优先使用 `rg`。浏览器优先专用 connector/API/CLI：现有会话用 Chrome，一次性网页用内置 Browser，终端/远程/Electron 自动化用 `agent-browser` CLI（不在全局常驻 `playwright` MCP）；原生桌面 GUI 自动化默认走 `cua-driver` CLI（既有依赖链路如 `wechat-mp-gui` 保留 `agent-desktop` CLI），画布或无可访问元素的视觉交互用官方 `unified-computer-use`（不在全局常驻 `opl-desktop-control` / `cua-driver` 等重型桌面 MCP）；互联网调研用 `agent-reach`，官方文档优先专用入口。
 - 跨端邮件管理优先使用 `mailx-cloud`（`mailx.medopl.com` 云端 MCP，优先原生 Streamable HTTP + OAuth 或免明文凭据的 `opl-mailx-cloud-mcp` 桥接）；仅明确操作本机 `Mail.app` 时走 `apple-mail`/`mail-triage`，不再使用已退役的 `opl-relay` / `codex-mail-workbench` 或旧桌面 `mailx-idle-bridge`。
-- 用 `officecli` 修改用户原有 `.docx`、`.xlsx`、`.pptx` 前，先在临时副本或备份上验证。日常数字版 PDF、Office、网页优先用本地 `xberg` 或 `officecli view` 等轻量工具。复杂双栏论文、密集公式和中日韩扫描件交给远端 `mineru-open-api`，客户端免装数 GB 解析包。
+- 日常数字版 PDF、Office、网页优先用本地 `xberg` 或 `officecli view`，表格局部读取可用 `officecli view file.xlsx text --range 'Sheet1!A1:B4'`。用 `officecli` 修改用户原件前先在副本或备份上验证，常驻模式在写入会话内保存后再跨进程读取。复杂双栏论文、密集公式和中日韩扫描件按数据权限使用远端 `mineru-open-api`。
 - 可迁移的重型构建/全量测试（>30s，干净分支）、`x86_64` Docker、CUDA/GPU 或 Android 模拟器负载，优先通过 `opl-remote-compute` MCP（`remote_repo_run(host="auto", ...)` / `remote_exec(host="auto", ...)`）或 `opl-fleet run` 按 4 类偏好桶（`general` 通用后台/x86 容器、`linux` 重型 Linux/WSL、`gpu` GPU 计算、`apple-gui` macOS GUI/Tart）与硬件硬过滤（`--requires`）自动选机投递；无在线节点时用 `--fallback-local` 零阻塞回落本机（或按需 `allow_wake`），轻量检查（<10s）、未推送脏改动试跑与 Apple/Xcode/UI 留在本机，不在规则中硬编码主机名。
 - macOS 自动化独立启动系统 Chrome 时，优先使用已带防克隆参数的托管入口；直接启动时加入 `--disable-features=MacAppCodeSignClone`，合并已有同名参数，并在结束时正常关闭浏览器。
 - 配置按字段读取，凭据仅核对存在性和来源，不回显秘密。写入前确认精确目标和当前状态，保留无关改动及恢复路径；外部写入结果未知时先只读核对再重试，工具失败按已观察到的断点选择替代路径。

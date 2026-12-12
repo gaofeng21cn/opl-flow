@@ -1,6 +1,6 @@
 ---
 name: manage-codex-tasks
-description: "Use only to coordinate multiple native Codex tasks, or to recover, resume, integrate, hand off, or transfer ownership of missing or interrupted work across tasks, worktrees, repositories, or machines. Excludes ordinary single-task execution, visible-task navigation, and general history."
+description: "Coordinate Codex tasks, integrate worktrees, recover interrupted work or transfer ownership. Skip ordinary single-task execution and history lookup."
 ---
 
 # Manage Codex Tasks
@@ -23,23 +23,10 @@ recoverable checkpoints; product/runtime owners own their terminal state. A
 title, spinner, callback, test, branch, or task receipt does not prove any of
 those other surfaces.
 
-Use `$opl-flow fleet` only when cross-machine admission, workspace currentness,
-or protected capacity is actually required. Never archive a task without fresh
-user approval.
-
-## Cross-router handoff
-
-This router owns native Codex task identity, coordination, recovery, and
-execution-owner migration. It does not replace the Ledger or implement a second
-capacity scheduler.
-
-- Use `$opl-flow fleet` to admit a managed node, preserve workspace continuity,
-  or hold protected capacity for the current task owner.
-- Keep the Ledger objective and current owner stable when a Worker, Session,
-  worktree, or machine changes.
-- Return a checkpoint, result, or blocker to the current owner before creating
-  or migrating another executor. A new task is not a recovery mechanism when the
-  existing owner can continue.
+Keep the current task and Ledger owner when switching Workers, worktrees
+or machines. Use `$opl-flow fleet` for node admission, workspace continuity
+or protected capacity. Resume an existing task when possible. Never archive a
+task without fresh user approval.
 
 ## Worker exchange
 
