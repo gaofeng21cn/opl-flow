@@ -38,18 +38,9 @@ CODEX_PLUGIN_LIST_TIMEOUT_SECONDS = 8
 
 from .fleet_control import (
     manifest, managed_repository_owner, node_registry, checkout_commit, update_checkout, update_control, github_repository_from_remote, git_value, fetch_state_file, remote_asset_catalog,
+    update_flow, restart_after_flow_update,
 )
 
-
-def update_flow() -> str:
-    return update_checkout(FLOW_ROOT, label="OPL Flow")
-
-
-def restart_after_flow_update(previous: str, current: str) -> None:
-    if previous == current:
-        return
-    script = fleet_common.FLEET_ENTRY_SCRIPT
-    os.execv(sys.executable, [sys.executable, str(script), *sys.argv[1:]])
 
 def pet_manifest(
     spec: dict[str, Any],

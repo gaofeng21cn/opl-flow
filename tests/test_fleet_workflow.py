@@ -174,7 +174,7 @@ class FleetWorkflowTests(unittest.TestCase):
         state = self.codex / "state"
         args = argparse.Namespace(workflow_action="sync")
         with (mock.patch.object(common, "STATE_ROOT", state),
-              mock.patch("fleet.fleet_reconcile.update_flow", return_value=self.revision),
+              mock.patch.object(workflow.control, "update_checkout", return_value=self.revision),
               mock.patch.object(workflow.control, "update_control")):
             first = workflow.workflow_command(args)
             self.assertTrue(first["changed"])
