@@ -205,11 +205,13 @@ def sync_workspace_ledger(
 
 def list_issues(
     root: Path, bd: str, *, statuses: tuple[str, ...] | None = None,
-    skip_labels: bool = False, limit: int = 0, runner: Runner | None = None,
+    skip_labels: bool = False, limit: int = 0, readonly: bool = False,
+    runner: Runner | None = None,
 ) -> list[Any]:
     execute = runner or run
     selection = ["--status", ",".join(statuses)] if statuses is not None else ["--all"]
-    argv = [bd, "list", *selection, "--limit", str(limit)]
+    prefix = [bd, "--readonly"] if readonly else [bd]
+    argv = [*prefix, "list", *selection, "--limit", str(limit)]
     if skip_labels:
         argv.append("--skip-labels")
     payload = execute([*argv, "--json"], root, json_output=True)

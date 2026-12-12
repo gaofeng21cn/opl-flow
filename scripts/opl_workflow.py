@@ -170,6 +170,9 @@ def run(
         raise WorkflowError(f"{argv[0]} returned invalid JSON") from exc
 
 
+_DEFAULT_RUN = run
+
+
 INSTANCE_POINTER_PATH = Path.home() / ".config/opl-flow/instance.json"
 
 
@@ -604,16 +607,35 @@ def reconcile_operations(
     return result
 
 
-def supervisor_snapshot(root: Path, bd: str, git_arg: str | None = None) -> dict[str, Any]:
+def supervisor_snapshot(
+    root: Path,
+    bd: str,
+    git_arg: str | None = None,
+    *,
+    include_aux: bool = True,
+) -> dict[str, Any]:
     """Collect a compact, read-only Ledger input for one supervisor episode."""
 
+    use_readonly = not include_aux and (run is _DEFAULT_RUN)
     try:
-        status = opl_ledger.status(root, bd, runner=run)
-        ready = opl_ledger.ready(root, bd, runner=run)
-        issues = opl_ledger.list_issues(
-            root, bd, statuses=("open", "in_progress", "blocked", "deferred"), runner=run,
-        )
-        dolt = opl_ledger.dolt_status(root, bd, runner=run)
+        if include_aux:
+            status = opl_ledger.status(root, bd, runner=run)
+            ready = opl_ledger.ready(root, bd, runner=run)
+            issues = opl_ledger.list_issues(
+                root, bd, statuses=("open", "in_progress", "blocked", "deferred"), runner=run,
+            )
+            dolt = opl_ledger.dolt_status(root, bd, runner=run)
+        else:
+            status = {}
+            ready = []
+            issues = opl_ledger.list_issues(
+                root,
+                bd,
+                statuses=("open", "in_progress", "blocked", "deferred"),
+                readonly=use_readonly,
+                runner=run,
+            )
+            dolt = {}
     except opl_ledger.LedgerError as exc:
         raise WorkflowError(str(exc)) from exc
 
@@ -712,20 +734,17 @@ def supervisor_snapshot(root: Path, bd: str, git_arg: str | None = None) -> dict
             }
         )
 
-    git = executable("git", git_arg)
-    git_root = run([git, "rev-parse", "--show-toplevel"], root)
-    git_head = run([git, "rev-parse", "HEAD"], root)
-    git_branch = run([git, "branch", "--show-current"], root)
-    git_status = run([git, "status", "--porcelain=v1", "--branch"], root)
-    assert isinstance(git_root, subprocess.CompletedProcess)
-    assert isinstance(git_head, subprocess.CompletedProcess)
-    assert isinstance(git_branch, subprocess.CompletedProcess)
-    assert isinstance(git_status, subprocess.CompletedProcess)
-
-    return {
-        "schema": "opl_flow_supervisor_snapshot.v1",
-        "instance": str(root),
-        "git": {
+    if include_aux:
+        git = executable("git", git_arg)
+        git_root = run([git, "rev-parse", "--show-toplevel"], root)
+        git_head = run([git, "rev-parse", "HEAD"], root)
+        git_branch = run([git, "branch", "--show-current"], root)
+        git_status = run([git, "status", "--porcelain=v1", "--branch"], root)
+        assert isinstance(git_root, subprocess.CompletedProcess)
+        assert isinstance(git_head, subprocess.CompletedProcess)
+        assert isinstance(git_branch, subprocess.CompletedProcess)
+        assert isinstance(git_status, subprocess.CompletedProcess)
+        git_payload = {
             "root": git_root.stdout.strip(),
             "head": git_head.stdout.strip(),
             "branch": git_branch.stdout.strip(),
@@ -734,7 +753,14 @@ def supervisor_snapshot(root: Path, bd: str, git_arg: str | None = None) -> dict
                 line and not line.startswith("##")
                 for line in git_status.stdout.splitlines()
             ),
-        },
+        }
+    else:
+        git_payload = {"root": str(root), "head": "", "branch": "", "status": [], "clean": True}
+
+    return {
+        "schema": "opl_flow_supervisor_snapshot.v1",
+        "instance": str(root),
+        "git": git_payload,
         "dolt": dolt,
         "ledger_status": status,
         "counts": {
