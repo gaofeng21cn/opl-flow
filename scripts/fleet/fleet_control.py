@@ -8,8 +8,10 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 import json
+import os
 import re
 import subprocess
+import sys
 import time
 
 from . import fleet_common
@@ -285,6 +287,17 @@ def update_checkout_best_effort(
         return revision, None
     except FleetError as exc:
         return checkout_commit(root), f"{label} self-update skipped: {exc}"
+
+
+def update_flow() -> str:
+    return update_checkout(fleet_common.FLOW_ROOT, label="OPL Flow")
+
+
+def restart_after_flow_update(previous: str, current: str) -> None:
+    if previous == current:
+        return
+    script = fleet_common.FLEET_ENTRY_SCRIPT
+    os.execv(sys.executable, [sys.executable, str(script), *sys.argv[1:]])
 
 
 def update_control() -> str:

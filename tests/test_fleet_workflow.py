@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import shutil
@@ -168,6 +169,21 @@ class FleetWorkflowTests(unittest.TestCase):
         self.assertEqual(actual, expected_sha256)
         self.agents.write_text(content)
         return True
+
+    def test_sync_command_applies_and_records_the_receiver_state(self):
+        state = self.codex / "state"
+        args = argparse.Namespace(workflow_action="sync")
+        with (mock.patch.object(common, "STATE_ROOT", state),
+              mock.patch.object(workflow.control, "update_checkout", return_value=self.revision),
+              mock.patch.object(workflow.control, "update_control")):
+            first = workflow.workflow_command(args)
+            self.assertTrue(first["changed"])
+            second = workflow.workflow_command(args)
+        self.assertEqual(second["state"], "CURRENT")
+        self.assertFalse(second["changed"])
+        self.assertEqual(self.agents.read_text(), self.current)
+        self.assertEqual(json.loads((state / "workflow.json").read_text()), second)
+        self.writer.assert_called_once()
 
     def test_receiver_updates_old_template_once_through_framework(self):
         result = workflow.reconcile_workflow()
