@@ -231,9 +231,11 @@ def workflow_command(args) -> dict[str, Any]:
     if args.workflow_action == "record-projection":
         return record_projection(args.flow_commit, source_sha256=args.source_sha256)
     if args.workflow_action == "sync":
+        from . import fleet_reconcile
+
         previous = control.checkout_commit(common.FLOW_ROOT)
-        revision = control.update_flow()
-        control.restart_after_flow_update(previous, revision)
+        revision = fleet_reconcile.update_flow()
+        fleet_reconcile.restart_after_flow_update(previous, revision)
         control.update_control()
         result = reconcile_workflow()
         common.atomic_json(common.STATE_ROOT / "workflow.json", result)
