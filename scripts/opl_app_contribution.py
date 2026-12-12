@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
 import hashlib
 import json
@@ -39,6 +40,7 @@ UI_RESOURCE_MIME_TYPE = "text/html;profile=mcp-app"
 MAX_MESSAGE_CHARS = 4000
 MAX_TITLE_CHARS = 120
 MAX_APPROVER_CHARS = 120
+_DEFAULT_SUPERVISOR_SNAPSHOT = opl_workflow.supervisor_snapshot
 
 
 def _package_version() -> str:
@@ -896,13 +898,28 @@ def build_dashboard(input_data: dict[str, Any]) -> dict[str, Any]:
     include_local_navigation = bool(input_data.get("include_local_navigation", False))
     raw_host = _clean_text(input_data.get("host_carrier"), max_len=32).lower()
     host_carrier = raw_host if raw_host in ("codex", "antigravity", "dsh") else None
+    def _read_snap(bd_bin: str) -> dict[str, Any]:
+        if opl_workflow.supervisor_snapshot is _DEFAULT_SUPERVISOR_SNAPSHOT:
+            return opl_workflow.supervisor_snapshot(root, bd_bin, "git", include_aux=False)
+        return opl_workflow.supervisor_snapshot(root, bd_bin, "git")
+
     try:
         bd = opl_workflow.executable("bd", None)
-        snap = opl_workflow.supervisor_snapshot(root, bd, "git")
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            snap_future = pool.submit(_read_snap, bd)
+            svc_future = pool.submit(opl_service.router_service_status, root)
+            fleet_future = pool.submit(
+                _build_fleet_overview,
+                root,
+                fleet_state_root=input_data.get("fleet_state_root"),
+                fleet_routes_path=input_data.get("fleet_routes_path"),
+            )
+            snap = snap_future.result()
+            svc = _sanitize_service(svc_future.result())
+            fleet_overview = fleet_future.result()
         ev_dir = opl_events.default_event_state_dir(root)
         active_dir = ev_dir if opl_events.inbox_exists(ev_dir) else None
         raw_inbox = opl_events.list_inbox_summary(snap, state_dir=active_dir)
-        svc = _sanitize_service(opl_service.router_service_status(root))
         discovery = opl_session_discovery.discover_local_sessions(issues=snap.get("issues"))
         issue_titles, issue_workspaces = _extract_issue_hints(snap)
         sanitized_sessions = opl_session_discovery.sanitize_sessions_for_projection(
@@ -989,11 +1006,6 @@ def build_dashboard(input_data: dict[str, Any]) -> dict[str, Any]:
     active_session_list = list(sanitized_sessions.get("sessions") or [])
     sanitized_inbox["active_sessions"] = active_session_list
 
-    fleet_overview = _build_fleet_overview(
-        root,
-        fleet_state_root=input_data.get("fleet_state_root"),
-        fleet_routes_path=input_data.get("fleet_routes_path"),
-    )
     fleet_counts = fleet_overview.get("counts") if isinstance(fleet_overview.get("counts"), dict) else {}
 
     sess_counts = sanitized_sessions.get("counts") if isinstance(sanitized_sessions.get("counts"), dict) else {}
