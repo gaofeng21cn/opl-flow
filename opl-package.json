@@ -64,26 +64,6 @@
         "id": "manage-codex-tasks",
         "path": "./skills/manage-codex-tasks",
         "exposure": "default"
-      },
-      {
-        "id": "opl-flow-dual-carrier",
-        "path": "./templates/antigravity/skills/opl-flow-dual-carrier",
-        "exposure": "opt_in"
-      },
-      {
-        "id": "swarm-code-worker-brief",
-        "path": "./templates/antigravity/skills/swarm-code-worker-brief",
-        "exposure": "opt_in"
-      },
-      {
-        "id": "project-vision-and-gap-review",
-        "path": "./templates/antigravity/skills/project-vision-and-gap-review",
-        "exposure": "opt_in"
-      },
-      {
-        "id": "third-party-audit-triage",
-        "path": "./templates/antigravity/skills/third-party-audit-triage",
-        "exposure": "opt_in"
       }
     ],
     "mcp_servers": [

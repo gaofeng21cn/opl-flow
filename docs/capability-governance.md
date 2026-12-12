@@ -111,6 +111,10 @@ This document does not maintain a duplicate capability inventory.
   `opl-flow`, `software-development`, and `manage-codex-tasks`; internal
   methods remain unaliased references under those routers. Non-development
   reusable workflows remain separate in [OPL Skills](https://github.com/gaofeng21cn/opl-skills).
+  The AntiGravity installer reads its four templates directly from
+  `templates/antigravity/skills`. Keep these in the distributed package as
+  templates. Listing them in `provides.skills` also installs them in Codex,
+  even with `opt_in` exposure.
 
 ## Model And Profile
 

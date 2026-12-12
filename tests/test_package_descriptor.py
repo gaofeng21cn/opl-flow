@@ -45,13 +45,11 @@ class PackageDescriptorTests(unittest.TestCase):
 
     def test_profile_and_dual_engine_skills_are_deliverable(self) -> None:
         skills = self.manifest["provides"]["skills"]
-        default_skills = [skill["id"] for skill in skills if skill["exposure"] == "default"]
-        self.assertCountEqual(default_skills, ["opl-flow", "software-development", "manage-codex-tasks"])
-        bundled = {skill["id"]: skill for skill in skills if skill["exposure"] == "opt_in"}
-        self.assertTrue({
-            "opl-flow-dual-carrier", "swarm-code-worker-brief",
-            "project-vision-and-gap-review", "third-party-audit-triage",
-        }.issubset(bundled))
+        # The Codex carrier copies every declared skill, including opt-in entries.
+        self.assertCountEqual(
+            [(skill["id"], skill["exposure"]) for skill in skills],
+            [(name, "default") for name in ("opl-flow", "software-development", "manage-codex-tasks")],
+        )
 
         profile = load_json(REPO_ROOT / "profile" / "manifest.json")
         paths = [
@@ -63,10 +61,13 @@ class PackageDescriptorTests(unittest.TestCase):
         ]
         self.assertTrue(all(repository_file(item).is_file() for item in paths))
         agy = load_json(repository_file(profile["antigravity_baseline_manifest"]))
-        for skill in agy["skills"]:
-            if skill["source"] == "bundled_template":
-                entry = bundled[skill["id"]]
-                self.assertEqual(repository_file(entry["path"]) / "SKILL.md", repository_file(skill["template_path"]))
+        bundled = {skill["id"]: skill for skill in agy["skills"] if skill["source"] == "bundled_template"}
+        self.assertTrue({
+            "opl-flow-dual-carrier", "swarm-code-worker-brief",
+            "project-vision-and-gap-review", "third-party-audit-triage",
+        }.issubset(bundled))
+        for skill in bundled.values():
+            self.assertTrue(repository_file(skill["template_path"]).is_file(), skill["id"])
         for skill in skills:
             self.assertTrue((repository_file(skill["path"]) / "SKILL.md").is_file())
         self.assertTrue((REPO_ROOT / "contracts" / self.policy["$schema"]).is_file())
