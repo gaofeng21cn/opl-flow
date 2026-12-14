@@ -399,4 +399,33 @@ def remote_asset_catalog() -> dict[str, Any]:
         raise FleetError("fleet asset catalog is invalid")
     if not isinstance(payload.get("nodes"), list):
         raise FleetError("fleet asset nodes are invalid")
+    nodes_file = fleet_common.CONTROL_ROOT / "nodes.json"
+    if nodes_file.is_file():
+        try:
+            live_policies = node_registry().get("nodes") or {}
+        except FleetError:
+            live_policies = {}
+        if live_policies:
+            for entry in payload["nodes"]:
+                if not isinstance(entry, dict):
+                    continue
+                nid = str(entry.get("node_id") or "")
+                live_policy = live_policies.get(nid)
+                if isinstance(live_policy, dict):
+                    old_policy = entry.get("policy") if isinstance(entry.get("policy"), dict) else {}
+                    old_sched = (
+                        old_policy.get("scheduling")
+                        if isinstance(old_policy.get("scheduling"), dict)
+                        else {}
+                    )
+                    live_sched = (
+                        live_policy.get("scheduling")
+                        if isinstance(live_policy.get("scheduling"), dict)
+                        else {}
+                    )
+                    entry["policy"] = {
+                        **old_policy,
+                        **live_policy,
+                        "scheduling": {**old_sched, **live_sched},
+                    }
     return payload
