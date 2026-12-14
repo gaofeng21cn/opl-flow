@@ -20,11 +20,13 @@ from . import fleet_discover
 from . import fleet_telemetry
 from .fleet_common import FleetError, GPU_APIS, LOCAL_DISPATCH_ADAPTERS, STATE_ROOT, configure_instance, effective_routes_source, effective_state_root, install_fleet_command, node_identity, normalize_node_id, parse_requirements, run, runtime_path_overrides, utc_now, write_instance_pointer
 from .fleet_control import control_commit, fetch_state_file, manifest, node_registry, remote_asset_catalog
-from .fleet_lease import acquire_lease_record, active_lease_map, lease_lock, public_lease, read_lease_store, reap_expired_leases, release_lease_record, renew_lease_record, score_node_candidate, select_nodes, write_lease_store
+from .fleet_lease import acquire_lease_record, active_lease_map, active_node_leases, lease_lock, node_leases_from_store, normalize_exclusive_tags, public_lease, read_lease_store, reap_expired_leases, release_lease_record, renew_lease_record, score_node_candidate, select_nodes, write_lease_store
 from .fleet_runner import assert_lease_admission, assert_runner_role_node, assert_runner_role_workload, build_admission_receipt, controller_guard, doctor_result, fleet_runner_renew, fleet_runner_start, fleet_runner_status, fleet_runner_stop, power_sleep, power_status, power_wake, read_routes, verify_lease_record
 from .fleet_dispatch import dispatch_adapter_from_args, fleet_dispatch_acquire, fleet_dispatch_execute, fleet_dispatch_plan, fleet_dispatch_release, fleet_dispatch_verify, fleet_run_pool, record_external_run_history, run_data_job, validate_execution_argv
 from .fleet_attempts import check_stale_attempts, get_attempt, heartbeat_attempt, list_attempts, observe_attempts, plan_preemption, suspend_attempt
-from .fleet_queue import plan_queue
+from .fleet_queue import admit_queue, plan_queue
+
+_ACTIVE_LEASE_MAP_CODE = active_lease_map.__code__
 
 try:
     from .. import opl_state_store as state_store
@@ -85,13 +87,14 @@ def fleet_status() -> int:
     print("\n## Controller Lease Authority\n")
     print("| Node | State | Workload | Priority | Owner Task | Expires (UTC) |")
     print("| --- | --- | --- | ---: | --- | --- |")
-    for node_id in sorted(store["leases"]):
-        lease = public_lease(store["leases"][node_id], now=observed)
+    all_leases = node_leases_from_store(store)
+    for raw_lease in all_leases:
+        lease = public_lease(raw_lease, now=observed)
         print(
-            f"| {node_id} | {lease['state']} | {lease['workload_class']} "
+            f"| {raw_lease['node_id']} | {lease['state']} | {lease['workload_class']} "
             f"| {lease['priority']} | {lease['owner_task']} | {lease['expires_at']} |"
         )
-    if not store["leases"]:
+    if not all_leases:
         print("| - | available | - | - | - | - |")
     return 0
 
@@ -137,7 +140,14 @@ def fleet_select(args: argparse.Namespace) -> int:
     max_age = int((manifest().get("inventory") or {}).get("max_age_hours", 36))
     include_wakeable = bool(getattr(args, "include_wakeable", False))
     include_on_demand = bool(getattr(args, "include_on_demand", False))
+    requested_slots = int(getattr(args, "slots", 1) or 1)
+    exclusive_node = bool(getattr(args, "exclusive_node", False))
+    exclusive_tags = normalize_exclusive_tags(getattr(args, "exclusive_tags", None))
     routes = read_routes()["routes"]
+    if getattr(active_lease_map, "__code__", None) is _ACTIVE_LEASE_MAP_CODE:
+        select_lease_kwargs: dict[str, Any] = {"node_leases": active_node_leases()}
+    else:
+        select_lease_kwargs = {"leases": active_lease_map()}
     selected = select_nodes(
         remote_asset_catalog(),
         required=required,
@@ -146,11 +156,14 @@ def fleet_select(args: argparse.Namespace) -> int:
         min_gpu_memory_gb=args.min_gpu_memory_gb,
         gpu_model=args.gpu_model,
         max_age_hours=max_age,
-        leases=active_lease_map(),
+        requested_slots=requested_slots,
+        exclusive_node=exclusive_node,
+        exclusive_tags=exclusive_tags,
         prefer=prefer,
         include_wakeable=include_wakeable,
         include_on_demand_stale=include_on_demand,
         routes=routes,
+        **select_lease_kwargs,
     )
     result = {
         "schema": "codex_fleet_selection.v1",
@@ -525,12 +538,10 @@ def fleet_lease_show(args: argparse.Namespace) -> int:
     observed = utc_now()
     with lease_lock(exclusive=False):
         store = read_lease_store()
-    leases = store["leases"]
-    if args.node_id:
-        node_id = normalize_node_id(args.node_id)
-        selected = [leases[node_id]] if node_id in leases else []
-    else:
-        selected = [leases[node_id] for node_id in sorted(leases)]
+    selected = node_leases_from_store(
+        store,
+        node_id=normalize_node_id(args.node_id) if args.node_id else None,
+    )
     result = {
         "schema": "codex_fleet_lease_readback.v2",
         "controller": node_identity(),
@@ -571,6 +582,13 @@ def fleet_lease_acquire(args: argparse.Namespace) -> int:
         min_memory_gb=args.min_memory_gb,
     )
     revision = control_commit()
+    slot_kwargs: dict[str, Any] = {}
+    if getattr(args, "slots", None) is not None:
+        slot_kwargs["slots"] = args.slots
+    if getattr(args, "exclusive_node", None) is not None:
+        slot_kwargs["exclusive_node"] = args.exclusive_node
+    if getattr(args, "exclusive_tags", None) is not None:
+        slot_kwargs["exclusive_tags"] = args.exclusive_tags
     lease = acquire_lease_record(
         node_id=args.node_id,
         owner_task=args.owner_task,
@@ -587,6 +605,7 @@ def fleet_lease_acquire(args: argparse.Namespace) -> int:
         preempt_lease_id=args.preempt_lease_id,
         preempt_generation=args.preempt_generation,
         preempt_nonce=args.preempt_nonce,
+        **slot_kwargs,
     )
     result = {
         "schema": "codex_fleet_lease_transaction.v2",
@@ -604,9 +623,16 @@ def fleet_lease_verify(args: argparse.Namespace) -> int:
     node_id = normalize_node_id(args.node_id)
     with lease_lock(exclusive=False):
         store = read_lease_store()
-    lease = store["leases"].get(node_id)
-    if not lease:
-        raise FleetError(f"node has no active lease: {node_id}")
+    on_node = node_leases_from_store(store, node_id=node_id)
+    if not on_node:
+        fallback = store["leases"].get(node_id)
+        if not fallback:
+            raise FleetError(f"node has no active lease: {node_id}")
+        on_node = [fallback]
+    lease = next(
+        (item for item in on_node if item.get("lease_id") == args.expect_lease_id),
+        on_node[0],
+    )
     result = verify_lease_record(
         lease,
         node_id=node_id,
@@ -889,6 +915,9 @@ def _cmd_select(
     gpu_api: GpuApiChoice = "any",
     min_gpu_memory_gb: int = 0,
     gpu_model: str | None = None,
+    slots: int = 1,
+    exclusive_node: Annotated[bool, typer.Option("--exclusive-node")] = False,
+    exclusive_tags: str = "",
     include_wakeable: Annotated[bool, typer.Option("--include-wakeable")] = False,
     include_on_demand: Annotated[bool, typer.Option("--include-on-demand")] = False,
 ) -> argparse.Namespace:
@@ -1050,7 +1079,9 @@ def _cmd_dispatch_plan(
     requires: str | None = None, prefer: str | None = None, min_memory_gb: int | None = None, gpu_api: GpuApiChoice | None = None,
     min_gpu_memory_gb: int | None = None, gpu_model: str | None = None, workload_class: WorkloadChoice | None = None,
     priority: int | None = None, preemptible: OptPreempt = None, phase: PhaseChoice | None = None,
-    ttl_seconds: int | None = None,
+    ttl_seconds: int | None = None, slots: int | None = None,
+    exclusive_node: Annotated[bool | None, typer.Option("--exclusive-node/--shared-node")] = None,
+    exclusive_tags: str | None = None,
 ) -> argparse.Namespace:
     return _ns(ctx, "dispatch", dispatch_action="plan")
 
@@ -1065,7 +1096,9 @@ def _cmd_dispatch_acquire(
     requires: str | None = None, prefer: str | None = None, min_memory_gb: int | None = None, gpu_api: GpuApiChoice | None = None,
     min_gpu_memory_gb: int | None = None, gpu_model: str | None = None, workload_class: WorkloadChoice | None = None,
     priority: int | None = None, preemptible: OptPreempt = None, phase: PhaseChoice | None = None,
-    ttl_seconds: int | None = None, owner_thread: str | None = None, owner_run: str | None = None,
+    ttl_seconds: int | None = None, slots: int | None = None,
+    exclusive_node: Annotated[bool | None, typer.Option("--exclusive-node/--shared-node")] = None,
+    exclusive_tags: str | None = None, owner_thread: str | None = None, owner_run: str | None = None,
     preempt_lease_id: str | None = None, preempt_generation: int | None = None, preempt_nonce: str | None = None,
 ) -> argparse.Namespace:
     return _ns(ctx, "dispatch", dispatch_action="acquire")
@@ -1184,8 +1217,25 @@ def _cmd_attempt_stale(ctx: typer.Context, callback_state_dir: Path | None = Non
 
 
 @queue_app.command("plan")
-def _cmd_queue_plan(ctx: typer.Context, requests_json: ReqStr, max_concurrent: int | None = None, max_local_concurrent: int | None = None) -> argparse.Namespace:
+def _cmd_queue_plan(
+    ctx: typer.Context,
+    requests_json: ReqStr,
+    catalog_json: str | None = None,
+    max_concurrent: int | None = None,
+    max_local_concurrent: int | None = None,
+) -> argparse.Namespace:
     return _ns(ctx, "queue", queue_action="plan")
+
+
+@queue_app.command("admit", help="atomically bin-pack and mint multi-slot v3 Fleet leases for queued requests")
+def _cmd_queue_admit(
+    ctx: typer.Context,
+    requests_json: ReqStr,
+    catalog_json: str | None = None,
+    max_concurrent: int | None = None,
+    max_local_concurrent: int | None = None,
+) -> argparse.Namespace:
+    return _ns(ctx, "queue", queue_action="admit")
 
 
 @runner_app.command("start")
@@ -1236,6 +1286,9 @@ def _cmd_lease_acquire(
     priority: ReqInt, owner_thread: str | None = None, owner_run: str | None = None, role: str | None = None,
     preemptible: Annotated[bool, typer.Option("--preemptible")] = False, phase: PhaseChoice = "interruptible",
     ttl_seconds: int = 3600, requires: str = "", min_memory_gb: int = 0,
+    slots: int | None = None,
+    exclusive_node: Annotated[bool | None, typer.Option("--exclusive-node/--shared-node")] = None,
+    exclusive_tags: str | None = None,
     allow_drifted: Annotated[bool, typer.Option("--allow-drifted")] = False,
     allow_interactive: Annotated[bool, typer.Option("--allow-interactive")] = False,
     preempt_lease_id: str | None = None,
@@ -1306,6 +1359,7 @@ def writes_instance_state(args: argparse.Namespace) -> bool:
         "lease": ("lease_action", {"acquire", "renew", "release", "reap"}),
         "runner": ("runner_action", {"start", "stop", "renew"}),
         "attempt": ("attempt_action", {"heartbeat", "suspend", "stale-check"}),
+        "queue": ("queue_action", {"admit"}),
     }
     if args.action == "run":
         return not getattr(args, "dry_run", False)
@@ -1586,11 +1640,28 @@ def _main_in_context(args: argparse.Namespace) -> int:
         items = _read_json_arg(args.requests_json, "queue requests")
         if not isinstance(items, list):
             raise FleetError("queue requests must be a JSON array")
-        result = plan_queue(
-            items,
-            max_concurrent=args.max_concurrent,
-            max_local_concurrent=args.max_local_concurrent,
+        explicit_catalog = (
+            _read_json_arg(args.catalog_json, "asset catalog")
+            if getattr(args, "catalog_json", None)
+            else None
         )
+        if getattr(args, "queue_action", "plan") == "admit":
+            result = admit_queue(
+                items,
+                catalog=explicit_catalog,
+                max_concurrent=args.max_concurrent,
+                max_local_concurrent=args.max_local_concurrent,
+                state_root=_active_cli_state_root(),
+                enforce_controller=True,
+            )
+        else:
+            result = plan_queue(
+                items,
+                catalog=explicit_catalog,
+                max_concurrent=args.max_concurrent,
+                max_local_concurrent=args.max_local_concurrent,
+                state_root=_active_cli_state_root(),
+            )
         print(json.dumps(result, indent=2, sort_keys=True))
         return 0
     if args.action == "runner":

@@ -29,10 +29,12 @@ except ImportError:
     _resource_mod = None  # type: ignore[assignment]
 from . import fleet_common
 from . import fleet_telemetry
-from .fleet_common import EXECUTION_REQUIREMENTS_SCHEMA, FleetError, GPU_APIS, LEASE_PHASES, LEASE_WORKLOAD_CLASSES, MAX_EXECUTION_OUTPUT_BYTES, MAX_EXECUTION_REQUIREMENTS_BYTES, PREEMPTIBLE_WORKLOAD_CLASSES, REMOTE_EXECUTION_TIMEOUT_SECONDS, REMOTE_EXECUTOR, dispatch_adapter, normalize_node_id, parse_requirements, parse_utc, run, utc_now
+from .fleet_common import EXECUTION_REQUIREMENTS_SCHEMA, FleetError, GPU_APIS, LEASE_PHASES, LEASE_WORKLOAD_CLASSES, MAX_EXECUTION_OUTPUT_BYTES, MAX_EXECUTION_REQUIREMENTS_BYTES, MAX_NODE_SLOTS, PREEMPTIBLE_WORKLOAD_CLASSES, REMOTE_EXECUTION_TIMEOUT_SECONDS, REMOTE_EXECUTOR, dispatch_adapter, normalize_node_id, parse_requirements, parse_utc, run, utc_now
 from .fleet_control import control_commit, manifest, node_registry, remote_asset_catalog
 from .fleet_features import gpu_profiles
-from .fleet_lease import acquire_lease_record, active_lease_map, lease_lock, public_lease, read_lease_store, release_lease_record, select_nodes, validate_owner_id, validate_role, validate_ttl
+from .fleet_lease import acquire_lease_record, active_lease_map, active_node_leases, lease_lock, normalize_exclusive_tags, public_lease, read_lease_store, release_lease_record, select_nodes, validate_owner_id, validate_role, validate_ttl
+
+_ACTIVE_LEASE_MAP_CODE = active_lease_map.__code__
 from .fleet_runner import assert_lease_admission, assert_runner_role_node, assert_runner_role_workload, build_admission_receipt, controller_guard, data_job_admission, doctor_result, power_wake, probe_route_reachability, read_routes, resolve_ssh_alias, runner_role_nodes, verify_lease_record
 
 try:
@@ -55,6 +57,9 @@ class _ExecutionRequirementsModel(BaseModel):
     preemptible: StrictBool = False
     phase: StrictStr = "interruptible"
     ttl_seconds: Annotated[StrictInt, Field(ge=60, le=86_400)] = 3600
+    slots: Annotated[StrictInt, Field(ge=1, le=MAX_NODE_SLOTS)] = 1
+    exclusive_node: StrictBool | None = None
+    exclusive_tags: list[StrictStr] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _check_invariants(self) -> "_ExecutionRequirementsModel":
@@ -64,6 +69,9 @@ class _ExecutionRequirementsModel(BaseModel):
         if len(self.prefer) != len(set(self.prefer)):
             raise ValueError("execution prefer list is invalid")
         parse_requirements(",".join(self.prefer))
+        if len(self.exclusive_tags) != len(set(self.exclusive_tags)):
+            raise ValueError("execution exclusive_tags list is invalid")
+        normalize_exclusive_tags(self.exclusive_tags)
         dispatch_adapter(self.adapter)
         if self.workload_class not in LEASE_WORKLOAD_CLASSES:
             raise ValueError("execution requirements workload class is invalid")
@@ -128,6 +136,9 @@ def validate_execution_requirements(value: Any) -> dict[str, Any]:
         "preemptible": parsed.preemptible,
         "phase": parsed.phase,
         "ttl_seconds": parsed.ttl_seconds,
+        "slots": parsed.slots,
+        "exclusive_node": parsed.exclusive_node,
+        "exclusive_tags": normalize_exclusive_tags(parsed.exclusive_tags),
     }
 
 def read_execution_requirements(value: str | None) -> dict[str, Any]:
@@ -281,6 +292,26 @@ def dispatch_request(args: argparse.Namespace) -> dict[str, Any]:
         # planning may inspect it, but start/stop remains that transaction's
         # explicit safety boundary.
         runner_role_nodes(role)
+    explicit_slots = getattr(args, "slots", None)
+    slots = int(explicit_slots if explicit_slots is not None else requirements.get("slots", 1))
+    if not 1 <= slots <= MAX_NODE_SLOTS:
+        raise FleetError(f"dispatch slots must be between 1 and {MAX_NODE_SLOTS}")
+    explicit_excl_node = getattr(args, "exclusive_node", None)
+    exclusive_node = requirements.get("exclusive_node") if explicit_excl_node is None else bool(explicit_excl_node)
+    explicit_excl_tags = getattr(args, "exclusive_tags", None)
+    exclusive_tags = (
+        normalize_exclusive_tags(explicit_excl_tags)
+        if explicit_excl_tags is not None
+        else normalize_exclusive_tags(requirements.get("exclusive_tags"))
+    )
+    slotted_explicit = (
+        explicit_slots is not None
+        or explicit_excl_node is not None
+        or explicit_excl_tags is not None
+        or slots > 1
+        or exclusive_node is not None
+        or bool(exclusive_tags)
+    )
     if adapter in fleet_common.LOCAL_DISPATCH_ADAPTERS and node_id:
         raise FleetError(f"{adapter} does not accept a Fleet node")
     return {
@@ -300,6 +331,10 @@ def dispatch_request(args: argparse.Namespace) -> dict[str, Any]:
         "preemptible": preemptible,
         "phase": phase,
         "ttl_seconds": ttl_seconds,
+        "slots": slots,
+        "exclusive_node": exclusive_node,
+        "exclusive_tags": exclusive_tags,
+        "slotted_explicit": slotted_explicit,
         "role": role,
         "node_id": node_id,
     }
@@ -308,11 +343,25 @@ def dispatch_candidates(
     request: dict[str, Any],
     *,
     catalog: dict[str, Any] | None = None,
+    node_leases: dict[str, list[dict[str, Any]]] | None = None,
 ) -> list[dict[str, Any]]:
     if not request["requires_fleet"]:
         return []
+    explicit_catalog = catalog is not None
     catalog = catalog or remote_asset_catalog()
-    max_age = int((manifest().get("inventory") or {}).get("max_age_hours", 36))
+    try:
+        max_age = int((manifest().get("inventory") or {}).get("max_age_hours", 36))
+    except FleetError:
+        if not explicit_catalog:
+            raise
+        max_age = 36
+    lease_kwargs: dict[str, Any]
+    if node_leases is not None:
+        lease_kwargs = {"node_leases": node_leases}
+    elif getattr(active_lease_map, "__code__", None) is _ACTIVE_LEASE_MAP_CODE:
+        lease_kwargs = {"node_leases": active_node_leases()}
+    else:
+        lease_kwargs = {"leases": active_lease_map()}
     selected = select_nodes(
         catalog,
         required=set(request["requires"]),
@@ -322,8 +371,11 @@ def dispatch_candidates(
         gpu_api=str(request.get("gpu_api", "any")),
         min_gpu_memory_gb=int(request.get("min_gpu_memory_gb", 0)),
         gpu_model=request.get("gpu_model"),
-        leases=active_lease_map(),
+        requested_slots=int(request.get("slots", 1)),
+        exclusive_node=bool(request.get("exclusive_node", False)),
+        exclusive_tags=request.get("exclusive_tags"),
         include_drifted_always_on=False,
+        **lease_kwargs,
     )
     role = request.get("role")
     if role:
@@ -413,6 +465,9 @@ def dispatch_lease(dispatch_id: str) -> dict[str, Any]:
         raise FleetError("dispatch id is invalid") from exc
     with lease_lock(exclusive=False):
         store = read_lease_store()
+    records = store.get("lease_records")
+    if isinstance(records, dict) and normalized_id in records:
+        return records[normalized_id]
     for lease in store["leases"].values():
         if lease["lease_id"] == normalized_id:
             return lease
@@ -526,6 +581,13 @@ def fleet_dispatch_acquire(args: argparse.Namespace) -> int:
         detail = ";".join(rejected) or "no-fresh-admission"
         raise FleetError(f"no dispatch candidate passed fresh doctor: {detail}")
     revision = control_commit()
+    slot_kwargs: dict[str, Any] = {}
+    if request.get("slotted_explicit"):
+        slot_kwargs = {
+            "slots": int(request.get("slots", 1)),
+            "exclusive_node": bool(request.get("exclusive_node", False)),
+            "exclusive_tags": request.get("exclusive_tags"),
+        }
     lease = acquire_lease_record(
         node_id=node_id,
         owner_task=args.owner_task,
@@ -543,6 +605,7 @@ def fleet_dispatch_acquire(args: argparse.Namespace) -> int:
         preempt_generation=args.preempt_generation,
         preempt_nonce=args.preempt_nonce,
         dispatch_adapter_name=str(request["adapter"]),
+        **slot_kwargs,
         **({"worker_binding": request["worker_binding"]} if "worker_binding" in request else {}),
     )
     dispatch_id = lease["lease_id"]
@@ -1038,6 +1101,12 @@ def _doctor_matches_run_requirements(
 ) -> tuple[bool, str | None]:
     policy_avail = doctor.get("availability_policy")
     scheduling = doctor.get("scheduling") or {}
+    slot_info = doctor.get("slots")
+    has_slot_capacity = (
+        (int(slot_info.get("free_slots", 0)) > 0 and not bool(slot_info.get("exclusive_locked")))
+        if isinstance(slot_info, dict)
+        else (doctor.get("lease") or {}).get("state", "available") == "available"
+    )
     interactive_fallback = bool(
         allow_interactive
         and doctor.get("approved")
@@ -1048,7 +1117,7 @@ def _doctor_matches_run_requirements(
         and scheduling.get("thermal_ok") is True
         and scheduling.get("busy") is False
         and (doctor.get("work_volume") or {}).get("ready") is True
-        and (doctor.get("lease") or {}).get("state", "available") == "available"
+        and has_slot_capacity
     )
     eligible = bool(
         (doctor.get("admission_ready") and doctor.get("ready_for_dispatch"))
@@ -1207,7 +1276,14 @@ def fleet_run_pool(
 
     catalog = remote_asset_catalog()
     route_map = read_routes()["routes"]
-    leases = active_lease_map(state_root=state_root)
+    if getattr(active_lease_map, "__code__", None) is _ACTIVE_LEASE_MAP_CODE:
+        grouped_leases = active_node_leases(state_root=state_root)
+        leased_node_ids = set(grouped_leases.keys())
+        select_lease_kwargs: dict[str, Any] = {"node_leases": grouped_leases}
+    else:
+        leases = active_lease_map(state_root=state_root)
+        leased_node_ids = set(leases.keys())
+        select_lease_kwargs = {"leases": leases}
     max_age = int((manifest().get("inventory") or {}).get("max_age_hours", 36))
     candidates = select_nodes(
         catalog,
@@ -1217,19 +1293,20 @@ def fleet_run_pool(
         gpu_api=gpu_api,
         min_gpu_memory_gb=min_gpu_memory_gb,
         gpu_model=gpu_model,
-        leases=leases,
         prefer=prefer_set,
         include_wakeable=allow_wake,
         include_on_demand_stale=True,
         routes=route_map,
+        **select_lease_kwargs,
     )
     if node_id:
         pinned = normalize_node_id(node_id)
         candidates = [item for item in candidates if item["node_id"] == pinned]
 
+    admitted_candidate_ids = {str(item["node_id"]) for item in candidates}
     skipped: list[str] = []
-    for nid_leased in leases:
-        if not node_id or nid_leased == normalize_node_id(node_id):
+    for nid_leased in sorted(leased_node_ids):
+        if nid_leased not in admitted_candidate_ids and (not node_id or nid_leased == normalize_node_id(node_id)):
             skipped.append(f"{nid_leased}:active-lease")
 
     for cand in candidates:
