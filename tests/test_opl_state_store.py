@@ -409,6 +409,175 @@ class OplStateStoreAndRuntimeTests(unittest.TestCase):
             self.assertEqual(init_calls, 2)
             state_store.close_thread_local_connections()
 
+    def test_legacy_v2_sqlite_lease_table_migrates_in_place_to_v3_multi_slot(self) -> None:
+        now = common.utc_now()
+        with tempfile.TemporaryDirectory() as tmp:
+            state_root = Path(tmp) / "state"
+            db_path, _ = lease_mod.lease_paths(state_root)
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+
+            # Build a legacy v2 lease record without v3 slots/exclusive_node/exclusive_tags fields.
+            built = lease_mod.build_lease(
+                node_id="mac-mini",
+                generation=5,
+                owner_task="opl-v2-sqlite-task",
+                owner_thread="thread-v2",
+                owner_run="run-v2",
+                role=None,
+                workload_class="background",
+                priority=400,
+                preemptible=True,
+                phase="interruptible",
+                ttl_seconds=900,
+                control_revision=TEST_CONTROL_COMMIT,
+                admission=admission(now),
+                now=now,
+            )
+            v2_record = {
+                k: v
+                for k, v in built.items()
+                if k not in {"slots", "exclusive_node", "exclusive_tags"}
+            }
+
+            conn = sqlite3.connect(str(db_path))
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.executescript(
+                    """
+                    CREATE TABLE lease_meta (
+                        id INTEGER PRIMARY KEY CHECK (id = 1),
+                        schema_version TEXT NOT NULL,
+                        generation INTEGER NOT NULL
+                    );
+                    CREATE TABLE leases (
+                        node_id TEXT PRIMARY KEY,
+                        lease_id TEXT NOT NULL,
+                        generation INTEGER NOT NULL,
+                        record_json TEXT NOT NULL
+                    );
+                    CREATE TABLE lease_audit (
+                        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                        record_json TEXT NOT NULL
+                    );
+                    """
+                )
+                conn.execute(
+                    "INSERT INTO lease_meta (id, schema_version, generation) VALUES (1, 'codex_fleet_leases.v2', 5)"
+                )
+                conn.execute(
+                    "INSERT INTO leases (node_id, lease_id, generation, record_json) VALUES (?, ?, ?, ?)",
+                    ("mac-mini", str(v2_record["lease_id"]), 5, json.dumps(v2_record)),
+                )
+                conn.execute(
+                    "INSERT INTO lease_audit (record_json) VALUES (?)",
+                    (
+                        json.dumps(
+                            {
+                                "event": "acquire",
+                                "at": now.isoformat(),
+                                "node_id": "mac-mini",
+                                "lease_id": str(v2_record["lease_id"]),
+                                "generation": 5,
+                                "reason": "v2-legacy",
+                            }
+                        ),
+                    ),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+            state_store.close_thread_local_connections()
+
+            migrated = lease_mod.read_lease_store(state_root=state_root)
+            self.assertEqual(migrated["schema"], "codex_fleet_leases.v3")
+            self.assertEqual(migrated["generation"], 5)
+            self.assertIn(str(v2_record["lease_id"]), migrated["lease_records"])
+            self.assertEqual(migrated["leases"]["mac-mini"]["owner_task"], "opl-v2-sqlite-task")
+            self.assertEqual(migrated["leases"]["mac-mini"]["slots"], 1)
+            self.assertTrue(migrated["leases"]["mac-mini"]["exclusive_node"])
+
+            # Verify physical SQLite primary key migrated from node_id -> lease_id and composite index exists.
+            inspect_conn = sqlite3.connect(str(db_path))
+            try:
+                pk_cols = [
+                    row[1]
+                    for row in inspect_conn.execute("PRAGMA table_info(leases)").fetchall()
+                    if row[5] == 1
+                ]
+                self.assertEqual(pk_cols, ["lease_id"])
+                idx_names = {
+                    row[1] for row in inspect_conn.execute("PRAGMA index_list(leases)").fetchall()
+                }
+                self.assertIn("idx_leases_node_gen", idx_names)
+            finally:
+                inspect_conn.close()
+
+            # Mid-flight renewal & release on migrated v2 lease works seamlessly, then multi-slot inserts coexist.
+            renewed = lease_mod.renew_lease_record(
+                node_id="mac-mini",
+                lease_id=str(v2_record["lease_id"]),
+                generation=5,
+                nonce=str(v2_record["nonce"]),
+                owner_task="opl-v2-sqlite-task",
+                ttl_seconds=1200,
+                state_root=state_root,
+                now=now,
+            )
+            self.assertEqual(renewed["generation"], 6)
+            lease_mod.release_lease_record(
+                node_id="mac-mini",
+                lease_id=str(renewed["lease_id"]),
+                generation=int(renewed["generation"]),
+                nonce=str(renewed["nonce"]),
+                owner_task="opl-v2-sqlite-task",
+                state_root=state_root,
+                now=now,
+            )
+
+            slot_a = lease_mod.acquire_lease_record(
+                node_id="mac-mini",
+                owner_task="opl-slot-a",
+                owner_thread="opl-slot-a",
+                owner_run="opl-slot-a",
+                role=None,
+                workload_class="job",
+                priority=300,
+                preemptible=False,
+                phase="interruptible",
+                ttl_seconds=600,
+                control_revision=TEST_CONTROL_COMMIT,
+                admission=admission(now),
+                slots=1,
+                max_slots=4,
+                exclusive_node=False,
+                state_root=state_root,
+                now=now,
+            )
+            slot_b = lease_mod.acquire_lease_record(
+                node_id="mac-mini",
+                owner_task="opl-slot-b",
+                owner_thread="opl-slot-b",
+                owner_run="opl-slot-b",
+                role=None,
+                workload_class="job",
+                priority=500,
+                preemptible=False,
+                phase="interruptible",
+                ttl_seconds=600,
+                control_revision=TEST_CONTROL_COMMIT,
+                admission=admission(now),
+                slots=2,
+                max_slots=4,
+                exclusive_node=False,
+                state_root=state_root,
+                now=now,
+            )
+            after_multi = lease_mod.read_lease_store(state_root=state_root)
+            self.assertEqual(len(after_multi["lease_records"]), 2)
+            self.assertEqual(after_multi["leases"]["mac-mini"]["lease_id"], slot_b["lease_id"])
+            self.assertNotEqual(slot_a["lease_id"], slot_b["lease_id"])
+            state_store.close_thread_local_connections()
+
 
 if __name__ == "__main__":
     unittest.main()

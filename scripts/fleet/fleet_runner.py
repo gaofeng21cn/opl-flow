@@ -29,7 +29,9 @@ except (ModuleNotFoundError, ImportError):
         from opl_runtime import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, field_validator  # type: ignore[attr-defined]
 from .fleet_features import MAX_FUTURE_CLOCK_SKEW_SECONDS, gpu_profiles, inventory_age_seconds, node_features
 from .fleet_control import control_commit, manifest, node_registry, remote_asset_catalog
-from .fleet_lease import acquire_lease_record, active_lease_map, public_lease, release_lease_record, renew_lease_record, validate_admission, validate_lease, validate_owner_id, validate_role, validate_ttl
+from .fleet_lease import acquire_lease_record, active_lease_map, active_node_leases, project_primary_leases, public_lease, release_lease_record, renew_lease_record, resolve_node_max_slots, summarize_node_slots, validate_admission, validate_lease, validate_owner_id, validate_role, validate_ttl
+
+_ACTIVE_LEASE_MAP_CODE = active_lease_map.__code__
 
 class _WorkVolumeRouteModel(BaseModel):
     model_config = ConfigDict(extra="ignore")
@@ -526,8 +528,11 @@ def power_sleep(
     if not isinstance(power_cfg, dict) or not power_cfg.get("sleep_command"):
         raise FleetError(f"sleep_command is not configured for {normalized}")
     if not force:
-        leases = active_lease_map(state_root=state_root)
-        if normalized in leases:
+        if getattr(active_lease_map, "__code__", None) is _ACTIVE_LEASE_MAP_CODE:
+            has_active = bool(active_node_leases(state_root=state_root).get(normalized))
+        else:
+            has_active = normalized in active_lease_map(state_root=state_root)
+        if has_active:
             raise FleetError(
                 f"refusing sleep while active lease exists for {normalized}",
                 error_code="active_lease",
@@ -738,8 +743,21 @@ def doctor_result(
         and scheduling_gates_ready
         and volume["ready"] is True
     )
-    leases = active_lease_map(state_root=state_root, now=observed)
-    lease = leases.get(node_id)
+    if getattr(active_lease_map, "__code__", None) is _ACTIVE_LEASE_MAP_CODE:
+        grouped_leases = active_node_leases(state_root=state_root, now=observed)
+        node_active_leases = list(grouped_leases.get(node_id) or [])
+        lease = project_primary_leases(node_active_leases).get(node_id)
+    else:
+        leases = active_lease_map(state_root=state_root, now=observed)
+        raw_lease = leases.get(node_id)
+        node_active_leases = [raw_lease] if isinstance(raw_lease, dict) else []
+        lease = raw_lease if isinstance(raw_lease, dict) else None
+    max_slots = resolve_node_max_slots(
+        entry.get("policy"),
+        inventory if isinstance(inventory, dict) else None,
+    )
+    slot_summary = summarize_node_slots(node_active_leases, max_slots=max_slots)
+    has_free_slot = slot_summary["free_slots"] > 0 and not slot_summary["exclusive_locked"]
     live_run_ready = bool(
         (entry.get("policy") or {}).get("approved")
         and (local or ssh_reachable is True)
@@ -747,7 +765,7 @@ def doctor_result(
         and dispatch_eligible
         and scheduling_gates_ready
         and volume["ready"] is True
-        and lease is None
+        and has_free_slot
     )
     live_run_ready_interactive = bool(
         (entry.get("policy") or {}).get("approved")
@@ -755,7 +773,7 @@ def doctor_result(
         and (local or live_inventory is not None)
         and non_interactive_gates_ready
         and volume["ready"] is True
-        and lease is None
+        and has_free_slot
     )
     result = {
         "schema": "codex_fleet_doctor.v1",
@@ -763,7 +781,7 @@ def doctor_result(
         "checked_at": observed.astimezone(dt.timezone.utc).isoformat(),
         "inventory_age_seconds": inventory_age,
         "clock_skew_seconds": abs(inventory_age) if isinstance(inventory_age, int) and inventory_age < 0 else 0,
-        "ready_for_dispatch": admission_ready and lease is None,
+        "ready_for_dispatch": admission_ready and has_free_slot,
         "live_run_ready": live_run_ready,
         "live_run_ready_interactive": live_run_ready_interactive,
         "admission_ready": admission_ready,
@@ -792,6 +810,7 @@ def doctor_result(
         ),
         "gpus": gpu_profiles(effective_entry),
         "lease": public_lease(lease, now=observed),
+        "slots": slot_summary,
         "scheduling": scheduling,
         "ssh": {
             "configured": bool(local or ssh_alias),

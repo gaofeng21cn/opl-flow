@@ -161,8 +161,31 @@ def node_registry(*, control_root: Path | None = None) -> dict[str, Any]:
                 not re.fullmatch(r"[a-z0-9-]{1,40}", str(item))
                 for item in scheduling["preferred_for"]
             )
+            or (
+                "max_slots" in scheduling
+                and scheduling["max_slots"] is not None
+                and (
+                    not isinstance(scheduling["max_slots"], int)
+                    or isinstance(scheduling["max_slots"], bool)
+                    or not 1 <= scheduling["max_slots"] <= fleet_common.MAX_NODE_SLOTS
+                )
+            )
+            or (
+                "exclusive_tags" in scheduling
+                and scheduling["exclusive_tags"] is not None
+                and (
+                    not isinstance(scheduling["exclusive_tags"], list)
+                    or any(
+                        not isinstance(item, str)
+                        or not fleet_common.EXCLUSIVE_TAG_PATTERN.fullmatch(item)
+                        for item in scheduling["exclusive_tags"]
+                    )
+                )
+            )
         ):
             raise FleetError(f"node scheduling policy is invalid: {node_id}")
+        if isinstance(scheduling.get("exclusive_tags"), list):
+            scheduling["exclusive_tags"] = sorted(set(scheduling["exclusive_tags"]))
     for definition in definitions:
         if (
             not isinstance(definition, dict)

@@ -3392,7 +3392,7 @@ class CodexFleetTests(unittest.TestCase):
             )
             path.chmod(0o600)
             store = fleet.read_lease_store(state_root=state_root)
-        self.assertEqual(store["schema"], "codex_fleet_leases.v2")
+        self.assertEqual(store["schema"], "codex_fleet_leases.v3")
         self.assertEqual(store["leases"], {})
 
     def test_install_missing_skills_reports_owner_actions_without_skills_cli(self) -> None:

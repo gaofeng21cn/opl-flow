@@ -664,19 +664,31 @@ def _build_fleet_overview(
     try:
         lease_store = opl_state_store.read_lease_sqlite_store(
             state_root,
-            empty_factory=lambda: {"schema": "codex_fleet_leases.v2", "generation": 0, "leases": {}, "audit": []},
+            empty_factory=lambda: {"schema": "codex_fleet_leases.v3", "generation": 0, "leases": {}, "lease_records": {}, "audit": []},
             validator=lambda payload: payload,
             error_cls=RuntimeError,
         )
     except Exception:
-        lease_store = {"leases": {}}
-    for nid, lease in sorted((lease_store.get("leases") or {}).items()):
+        lease_store = {"leases": {}, "lease_records": {}}
+    raw_lease_entries = list(
+        (lease_store.get("lease_records") or lease_store.get("leases") or {}).values()
+    )
+    raw_lease_entries.sort(
+        key=lambda item: (
+            str((item or {}).get("node_id") or ""),
+            -int(bool((item or {}).get("exclusive_node", True))),
+            -int((item or {}).get("priority") or 0),
+            int((item or {}).get("generation") or 0),
+            str((item or {}).get("lease_id") or ""),
+        )
+    )
+    for lease in raw_lease_entries:
         if not isinstance(lease, dict):
             continue
         expires_dt = _parse_ts_utc(lease.get("expires_at"))
         if expires_dt is None or expires_dt <= now_dt:
             continue
-        node_key = _clean_text(str(lease.get("node_id") or nid), max_len=64)
+        node_key = _clean_text(str(lease.get("node_id") or ""), max_len=64)
         ttl_remaining = max(0, int((expires_dt - now_dt).total_seconds()))
         sanitized_lease = {
             "node_id": node_key,
@@ -687,11 +699,18 @@ def _build_fleet_overview(
             "role": _clean_text(str(lease.get("role") or ""), max_len=64) or None,
             "dispatch_adapter": _clean_text(str(lease.get("dispatch_adapter") or "lease-only"), max_len=32),
             "phase": _clean_text(str(lease.get("phase") or ""), max_len=32),
+            "slots": int(lease.get("slots") or 1),
+            "exclusive_node": bool(lease.get("exclusive_node", True)),
+            "exclusive_tags": [
+                _clean_text(str(tag), max_len=40)
+                for tag in (lease.get("exclusive_tags") or [])
+                if str(tag).strip()
+            ][:10],
             "acquired_at": _clean_text(str(lease.get("acquired_at") or ""), max_len=64),
             "expires_at": _clean_text(str(lease.get("expires_at") or ""), max_len=64),
             "ttl_remaining_seconds": ttl_remaining,
         }
-        leases_by_node[node_key] = sanitized_lease
+        leases_by_node.setdefault(node_key, sanitized_lease)
         active_leases.append(sanitized_lease)
 
     active_attempts: list[dict[str, Any]] = []

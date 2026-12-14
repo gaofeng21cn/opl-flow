@@ -280,6 +280,13 @@ def _acquire_remote_lease(
         detail = ";".join(rejected) or "no-fresh-admission"
         raise FleetError(f"no dispatch candidate passed fresh doctor: {detail}")
 
+    slot_kwargs: dict[str, Any] = {}
+    if request.get("slotted_explicit"):
+        slot_kwargs = {
+            "slots": int(request.get("slots", 1)),
+            "exclusive_node": bool(request.get("exclusive_node", False)),
+            "exclusive_tags": request.get("exclusive_tags"),
+        }
     return acquire_lease_record(
         node_id=selected_node,
         owner_task=owner_task,
@@ -299,6 +306,7 @@ def _acquire_remote_lease(
         dispatch_adapter_name=adapter,
         worker_binding=binding,
         state_root=_resolve_state_root(state_root),
+        **slot_kwargs,
     )
 
 
@@ -435,9 +443,15 @@ def dispatch_run(
         effective_timeout = min(effective_timeout, int(envelope["max_duration_seconds"]))
 
     resolved_root = _resolve_state_root(state_root)
+    slotted_explicit = bool(
+        isinstance(requirements, dict)
+        and any(k in requirements for k in ("slots", "exclusive_node", "exclusive_tags"))
+    )
     request_payload = {
         "adapter": effective_adapter,
+        "requires_fleet": effective_adapter not in fleet_common.LOCAL_DISPATCH_ADAPTERS,
         "requires": reqs["requires"],
+        "prefer": reqs.get("prefer", []),
         "min_memory_gb": reqs["min_memory_gb"],
         "gpu_api": reqs["gpu_api"],
         "min_gpu_memory_gb": reqs["min_gpu_memory_gb"],
@@ -447,6 +461,10 @@ def dispatch_run(
         "preemptible": reqs["preemptible"],
         "phase": reqs["phase"],
         "ttl_seconds": reqs["ttl_seconds"],
+        "slots": reqs.get("slots", 1),
+        "exclusive_node": reqs.get("exclusive_node"),
+        "exclusive_tags": reqs.get("exclusive_tags", []),
+        "slotted_explicit": slotted_explicit,
         "role": role,
         "node_id": node_id,
     }
@@ -824,9 +842,10 @@ def dispatch_complete(
     lease_released = False
     lease_retained = False
     if target_lease_id:
-        leases = read_lease_store(state_root=resolved_root).get("leases", {})
+        lease_store = read_lease_store(state_root=resolved_root)
+        records_map = lease_store.get("lease_records") or lease_store.get("leases") or {}
         matching_lease = next(
-            (item for item in leases.values() if isinstance(item, dict) and item.get("lease_id") == target_lease_id),
+            (item for item in records_map.values() if isinstance(item, dict) and item.get("lease_id") == target_lease_id),
             None,
         )
         if matching_lease is not None:

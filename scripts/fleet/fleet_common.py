@@ -67,7 +67,15 @@ OWNER_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
 
 ROLE_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 
+EXCLUSIVE_TAG_PATTERN = re.compile(r"^[a-z0-9_-]{1,40}$")
+
 COMMIT_PATTERN = re.compile(r"^[0-9a-f]{40}$")
+
+LEASE_SCHEMA_V2 = "codex_fleet_leases.v2"
+
+LEASE_SCHEMA_V3 = "codex_fleet_leases.v3"
+
+MAX_NODE_SLOTS = 64
 
 LEASE_WORKLOAD_CLASSES = {
     "p0-release",
@@ -284,7 +292,13 @@ LEASE_FIELDS = {
 
 LEASE_REQUIRED_FIELDS = LEASE_FIELDS
 
-LEASE_OPTIONAL_FIELDS = {"dispatch_adapter", "worker_binding"}
+LEASE_OPTIONAL_FIELDS = {
+    "dispatch_adapter",
+    "worker_binding",
+    "slots",
+    "exclusive_node",
+    "exclusive_tags",
+}
 
 RECEIPT_FIELDS = {
     "schema",

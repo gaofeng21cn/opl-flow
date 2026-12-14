@@ -38,6 +38,10 @@ NODE_ID_PATTERN = fleet_common.NODE_ID_PATTERN
 OWNER_ID_PATTERN = fleet_common.OWNER_ID_PATTERN
 ROLE_PATTERN = fleet_common.ROLE_PATTERN
 COMMIT_PATTERN = fleet_common.COMMIT_PATTERN
+EXCLUSIVE_TAG_PATTERN = fleet_common.EXCLUSIVE_TAG_PATTERN
+LEASE_SCHEMA_V2 = fleet_common.LEASE_SCHEMA_V2
+LEASE_SCHEMA_V3 = fleet_common.LEASE_SCHEMA_V3
+MAX_NODE_SLOTS = fleet_common.MAX_NODE_SLOTS
 LEASE_WORKLOAD_CLASSES = fleet_common.LEASE_WORKLOAD_CLASSES
 LIVE_ONLY_POLICY_FEATURES = fleet_common.LIVE_ONLY_POLICY_FEATURES
 PREEMPTIBLE_WORKLOAD_CLASSES = fleet_common.PREEMPTIBLE_WORKLOAD_CLASSES
@@ -103,8 +107,12 @@ from fleet.fleet_features import (
 )
 
 from fleet.fleet_lease import (
-    NETWORK_TIER_SCORES, lease_paths, empty_lease_store, validate_owner_id, validate_role, validate_admission, validate_lease, validate_lease_store, lease_lock,
-    read_lease_store, write_lease_store, lease_is_expired, audit_lease, reap_expired_leases, public_lease, active_lease_map, validate_ttl,
+    NETWORK_TIER_SCORES, SUPPORTED_LEASE_SCHEMAS, lease_paths, empty_lease_store,
+    normalize_exclusive_tags, resolve_node_max_slots, resolve_node_exclusive_tags,
+    project_primary_leases, node_leases_from_store, summarize_node_slots, check_slot_admission,
+    validate_owner_id, validate_role, validate_admission, validate_lease, validate_lease_store, lease_lock,
+    read_lease_store, write_lease_store, lease_is_expired, audit_lease, reap_expired_leases, public_lease,
+    active_node_leases, active_lease_map, validate_ttl,
     build_lease, acquire_lease_record, assert_lease_cas, renew_lease_record, release_lease_record, effective_network_tier, score_node_candidate, select_nodes,
 )
 
@@ -128,7 +136,7 @@ from fleet.fleet_attempts import (
 )
 
 from fleet.fleet_queue import (
-    QUEUE_PLAN_SCHEMA, score_queue_item, plan_queue,
+    QUEUE_PLAN_SCHEMA, QUEUE_ADMIT_SCHEMA, score_queue_item, plan_queue, admit_queue,
 )
 
 from fleet.fleet_adapter import (

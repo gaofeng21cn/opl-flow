@@ -17,7 +17,7 @@ except (ModuleNotFoundError, ImportError):
 
 from . import fleet_common
 from .fleet_common import FleetError, normalize_node_id, parse_utc, utc_now
-from .fleet_lease import read_lease_store, release_lease_record, renew_lease_record
+from .fleet_lease import node_leases_from_store, read_lease_store, release_lease_record, renew_lease_record
 
 try:
     from .. import opl_state_store as state_store
@@ -419,9 +419,19 @@ def plan_preemption(
     now: Any = None,
 ) -> dict[str, Any]:
     resolved_root = _resolve_state_root(state_root)
-    leases = read_lease_store(state_root=resolved_root).get("leases", {})
-    lease = leases.get(node_id)
-    if not isinstance(lease, dict):
+    lease_store = read_lease_store(state_root=resolved_root)
+    now_dt = parse_utc(now) if isinstance(now, str) else now
+    candidates = node_leases_from_store(
+        lease_store,
+        node_id=node_id,
+        now=now_dt,
+        active_only=now_dt is not None,
+    )
+    if not candidates:
+        legacy = (lease_store.get("leases") or {}).get(node_id)
+        if isinstance(legacy, dict):
+            candidates = [legacy]
+    if not candidates:
         return {
             "schema": "opl_fleet_preemption_plan.v1",
             "node_id": node_id,
@@ -431,47 +441,57 @@ def plan_preemption(
         }
 
     store = read_attempt_store(state_root=resolved_root)
-    matching_attempt = next(
-        (
-            rec
-            for rec in store["attempts"].values()
-            if isinstance(rec, dict)
-            and rec.get("lease_id") == lease.get("lease_id")
-            and rec.get("state") in ACTIVE_ATTEMPT_STATES
-        ),
-        None,
+    candidates.sort(
+        key=lambda item: (
+            not bool(item.get("preemptible")),
+            item.get("phase") != "interruptible",
+            int(item.get("priority", 0)),
+            int(item.get("generation", 0)),
+            str(item.get("lease_id", "")),
+        )
     )
 
-    if not lease.get("preemptible"):
-        return {
-            "schema": "opl_fleet_preemption_plan.v1",
-            "node_id": node_id,
-            "preemption_possible": False,
-            "reason": "lease_not_preemptible",
-            "lease_id": lease.get("lease_id"),
-            "steps": [],
-        }
-    if lease.get("phase") != "interruptible":
-        return {
-            "schema": "opl_fleet_preemption_plan.v1",
-            "node_id": node_id,
-            "preemption_possible": False,
-            "reason": "lease_non_interruptible",
-            "lease_id": lease.get("lease_id"),
-            "steps": [],
-        }
-    if int(incoming_priority) <= int(lease.get("priority", 0)):
-        return {
-            "schema": "opl_fleet_preemption_plan.v1",
-            "node_id": node_id,
-            "preemption_possible": False,
-            "reason": "incoming_priority_not_higher",
-            "lease_id": lease.get("lease_id"),
-            "steps": [],
-        }
-    if matching_attempt is not None:
-        if not matching_attempt.get("resumable"):
-            return {
+    first_rejection: dict[str, Any] | None = None
+    for lease in candidates:
+        matching_attempt = next(
+            (
+                rec
+                for rec in store["attempts"].values()
+                if isinstance(rec, dict)
+                and rec.get("lease_id") == lease.get("lease_id")
+                and rec.get("state") in ACTIVE_ATTEMPT_STATES
+            ),
+            None,
+        )
+        if not lease.get("preemptible"):
+            rejection = {
+                "schema": "opl_fleet_preemption_plan.v1",
+                "node_id": node_id,
+                "preemption_possible": False,
+                "reason": "lease_not_preemptible",
+                "lease_id": lease.get("lease_id"),
+                "steps": [],
+            }
+        elif lease.get("phase") != "interruptible":
+            rejection = {
+                "schema": "opl_fleet_preemption_plan.v1",
+                "node_id": node_id,
+                "preemption_possible": False,
+                "reason": "lease_non_interruptible",
+                "lease_id": lease.get("lease_id"),
+                "steps": [],
+            }
+        elif int(incoming_priority) <= int(lease.get("priority", 0)):
+            rejection = {
+                "schema": "opl_fleet_preemption_plan.v1",
+                "node_id": node_id,
+                "preemption_possible": False,
+                "reason": "incoming_priority_not_higher",
+                "lease_id": lease.get("lease_id"),
+                "steps": [],
+            }
+        elif matching_attempt is not None and not matching_attempt.get("resumable"):
+            rejection = {
                 "schema": "opl_fleet_preemption_plan.v1",
                 "node_id": node_id,
                 "preemption_possible": False,
@@ -480,8 +500,8 @@ def plan_preemption(
                 "target_attempt_id": matching_attempt.get("attempt_id"),
                 "steps": [],
             }
-        if not matching_attempt.get("interruptible"):
-            return {
+        elif matching_attempt is not None and not matching_attempt.get("interruptible"):
+            rejection = {
                 "schema": "opl_fleet_preemption_plan.v1",
                 "node_id": node_id,
                 "preemption_possible": False,
@@ -490,24 +510,29 @@ def plan_preemption(
                 "target_attempt_id": matching_attempt.get("attempt_id"),
                 "steps": [],
             }
+        else:
+            return {
+                "schema": "opl_fleet_preemption_plan.v1",
+                "node_id": node_id,
+                "preemption_possible": True,
+                "reason": "eligible_for_graceful_preemption",
+                "lease_id": lease.get("lease_id"),
+                "lease_generation": lease.get("generation"),
+                "lease_nonce": lease.get("nonce"),
+                "current_priority": lease.get("priority"),
+                "incoming_priority": int(incoming_priority),
+                "target_attempt_id": matching_attempt.get("attempt_id") if matching_attempt else None,
+                "steps": [
+                    "checkpoint_and_suspend_attempt" if matching_attempt else "checkpoint_caller_workload",
+                    "release_or_preempt_lease",
+                    "acquire_incoming_lease",
+                ],
+            }
+        if first_rejection is None:
+            first_rejection = rejection
 
-    return {
-        "schema": "opl_fleet_preemption_plan.v1",
-        "node_id": node_id,
-        "preemption_possible": True,
-        "reason": "eligible_for_graceful_preemption",
-        "lease_id": lease.get("lease_id"),
-        "lease_generation": lease.get("generation"),
-        "lease_nonce": lease.get("nonce"),
-        "current_priority": lease.get("priority"),
-        "incoming_priority": int(incoming_priority),
-        "target_attempt_id": matching_attempt.get("attempt_id") if matching_attempt else None,
-        "steps": [
-            "checkpoint_and_suspend_attempt" if matching_attempt else "checkpoint_caller_workload",
-            "release_or_preempt_lease",
-            "acquire_incoming_lease",
-        ],
-    }
+    assert first_rejection is not None
+    return first_rejection
 
 
 def suspend_attempt(
@@ -540,9 +565,16 @@ def suspend_attempt(
 
         lease_released = False
         if release_lease and rec.get("lease_active") and rec.get("lease_id") and rec.get("node_id") != "local":
-            leases = read_lease_store(state_root=resolved_root).get("leases", {})
-            active_lease = leases.get(rec["node_id"])
-            if isinstance(active_lease, dict) and active_lease.get("lease_id") == rec["lease_id"]:
+            lease_store = read_lease_store(state_root=resolved_root)
+            records_map = lease_store.get("lease_records") or {}
+            active_lease = records_map.get(str(rec["lease_id"]))
+            if not isinstance(active_lease, dict):
+                active_lease = (lease_store.get("leases") or {}).get(rec["node_id"])
+            if (
+                isinstance(active_lease, dict)
+                and active_lease.get("lease_id") == rec["lease_id"]
+                and active_lease.get("node_id") == rec["node_id"]
+            ):
                 release_lease_record(
                     node_id=rec["node_id"],
                     lease_id=rec["lease_id"],

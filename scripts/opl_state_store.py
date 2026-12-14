@@ -322,11 +322,105 @@ def write_inbox_store(
 # Fleet Lease Store (controller/leases.sqlite3 <- legacy controller/leases.json)
 # ---------------------------------------------------------------------------
 
+LEASE_SCHEMA_V3 = "codex_fleet_leases.v3"
 LEASE_SCHEMA_V2 = "codex_fleet_leases.v2"
 LEASE_SCHEMA_V1 = "codex_fleet_leases.v1"
 
 
+def _project_primary_leases_from_records(
+    records: list[dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        nid = str(rec.get("node_id") or "")
+        if nid:
+            grouped.setdefault(nid, []).append(rec)
+    projected: dict[str, dict[str, Any]] = {}
+    for nid, node_recs in sorted(grouped.items()):
+        projected[nid] = min(
+            node_recs,
+            key=lambda item: (
+                0 if item.get("exclusive_node", True) else 1,
+                -int(item.get("priority") or 0),
+                int(item.get("generation") or 0),
+                str(item.get("lease_id") or ""),
+            ),
+        )
+    return projected
+
+
 def _init_lease_schema(conn: sqlite3.Connection) -> None:
+    cols = conn.execute("PRAGMA table_info(leases)").fetchall()
+    legacy_node_pk = any(
+        str(col["name"]) == "node_id" and int(col["pk"]) == 1 for col in cols
+    )
+    if legacy_node_pk:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute(
+                """
+                CREATE TABLE leases_v3 (
+                    lease_id TEXT PRIMARY KEY,
+                    node_id TEXT NOT NULL,
+                    generation INTEGER NOT NULL,
+                    slots INTEGER NOT NULL DEFAULT 1,
+                    exclusive_node INTEGER NOT NULL DEFAULT 1,
+                    exclusive_tags_json TEXT NOT NULL DEFAULT '[]',
+                    record_json TEXT NOT NULL
+                )
+                """
+            )
+            old_rows = conn.execute(
+                "SELECT node_id, lease_id, generation, record_json FROM leases"
+            ).fetchall()
+            for row in old_rows:
+                rec = json.loads(row["record_json"])
+                if isinstance(rec, dict):
+                    rec.setdefault("slots", 1)
+                    rec.setdefault("exclusive_node", True)
+                    rec.setdefault("exclusive_tags", [])
+                slots_val = int(rec.get("slots", 1)) if isinstance(rec, dict) else 1
+                excl_val = 1 if (not isinstance(rec, dict) or rec.get("exclusive_node", True)) else 0
+                raw_tags = list(rec.get("exclusive_tags") or []) if isinstance(rec, dict) else []
+                tags_json = json.dumps(sorted({str(t) for t in raw_tags}), ensure_ascii=True)
+                conn.execute(
+                    """
+                    INSERT INTO leases_v3(
+                        lease_id, node_id, generation, slots, exclusive_node, exclusive_tags_json, record_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(row["lease_id"]),
+                        str(row["node_id"]),
+                        int(row["generation"]),
+                        slots_val,
+                        excl_val,
+                        tags_json,
+                        json.dumps(rec, ensure_ascii=True, sort_keys=True),
+                    ),
+                )
+            conn.execute("DROP TABLE leases")
+            conn.execute("ALTER TABLE leases_v3 RENAME TO leases")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_leases_node_gen ON leases(node_id, generation ASC)"
+            )
+            meta_tables = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='lease_meta'"
+            ).fetchone()
+            if meta_tables is not None:
+                conn.execute(
+                    "UPDATE lease_meta SET schema_version = ? WHERE id = 1 AND schema_version = ?",
+                    (LEASE_SCHEMA_V3, LEASE_SCHEMA_V2),
+                )
+            conn.execute("COMMIT")
+        except BaseException:
+            if conn.in_transaction:
+                with contextlib.suppress(sqlite3.Error):
+                    conn.execute("ROLLBACK")
+            raise
+
     conn.executescript(
         """
         CREATE TABLE IF NOT EXISTS lease_meta (
@@ -335,11 +429,15 @@ def _init_lease_schema(conn: sqlite3.Connection) -> None:
             generation INTEGER NOT NULL
         );
         CREATE TABLE IF NOT EXISTS leases (
-            node_id TEXT PRIMARY KEY,
-            lease_id TEXT NOT NULL,
+            lease_id TEXT PRIMARY KEY,
+            node_id TEXT NOT NULL,
             generation INTEGER NOT NULL,
+            slots INTEGER NOT NULL DEFAULT 1,
+            exclusive_node INTEGER NOT NULL DEFAULT 1,
+            exclusive_tags_json TEXT NOT NULL DEFAULT '[]',
             record_json TEXT NOT NULL
         );
+        CREATE INDEX IF NOT EXISTS idx_leases_node_gen ON leases(node_id, generation ASC);
         CREATE TABLE IF NOT EXISTS lease_audit (
             seq INTEGER PRIMARY KEY AUTOINCREMENT,
             record_json TEXT NOT NULL
@@ -356,21 +454,55 @@ def lease_db_paths(state_root: Path) -> tuple[Path, Path, Path]:
     )
 
 
+def _extract_lease_records_for_persist(validated: dict[str, Any]) -> list[dict[str, Any]]:
+    raw_records = validated.get("lease_records")
+    if isinstance(raw_records, dict):
+        records = [rec for rec in raw_records.values() if isinstance(rec, dict)]
+    else:
+        records = [rec for rec in (validated.get("leases") or {}).values() if isinstance(rec, dict)]
+    records.sort(
+        key=lambda item: (
+            str(item.get("node_id") or ""),
+            int(item.get("generation") or 0),
+            str(item.get("lease_id") or ""),
+        )
+    )
+    return records
+
+
 def _persist_lease_payload(db_path: Path, validated: dict[str, Any]) -> None:
+    records = _extract_lease_records_for_persist(validated)
+    schema_ver = str(validated.get("schema") or LEASE_SCHEMA_V3)
+    if schema_ver == LEASE_SCHEMA_V2:
+        schema_ver = LEASE_SCHEMA_V3
+
     def _do_write() -> None:
         with sqlite_transaction(db_path, write=True, init_schema=_init_lease_schema) as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO lease_meta(id, schema_version, generation) VALUES(1, ?, ?)",
-                (str(validated["schema"]), int(validated["generation"])),
+                (schema_ver, int(validated["generation"])),
             )
             conn.execute("DELETE FROM leases")
-            for node_id, lease in sorted(validated["leases"].items()):
+            for lease in records:
+                slots_val = int(lease.get("slots", 1))
+                excl_val = 1 if lease.get("exclusive_node", True) else 0
+                tags_json = json.dumps(
+                    sorted({str(t) for t in (lease.get("exclusive_tags") or [])}),
+                    ensure_ascii=True,
+                )
                 conn.execute(
-                    "INSERT INTO leases(node_id, lease_id, generation, record_json) VALUES (?, ?, ?, ?)",
+                    """
+                    INSERT INTO leases(
+                        lease_id, node_id, generation, slots, exclusive_node, exclusive_tags_json, record_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
                     (
-                        str(node_id),
                         str(lease["lease_id"]),
+                        str(lease["node_id"]),
                         int(lease["generation"]),
+                        slots_val,
+                        excl_val,
+                        tags_json,
                         json.dumps(lease, ensure_ascii=True, sort_keys=True),
                     ),
                 )
@@ -398,8 +530,11 @@ def _migrate_legacy_leases_if_needed(
     if payload.get("schema") == LEASE_SCHEMA_V1:
         if payload.get("leases"):
             raise error_cls("active lease v1 state requires explicit release before upgrade")
-        payload["schema"] = LEASE_SCHEMA_V2
+        payload["schema"] = LEASE_SCHEMA_V3
+    elif payload.get("schema") == LEASE_SCHEMA_V2:
+        payload["schema"] = LEASE_SCHEMA_V3
     validated = validator(payload)
+    validated["schema"] = LEASE_SCHEMA_V3
     _persist_lease_payload(db_path, validated)
     _archive_legacy_json(legacy_path)
     return validated
@@ -432,17 +567,28 @@ def read_lease_sqlite_store(
                 ).fetchone()
                 if meta is None:
                     return empty_factory()
-                leases: dict[str, Any] = {}
-                for row in conn.execute("SELECT node_id, record_json FROM leases ORDER BY node_id ASC"):
-                    leases[row["node_id"]] = json.loads(row["record_json"])
+                lease_records: dict[str, Any] = {}
+                for row in conn.execute(
+                    "SELECT lease_id, node_id, record_json FROM leases ORDER BY node_id ASC, generation ASC, lease_id ASC"
+                ):
+                    rec = json.loads(row["record_json"])
+                    if isinstance(rec, dict):
+                        rec.setdefault("slots", 1)
+                        rec.setdefault("exclusive_node", True)
+                        rec.setdefault("exclusive_tags", [])
+                    lease_records[str(row["lease_id"])] = rec
+                leases = _project_primary_leases_from_records(list(lease_records.values()))
                 audit = [
                     json.loads(row["record_json"])
                     for row in conn.execute("SELECT record_json FROM lease_audit ORDER BY seq ASC")
                 ]
+                raw_schema = str(meta["schema_version"])
+                effective_schema = LEASE_SCHEMA_V3 if raw_schema == LEASE_SCHEMA_V2 else raw_schema
                 return {
-                    "schema": meta["schema_version"],
+                    "schema": effective_schema,
                     "generation": int(meta["generation"]),
                     "leases": leases,
+                    "lease_records": lease_records,
                     "audit": audit,
                 }
         except (sqlite3.DatabaseError, json.JSONDecodeError) as exc:
