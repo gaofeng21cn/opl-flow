@@ -208,6 +208,22 @@ class OplCodexBridgeTests(unittest.TestCase):
         self.assertNotIn("appendFileSync", log_daemon_block)
         self.assertNotIn("appendFileSync", append_thread_block)
 
+    def test_bundled_codex_supervisor_preserves_memory_isolation_and_unlimited_wait(self) -> None:
+        scripts_dir = (
+            Path(__file__).resolve().parents[1]
+            / "assets/antigravity-plugins/codex-supervisor/skills/codex-supervisor/scripts"
+        )
+        daemon_src = (scripts_dir / "bridge-daemon.mjs").read_text(encoding="utf-8")
+        ctl_src = (scripts_dir / "codex-ctl.mjs").read_text(encoding="utf-8")
+        watchdog_src = (scripts_dir / "watchdog-core.mjs").read_text(encoding="utf-8")
+        self.assertIn("memories.use_memories=false", daemon_src)
+        self.assertIn("memories.generate_memories=false", daemon_src)
+        self.assertIn("CODEX_SUPERVISOR_USE_MEMORIES", daemon_src)
+        self.assertIn("MAX_WAIT_EXTENDED_SEC", watchdog_src)
+        self.assertIn("allowExtendedTimeout", watchdog_src)
+        self.assertIn("allowExtendedTimeout", ctl_src)
+        self.assertIn("explicitTimeoutSec ?? 0", ctl_src)
+
 
 if __name__ == "__main__":
     unittest.main()

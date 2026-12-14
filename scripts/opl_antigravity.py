@@ -795,14 +795,17 @@ def antigravity_doctor(
     codex_sup_manifest = codex_sup_dir / "plugin.json"
     codex_supervisor_installed = codex_sup_manifest.is_file()
     codex_supervisor_enabled = _is_plugin_enabled(plugins_cfg, "codex-supervisor", codex_supervisor_installed)
-    codex_supervisor_version: str | None = None
-    if codex_supervisor_installed:
-        try:
-            sup_meta = json.loads(codex_sup_manifest.read_text(encoding="utf-8"))
-            if isinstance(sup_meta, dict) and isinstance(sup_meta.get("version"), str):
-                codex_supervisor_version = sup_meta["version"]
-        except Exception:
-            codex_supervisor_version = None
+    codex_supervisor_version = _read_plugin_version(codex_sup_dir) if codex_supervisor_installed else None
+    codex_sup_entry = next((p for p in manifest["plugins"] if p.get("id") == "codex-supervisor"), {})
+    codex_sup_bundled_rel = codex_sup_entry.get("bundled_path")
+    codex_supervisor_bundled_version = (
+        _read_plugin_version(base / codex_sup_bundled_rel) if codex_sup_bundled_rel else None
+    )
+    cs_iv = _parse_semver(codex_supervisor_version)
+    cs_bv = _parse_semver(codex_supervisor_bundled_version)
+    codex_supervisor_outdated = bool(
+        codex_supervisor_installed and cs_iv is not None and cs_bv is not None and cs_iv < cs_bv
+    )
     codex_supervisor_ctl_present = (
         codex_sup_dir / "skills" / "codex-supervisor" / "scripts" / "codex-ctl.mjs"
     ).is_file()
@@ -970,6 +973,14 @@ def antigravity_doctor(
             "Optional: install bundled 'codex-supervisor' via `python3 scripts/opl_workflow.py antigravity apply --json` for proactive role-based Codex delegation."
         )
 
+    if codex_supervisor_installed and codex_supervisor_outdated:
+        findings.append(
+            f"Optional plugin 'codex-supervisor' is at {codex_supervisor_version}, behind bundled baseline {codex_supervisor_bundled_version}."
+        )
+        recommended_actions.append(
+            f"Run `python3 scripts/opl_workflow.py antigravity apply --json` to upgrade bundled codex-supervisor to {codex_supervisor_bundled_version}."
+        )
+
     if impeccable_shared and not impeccable_installed:
         recommended_actions.append(
             "Run `python3 scripts/opl_workflow.py antigravity apply --json` to link shared ~/.agents/skills/impeccable."
@@ -1040,6 +1051,8 @@ def antigravity_doctor(
                 "codex_supervisor_installed": codex_supervisor_installed,
                 "codex_supervisor_enabled": codex_supervisor_enabled,
                 "codex_supervisor_version": codex_supervisor_version,
+                "codex_supervisor_bundled_version": codex_supervisor_bundled_version,
+                "codex_supervisor_outdated": codex_supervisor_outdated,
                 "codex_supervisor_ctl_present": codex_supervisor_ctl_present,
                 "impeccable_installed": impeccable_installed,
                 "impeccable_shared_available": impeccable_shared,

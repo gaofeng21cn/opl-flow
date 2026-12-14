@@ -71,6 +71,12 @@ class OplAntigravityTests(unittest.TestCase):
         agy_ver = opl_antigravity._parse_semver(opl_antigravity._read_plugin_version(agy_bundled))
         self.assertIsNotNone(agy_ver)
         self.assertGreaterEqual(agy_ver, (0, 3, 5))
+        sup_bundled = REPO_ROOT / "assets" / "antigravity-plugins" / "codex-supervisor"
+        self.assertTrue((sup_bundled / "lib" / "session-management.mjs").is_file())
+        self.assertTrue((sup_bundled / "skills" / "codex-supervisor" / "scripts" / "watchdog-core.mjs").is_file())
+        sup_ver = opl_antigravity._parse_semver(opl_antigravity._read_plugin_version(sup_bundled))
+        self.assertIsNotNone(sup_ver)
+        self.assertGreaterEqual(sup_ver, (1, 5, 2))
 
     def test_dry_run_makes_zero_mutations(self) -> None:
         self._seed_agy_fast_plugin()
@@ -414,8 +420,12 @@ class OplAntigravityTests(unittest.TestCase):
         ctl_path = sup_dir / "skills" / "codex-supervisor" / "scripts" / "codex-ctl.mjs"
         ctl_path.parent.mkdir(parents=True, exist_ok=True)
         ctl_path.write_text("// stub ctl\n", encoding="utf-8")
+        bundled_sup_ver = opl_antigravity._read_plugin_version(
+            REPO_ROOT / "assets" / "antigravity-plugins" / "codex-supervisor"
+        )
+        self.assertIsNotNone(bundled_sup_ver)
         (sup_dir / "plugin.json").write_text(
-            json.dumps({"name": "codex-supervisor", "version": "1.4.0"}),
+            json.dumps({"name": "codex-supervisor", "version": bundled_sup_ver}),
             encoding="utf-8",
         )
 
@@ -432,7 +442,9 @@ class OplAntigravityTests(unittest.TestCase):
         opt_after = applied["doctor_readback"]["planes"]["optional_enhancements"]
         self.assertTrue(opt_after["codex_supervisor_installed"])
         self.assertTrue(opt_after["codex_supervisor_enabled"])
-        self.assertEqual(opt_after["codex_supervisor_version"], "1.4.0")
+        self.assertEqual(opt_after["codex_supervisor_version"], bundled_sup_ver)
+        self.assertEqual(opt_after["codex_supervisor_bundled_version"], bundled_sup_ver)
+        self.assertFalse(opt_after["codex_supervisor_outdated"])
         self.assertTrue(opt_after["codex_supervisor_ctl_present"])
         self.assertIn("codex-supervisor", applied["doctor_readback"]["planes"]["runtime_surface"]["enabled_plugins"])
         self.assertEqual(applied["doctor_readback"]["status"], "ready")
@@ -828,6 +840,57 @@ class OplAntigravityTests(unittest.TestCase):
         newer_agy = next(a for a in newer["actions"] if a["target"] == "plugin:agy-fast")
         self.assertEqual(newer_agy["action"], "unchanged")
         self.assertEqual(opl_antigravity._read_plugin_version(agy_dir), "9.9.9")
+
+    def test_codex_supervisor_outdated_detection_and_upgrade_to_bundled_v1_5_2(self) -> None:
+        opl_antigravity.antigravity_apply(
+            gemini_home=self.gemini_home,
+            agents_home=self.agents_home,
+            root=REPO_ROOT,
+            dry_run=False,
+            run_plugin_doctor=False,
+        )
+        sup_dir = self.gemini_home / "config" / "plugins" / "codex-supervisor"
+        bundled_dir = REPO_ROOT / "assets" / "antigravity-plugins" / "codex-supervisor"
+        bundled_ver = opl_antigravity._read_plugin_version(bundled_dir)
+        self.assertIsNotNone(bundled_ver)
+
+        (sup_dir / "plugin.json").write_text(
+            json.dumps({"name": "codex-supervisor", "version": "1.4.0"}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        (sup_dir / "lib" / "session-management.mjs").unlink(missing_ok=True)
+        (sup_dir / "sidecars" / "codex_panel" / "index.html").unlink(missing_ok=True)
+
+        doc = opl_antigravity.antigravity_doctor(
+            gemini_home=self.gemini_home,
+            agents_home=self.agents_home,
+            root=REPO_ROOT,
+            days=0,
+            run_plugin_doctor=False,
+        )
+        opt = doc["planes"]["optional_enhancements"]
+        self.assertEqual(opt["codex_supervisor_version"], "1.4.0")
+        self.assertEqual(opt["codex_supervisor_bundled_version"], bundled_ver)
+        self.assertTrue(opt["codex_supervisor_outdated"])
+        self.assertTrue(any("codex-supervisor" in f and "1.4.0" in f and str(bundled_ver) in f for f in doc["findings"]))
+        self.assertTrue(any("codex-supervisor" in a and "apply" in a for a in doc["recommended_actions"]))
+
+        upg = opl_antigravity.antigravity_apply(
+            gemini_home=self.gemini_home,
+            agents_home=self.agents_home,
+            root=REPO_ROOT,
+            dry_run=False,
+            run_plugin_doctor=False,
+        )
+        upg_sup = next(a for a in upg["actions"] if a["target"] == "plugin:codex-supervisor")
+        self.assertEqual(upg_sup["action"], "upgraded")
+        self.assertEqual(upg_sup["detail"]["from_version"], "1.4.0")
+        self.assertEqual(upg_sup["detail"]["to_version"], bundled_ver)
+        self.assertEqual(opl_antigravity._read_plugin_version(sup_dir), bundled_ver)
+        self.assertTrue((sup_dir / "lib" / "session-management.mjs").is_file())
+        self.assertTrue((sup_dir / "sidecars" / "codex_panel" / "index.html").is_file())
+        self.assertTrue(upg["backups"])
+        self.assertFalse(upg["doctor_readback"]["planes"]["optional_enhancements"]["codex_supervisor_outdated"])
 
 
 if __name__ == "__main__":
