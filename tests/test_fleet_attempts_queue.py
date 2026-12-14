@@ -908,6 +908,35 @@ class FleetAttemptsAndQueueTests(unittest.TestCase):
                 now=later,
             )
 
+    def test_remote_asset_catalog_overlays_local_node_registry_slot_policy(self) -> None:
+        now = dt.datetime(2026, 12, 14, 7, 0, tzinfo=dt.timezone.utc)
+        stale_catalog = self._sample_multi_slot_catalog(now)
+        stale_sched = stale_catalog["nodes"][0]["policy"]["scheduling"]
+        stale_sched.pop("max_slots", None)
+        stale_sched.pop("exclusive_tags", None)
+
+        (self.instance / "fleet/nodes.json").write_text(
+            json.dumps(
+                _valid_registry_doc(
+                    {
+                        "mini-m5pro": _valid_node_policy(
+                            display_name="Mac mini M5 Pro",
+                            labels=["controller", "macos", "tart"],
+                            max_slots=3,
+                            exclusive_tags=["tart"],
+                        )
+                    }
+                )
+            ),
+            encoding="utf-8",
+        )
+        with mock.patch.object(control_mod, "fetch_state_file", return_value=json.dumps(stale_catalog)):
+            merged_catalog = control_mod.remote_asset_catalog()
+
+        merged_sched = merged_catalog["nodes"][0]["policy"]["scheduling"]
+        self.assertEqual(merged_sched["max_slots"], 3)
+        self.assertEqual(merged_sched["exclusive_tags"], ["tart"])
+
 
 if __name__ == "__main__":
     unittest.main()
