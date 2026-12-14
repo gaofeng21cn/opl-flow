@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Codex Supervisor</title>
+  <style><!-- STYLES --></style>
+</head>
+<body><div class="shell" id="panel">
+  <header id="panel-header" class="panel-header">
+    <b class="panel-brand"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9zM4 7.5l8 4.5 8-4.5M12 12v9"/></svg>Codex Supervisor</b>
+    <div class="session-row">
+      <span id="status-dot" class="dot dot-idle" title="会话状态"></span>
+      <button
+        type="button"
+        id="session-trigger"
+        class="session-trigger"
+        aria-haspopup="dialog"
+        aria-expanded="false"
+        aria-controls="session-drawer"
+        aria-label="打开会话树"
+      >
+        <span id="session-sub-badge" class="session-sub-badge hidden">子代理</span>
+        <span id="session-trigger-title" class="session-trigger-title">正在加载会话…</span>
+        <span id="session-trigger-count" class="session-trigger-count hidden"></span>
+      </button>
+      <button type="button" id="refresh-btn" class="icon-btn" title="立即刷新" aria-label="立即刷新">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7"/>
+          <path d="M13.5 3v2.8h-2.8"/>
+        </svg>
+      </button>
+      <button
+        type="button"
+        id="drawer-toggle-btn"
+        class="icon-btn drawer-toggle-btn"
+        aria-haspopup="dialog"
+        aria-expanded="false"
+        aria-controls="session-drawer"
+        title="打开会话树"
+        aria-label="打开会话树"
+      >
+        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="2" y="2.5" width="12" height="11" rx="2"/>
+          <path d="M10 2.5v11"/>
+          <path d="M4.5 6h3M4.5 8.5h3M5.5 11h2"/>
+        </svg>
+        <span id="drawer-active-dot" class="drawer-active-dot hidden" aria-hidden="true"></span>
+      </button>
+    </div>
+    <nav id="panel-nav" aria-label="面板导航" hidden>
+      <button id="back" type="button" aria-label="主页" title="主页" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5"/><path d="M5.5 9.5V20h13V9.5"/></svg><span class="back-label">主页</span></button>
+      <button id="usage-nav" type="button" aria-label="用量统计" title="用量统计"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M3 3v18h18M7 16v-4m5 4V7m5 9v-6"/></svg></button>
+      <button id="prefs-nav" type="button" aria-label="设置" title="设置"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M3 6h8m4 0h6M3 12h2m4 0h12M3 18h12m4 0h2"/><circle cx="13" cy="6" r="2"/><circle cx="7" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></svg></button>
+    </nav>
+  </header>
+  <main class="panel-main">
+  <div id="panel-notice" class="empty-state" role="status" tabindex="-1">正在连接当前对话…</div>
+  <section id="home" hidden>
+    <section>
+      <h2>当前会话 <span id="sync-badge" class="scope-badge">跟随默认</span></h2>
+      <div id="session-config" class="choice-card">
+        <label>工作模型<select id="session-model" disabled></select></label>
+        <label>思考强度<select id="session-effort" disabled></select></label>
+        <label>速度档位<select id="session-service-tier" disabled></select></label>
+        <small id="session-hint">修改后将在下一轮生效，全局默认在右上角设置。</small>
+      </div>
+      <small id="session-feedback" role="status"></small>
+    </section>
+    <div>
+      <section>
+        <h2>
+          <span class="home-heading-main">当前对话 <span id="binding-badge" class="scope-badge">待派单</span></span>
+          <button type="button" id="unbind-session" class="home-inline-link" hidden>解除绑定</button>
+        </h2>
+        <button type="button" id="current-card" hidden><i id="current-dot" class="dot"></i><span class="session-label"><strong id="current-name"></strong><small id="current-meta"></small></span><span class="enter">进入<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m6 4 4 4-4 4"/></svg></span></button>
+        <p id="unbound">尚未关联 Codex 会话，左侧发送任务后自动绑定</p>
+      </section>
+      <section>
+        <h2>
+          <span>最近监管会话</span>
+          <button type="button" id="session-history" class="home-inline-link" hidden>已归档</button>
+        </h2>
+        <div id="recent"></div>
+      </section>
+    </div>
+  </section>
+  <section id="prefs" hidden>
+    <h2>常规设置</h2>
+    <div id="global-config" class="choice-card">
+      <label>全局默认工作模型<select id="model-select" disabled></select></label>
+      <label>全局默认思考强度<select id="effort-select" disabled></select></label>
+      <label>全局默认速度档位<select id="service-tier-select" disabled></select></label>
+      <label class="desktop-toggle"><input type="checkbox" id="open-desktop" disabled> 派单后打开 Codex 桌面会话</label>
+    </div>
+    <small id="settings-feedback" role="status"></small>
+    <p class="update-actions"><button id="check-update" type="button">检查更新</button><button id="open-update" type="button" hidden>查看更新</button></p>
+    <small id="update-status" role="status"></small>
+  </section>
+  <section id="usage" hidden>
+    <h2>监管会话用量</h2>
+    <p id="usage-status" role="status"></p>
+    <div id="usage-data" hidden>
+      <div id="usage-periods"></div>
+      <p id="usage-coverage"></p>
+      <h2>近一年每日 Token</h2>
+      <div id="heatmap"></div>
+      <p id="day-detail" role="status"></p>
+    </div>
+  </section>
+      <div id="thread" hidden>
+    <div id="panel-shell" class="panel-shell">
+      <!-- Primary Chat Column -->
+      <div id="chat-column" class="chat-column">
+        <!-- Top bar: meta chips & detail controls -->
+        <header class="topbar">
+          <div class="meta-bar">
+            <div class="meta-left">
+              <!-- Independent container outside #meta-chips so poll redraws never disturb click/focus -->
+              <div id="parent-back-wrap" class="parent-back-wrap hidden">
+                <button type="button" id="parent-back-btn" class="parent-back-btn" title="返回主会话">
+                  <span aria-hidden="true">←</span>
+                  <span>返回主会话</span>
+                </button>
+              </div>
+              <div id="meta-chips" class="meta-chips" tabindex="0" role="region" aria-label="会话元数据"></div>
+            </div>
+            <div id="detail-mode" class="segmented" role="group" aria-label="内容详略档位">
+              <button type="button" class="seg-btn" data-mode="minimal" title="仅显示核心双边对话">简洁</button>
+              <button type="button" class="seg-btn on" data-mode="default" title="核心对话 + 过程说明与计划（不含工具调用）">默认</button>
+              <button type="button" class="seg-btn" data-mode="detailed" title="全部展开（含命令、文件改动及其他工具调用）">详细</button>
+            </div>
+          </div>
+        </header>
+
+        <!-- Chat stream: Left = Codex, Right = Antigravity / Parent Codex -->
+        <main id="chat-scroll" class="chat-scroll" aria-live="polite">
+          <div id="empty-state" class="empty-state hidden">
+            <div class="empty-title">暂无监管会话记录</div>
+            <div class="empty-desc">在对话里让我派 Codex 干活后，双方的派单、插队、阶段汇报和验收回复会实时显示在这里。</div>
+          </div>
+
+          <div id="chat-list" class="chat-list"></div>
+
+          <div id="live-indicator" class="live-indicator hidden">
+            <div class="bubble bubble-codex bubble-live">
+              <div class="bubble-head">
+                <span id="live-role-name" class="role-name">Codex</span>
+                <span class="badge tone-teal">执行中</span>
+                <span id="live-model-sub" class="meta-sub hidden"></span>
+                <span class="typing-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+              </div>
+              <div id="live-draft" class="bubble-body"></div>
+            </div>
+          </div>
+        </main>
+
+        <!-- Positioned inside chat-column so pinned right drawer never overlaps it -->
+        <button type="button" id="scroll-bottom-btn" class="scroll-btn hidden" title="回到最新消息"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3v10m-4-4 4 4 4-4"/></svg> 最新消息</button>
+      </div>
+
+      <!-- Narrow-viewport backdrop -->
+      <div id="drawer-backdrop" class="drawer-backdrop" aria-hidden="true"></div>
+
+      <!-- Right-Side Slide-Out Session Tree Drawer -->
+      <aside
+        id="session-drawer"
+        class="session-drawer"
+        role="dialog"
+        aria-modal="false"
+        aria-label="会话树"
+        aria-hidden="true"
+      >
+        <div class="drawer-header">
+          <div class="drawer-heading">
+            <span class="drawer-title">会话</span>
+            <div id="session-view-mode" class="session-view-mode segmented" role="group" aria-label="会话视图" hidden>
+              <button type="button" id="tree-active-view" class="seg-btn" aria-pressed="true">未归档</button>
+              <button type="button" id="tree-archive-view" class="seg-btn" aria-pressed="false">已归档</button>
+            </div>
+          </div>
+          <div class="drawer-actions">
+            <button type="button" id="drawer-search-btn" class="drawer-icon-btn" title="搜索会话" aria-label="搜索会话" aria-expanded="false">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+                <circle cx="7" cy="7" r="4.5"/>
+                <path d="M10.5 10.5L14 14"/>
+              </svg>
+            </button>
+            <button type="button" id="drawer-pin-btn" class="drawer-icon-btn hidden" title="钉住到右侧" aria-label="钉住到右侧" aria-pressed="false">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M9.5 2.5l4 4-2.5 2.5.5 3-3-3-3.5 3.5L6.5 9l-3-3 3 .5 3-4z"/>
+              </svg>
+            </button>
+            <button type="button" id="drawer-close-btn" class="drawer-icon-btn" title="关闭 (Esc)" aria-label="关闭会话树">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+                <path d="M4 4l8 8M12 4l-8 8"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <div id="drawer-search-wrap" class="drawer-search-wrap hidden">
+          <div class="drawer-search-box">
+            <input
+              type="text"
+              id="tree-search"
+              class="tree-search-input"
+              placeholder="过滤项目、会话或子代理…"
+              autocomplete="off"
+              aria-label="过滤项目、会话或子代理"
+            />
+            <button type="button" id="tree-search-clear" class="tree-search-clear hidden" title="清空搜索" aria-label="清空搜索"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8"/></svg></button>
+          </div>
+        </div>
+
+        <div id="session-tree" class="session-tree" role="tree" aria-label="项目与会话树"></div>
+        <div id="session-action-bar" class="session-action-bar" role="group" aria-labelledby="session-action-target" hidden>
+          <div class="session-action-top">
+            <strong id="session-action-target"></strong>
+            <div class="session-action-buttons">
+              <button type="button" id="tree-rename-action" class="session-action-btn" aria-keyshortcuts="F2" aria-describedby="tree-rename-reason">重命名</button>
+              <button type="button" id="tree-archive-action" class="session-action-btn" aria-describedby="tree-archive-reason">归档</button>
+            </div>
+          </div>
+          <small id="tree-rename-reason"></small>
+          <small id="tree-archive-reason"></small>
+        </div>
+        <div id="tree-pager" class="tree-pager hidden">
+          <button type="button" id="tree-prev-btn" class="tree-page-btn">上一页</button>
+          <span id="tree-page-info" class="tree-page-info"></span>
+          <button type="button" id="tree-next-btn" class="tree-page-btn">下一页</button>
+        </div>
+      </aside>
+    </div>
+    </div>
+  </main>
+<footer id="panel-footer" class="panel-footer"><button id="update-button" type="button" hidden>更新</button><span id="version"><!-- VERSION --></span></footer>
+</div>
+<dialog id="update-dialog" aria-labelledby="update-title">
+  <h2 id="update-title">插件更新</h2>
+  <p>当前版本 <strong id="current-version"></strong> · 最新版本 <strong id="latest-version"></strong></p>
+  <p><a id="release-notes" target="_blank" rel="noopener noreferrer">查看 Release Notes</a> <a id="download-zip" target="_blank" rel="noopener noreferrer" hidden>下载 ZIP</a></p>
+  <p>可以使用 Antigravity CLI 安装，克隆安装可在插件目录执行 <code>git pull</code>。Windows 用户使用 CLI 或 ZIP 升级前，请先退出 Antigravity（或先禁用本插件）以释放 Sidecar 目录占用。</p>
+  <code>agy plugin install <!-- REPOSITORY --></code>
+  <p id="ignore-status" role="status"></p>
+  <form method="dialog">
+    <button id="ignore-update" type="button">忽略本版本</button><button autofocus>关闭</button>
+  </form>
+</dialog>
+<dialog id="rename-dialog" aria-labelledby="rename-title">
+  <h2 id="rename-title">重命名会话</h2>
+  <p id="rename-target"></p>
+  <form id="rename-form">
+    <label for="rename-name">会话名称</label>
+    <textarea id="rename-name" rows="1" autocomplete="off" aria-describedby="rename-alert" autofocus></textarea>
+    <p id="rename-alert" role="alert"></p>
+    <div class="rename-buttons">
+      <button type="button" id="rename-reconcile" class="session-action-btn" hidden>核对结果</button>
+      <button type="button" id="rename-cancel" class="session-action-btn">取消</button>
+      <button type="submit" id="rename-submit" class="session-action-btn">保存</button>
+    </div>
+  </form>
+</dialog>
+<div id="panel-toast" class="panel-toast is-empty"><span id="panel-toast-text" role="status" aria-live="polite" aria-atomic="true"></span><button type="button" id="panel-toast-close" class="panel-toast-close" aria-label="关闭提示" title="关闭提示" hidden><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button></div>
+  <script><!-- SCRIPTS --></script>
+</body>
+</html>

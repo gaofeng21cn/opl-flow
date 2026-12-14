@@ -11,6 +11,9 @@ import path from "node:path";
 import os from "node:os";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { randomUUID } from "node:crypto";
+import { validateAndNormalizeSessionName } from "../../../lib/session-name.mjs";
+import { threadIdPattern } from "../../../lib/thread-ownership.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DAEMON_SCRIPT = path.join(__dirname, "bridge-daemon.mjs");
@@ -22,24 +25,33 @@ const OWNER_CONV_ID =
     ? process.env.ANTIGRAVITY_CONVERSATION_ID.trim()
     : null;
 
-const BOOL_FLAGS = new Set(["ephemeral", "stdin", "fallback-send", "force", "help", "claim", "no-ack"]);
+import { isValidServiceTierString } from "../../../lib/service-tier.mjs";
+
+const BOOL_FLAGS = new Set(["ephemeral", "stdin", "fallback-send", "force", "help", "claim", "no-ack", "no-spawn"]);
+const managementCommands = new Set(["archive", "unarchive", "rename", "reconcile", "manage-panel"]);
 
 const ALLOWED_FLAGS = {
   health: new Set([]),
+  panel: new Set(["no-spawn"]),
   models: new Set(["limit"]),
   threads: new Set(["limit", "cwd"]),
-  start: new Set(["cwd", "model", "sandbox", "approval", "effort", "mode", "name", "ephemeral", "prompt", "prompt-file", "stdin"]),
-  resume: new Set(["cwd", "model", "sandbox", "approval", "effort", "mode", "claim", "prompt", "prompt-file", "stdin"]),
-  fork: new Set(["cwd", "model", "sandbox", "approval", "effort", "mode", "name", "ephemeral", "prompt", "prompt-file", "stdin"]),
-  send: new Set(["cwd", "model", "approval", "effort", "mode", "prompt", "prompt-file", "stdin"]),
-  steer: new Set(["turn-id", "fallback-send", "prompt", "prompt-file", "stdin"]),
+  start: new Set(["cwd", "model", "sandbox", "approval", "effort", "service-tier", "mode", "name", "ephemeral", "prompt", "prompt-file", "stdin"]),
+  resume: new Set(["cwd", "model", "sandbox", "approval", "effort", "service-tier", "mode", "claim", "prompt", "prompt-file", "stdin"]),
+  fork: new Set(["cwd", "model", "sandbox", "approval", "effort", "service-tier", "mode", "name", "ephemeral", "prompt", "prompt-file", "stdin"]),
+  send: new Set(["cwd", "model", "approval", "effort", "service-tier", "mode", "prompt", "prompt-file", "stdin"]),
+  steer: new Set(["turn-id", "fallback-send", "service-tier", "prompt", "prompt-file", "stdin"]),
   interrupt: new Set(["turn-id"]),
   respond: new Set(["decision", "scope", "reason", "permissions", "answer", "answers"]),
-  wait: new Set(["after", "timeout", "events", "force", "no-ack"]),
+  wait: new Set(["after", "timeout", "stall-timeout", "events", "force", "no-ack"]),
   inbox: new Set(["limit", "no-ack"]),
   status: new Set([]),
   history: new Set(["limit"]),
   stop: new Set([]),
+  archive: new Set(["op-id"]),
+  unarchive: new Set(["op-id"]),
+  rename: new Set(["name", "op-id"]),
+  reconcile: new Set([]),
+  "manage-panel": new Set([]),
 };
 
 function parseBoolValue(flag, raw) {
@@ -239,6 +251,23 @@ async function fetchHealth(state) {
   }
 }
 
+async function fetchStrictHealthyDaemon(state) {
+  if (!state || !state.port) {
+    throw new Error("Bridge daemon state is missing port");
+  }
+  if (state.pid !== undefined && !isPidAlive(state.pid)) {
+    throw new Error(`Bridge daemon process (pid=${state.pid}) is not running`);
+  }
+  const res = await httpRequestJson(state.port, "GET", "/health", { timeoutMs: 2500 });
+  if (res.status !== 200 || !res.jsonValid || !res.data || res.data.ok !== true) {
+    throw new Error(`Bridge daemon health check failed (status=${res.status}, ok=${res.data?.ok ?? "invalid"})`);
+  }
+  if (state.instanceId && (typeof res.data.instanceId !== "string" || res.data.instanceId !== state.instanceId)) {
+    throw new Error(`Bridge daemon instance mismatch (expected ${state.instanceId}, got ${res.data.instanceId ?? "missing"})`);
+  }
+  return res.data;
+}
+
 async function checkHealth(state) {
   const h = await fetchHealth(state);
   return Boolean(h && h.ok);
@@ -368,6 +397,14 @@ async function ensureDaemon() {
   );
 }
 
+function apiError(res) {
+  const details = {};
+  for (const key of ["code", "threadId", "stage", "bound", "requested", "effective", "opId", "outcome", "descendants", "observedState", "stillBlocking"]) {
+    if (res.data && Object.hasOwn(res.data, key)) details[key] = res.data[key];
+  }
+  return Object.assign(new Error(res.data?.error || res.text || `HTTP ${res.status}`), { details });
+}
+
 async function api(state, method, route, body = undefined, timeoutMs = 1860_000) {
   const res = await httpRequestJson(state.port, method, route, {
     headers: { Authorization: `Bearer ${state.token}` },
@@ -375,8 +412,7 @@ async function api(state, method, route, body = undefined, timeoutMs = 1860_000)
     timeoutMs,
   });
   if (!res.ok) {
-    const msg = res.data?.error || res.text || `HTTP ${res.status}`;
-    throw new Error(msg);
+    throw apiError(res);
   }
   return res.data;
 }
@@ -388,8 +424,7 @@ async function apiStrict(state, method, route, body = undefined, timeoutMs = 186
     timeoutMs,
   });
   if (!res.ok) {
-    const msg = res.data?.error || res.text || `HTTP ${res.status}`;
-    throw new Error(msg);
+    throw apiError(res);
   }
   if (!res.jsonValid) {
     throw new Error(`Invalid JSON response from ${method} ${route}`);
@@ -401,25 +436,34 @@ function usage() {
   console.log(`Usage: node codex-ctl.mjs <command> [args] [options]
 
 Commands:
+  archive <threadId> [--op-id ID]          Archive an idle verified managed root
+  unarchive <threadId> [--op-id ID]        Restore a verified archived root
+  rename <threadId> --name NAME [--op-id ID]
+  reconcile <opId>                         Reconcile an unproven operation
+  manage-panel <threadId>                  Issue an owned management ticket
   health                                  Check bridge daemon health
+  panel [threadId]                        Grant panel access in the current conversation
   models [--limit N]                      List available Codex models
   threads [--limit N] [--cwd DIR]         List recent Codex threads
-  start [--cwd DIR] [--model M] [--sandbox danger-full-access|workspace-write|read-only]
+  start [--cwd DIR] [--model M] [--service-tier ID] [--sandbox danger-full-access|workspace-write|read-only]
         [--approval never|on-request|untrusted] [--effort low|medium|high|xhigh]
         [--mode plan|default] [--name TITLE] [--ephemeral] [--prompt TEXT | --prompt-file FILE | --stdin]
-  resume <threadId> [--cwd DIR] [--model M] [--sandbox ...] [--approval ...] [--mode plan|default] [--claim] [--prompt ...]
-  fork <threadId> [--cwd DIR] [--model M] [--sandbox ...] [--approval ...] [--mode plan|default] [--name TITLE] [--ephemeral] [--prompt ...]
-  send <threadId> [--model M] [--effort ...] [--mode plan|default] (--prompt TEXT | --prompt-file FILE | --stdin)
-  steer <threadId> [--turn-id ID] [--fallback-send] (--prompt TEXT | --prompt-file FILE | --stdin)
+  resume <threadId> [--cwd DIR] [--model M] [--service-tier ID] [--sandbox ...] [--approval ...] [--mode plan|default] [--claim] [--prompt ...]
+  fork <threadId> [--cwd DIR] [--model M] [--service-tier ID] [--sandbox ...] [--approval ...] [--mode plan|default] [--name TITLE] [--ephemeral] [--prompt ...]
+  send <threadId> [--model M] [--effort ...] [--service-tier ID] [--mode plan|default] (--prompt TEXT | --prompt-file FILE | --stdin)
+  steer <threadId> [--turn-id ID] [--fallback-send [--service-tier ID]] (--prompt TEXT | --prompt-file FILE | --stdin)
   interrupt <threadId> [--turn-id ID]     Request interruption of active turn
   respond <reqId> --decision accept|acceptForSession|decline|cancel [--scope turn|session]
           [--reason TEXT] [--permissions JSON] | --answer TEXT | --answers JSON
-  wait <threadId> [--after CURSOR] [--timeout SEC (0=unlimited, default 0; or >=3600)] [--events critical|milestone|all] [--force] [--no-ack]
+  wait <threadId> [--after CURSOR] [--timeout SEC (0=unlimited, default 0)] [--stall-timeout SEC (0=disabled)] [--events critical|milestone|all] [--force] [--no-ack]
   inbox [threadId] [--limit N] [--no-ack] Read unread Codex notifications & live blocking requests for this conversation
   inbox ack <batchId>                     Explicitly acknowledge a leased inbox/wait batch
   status [threadId]                       Snapshot active thread(s) without blocking
   history <threadId> [--limit N]          Read compact recent turns from Codex thread
-  stop                                    Stop local bridge daemon`);
+  stop                                    Stop local bridge daemon
+
+  --service-tier ID persists for subsequent turns (default selects standard speed).
+  Supported by start, resume, fork, send, and steer with --fallback-send.`);
 }
 
 async function main() {
@@ -431,13 +475,19 @@ async function main() {
   }
 
   validateFlags(cmd, flags);
+  const serviceTier = flags["service-tier"];
+  if (serviceTier !== undefined) {
+    if (!isValidServiceTierString(serviceTier, { allowEmpty: false })) throw new Error("Invalid --service-tier value.");
+    if (cmd === "steer" && !flags["fallback-send"]) throw new Error("--service-tier requires --fallback-send with steer.");
+  }
 
   // Pre-validate arguments BEFORE spawning daemon
   let prompt;
   let parsedAnswers;
   let parsedPermissions;
   let limit;
-  let timeoutSec;
+  let explicitTimeoutSec;
+  let explicitStallSec;
 
   if (flags.mode !== undefined && flags.mode !== "plan" && flags.mode !== "default") {
     throw new Error(`Invalid --mode "${flags.mode}" (expected "plan" or "default")`);
@@ -445,12 +495,23 @@ async function main() {
   if (cmd === "models" || cmd === "threads" || cmd === "history" || cmd === "inbox") {
     limit = parseIntFlag("limit", flags.limit, 1, 200);
   }
+  if (cmd === "panel" && !OWNER_CONV_ID) {
+    throw new Error("panel requires ANTIGRAVITY_CONVERSATION_ID");
+  }
   if (cmd === "inbox" && positional[1] === "ack") {
     if (!positional[2]) throw new Error("inbox ack requires <batchId>");
   }
   if (cmd === "wait") {
     if (!positional[1]) throw new Error("wait requires <threadId>");
-    timeoutSec = parseIntFlag("timeout", flags.timeout ?? 0, 0, 86400);
+    if (flags.timeout !== undefined) {
+      explicitTimeoutSec = parseIntFlag("timeout", flags.timeout, 0, 86400);
+    }
+    if (flags["stall-timeout"] !== undefined) {
+      explicitStallSec = parseIntFlag("stall-timeout", flags["stall-timeout"], 0, 86400);
+    }
+    if (explicitTimeoutSec !== undefined && explicitTimeoutSec > 0 && explicitStallSec !== undefined && explicitStallSec > explicitTimeoutSec) {
+      throw new Error(`--stall-timeout (${explicitStallSec}) cannot exceed --timeout (${explicitTimeoutSec})`);
+    }
     if (flags.events && !["milestone", "critical", "all"].includes(flags.events)) {
       throw new Error(`Invalid --events value: "${flags.events}" (expected critical|milestone|all)`);
     }
@@ -548,11 +609,55 @@ async function main() {
     return;
   }
 
+  if (cmd === "panel" && flags["no-spawn"]) {
+    const state = readState();
+    const health = await fetchHealth(state);
+    if (!health) {
+      throw new Error("Bridge daemon is not running");
+    }
+    const result = await api(state, "POST", "/panel/grant", { threadId: positional[1], ownerConversationId: OWNER_CONV_ID });
+    console.log(JSON.stringify(result));
+    return;
+  }
+
+  let managementName;
+  if (managementCommands.has(cmd)) {
+    if (positional.length !== 2 || !threadIdPattern.test(positional[1]) || (flags["op-id"] !== undefined && !threadIdPattern.test(flags["op-id"]))) {
+      throw new Error(`${cmd} requires a valid ${cmd === "reconcile" ? "operation" : "thread"} ID`);
+    }
+    if (cmd === "rename") managementName = validateAndNormalizeSessionName(flags.name);
+    if (cmd === "manage-panel" && !OWNER_CONV_ID) throw new Error("manage-panel requires ANTIGRAVITY_CONVERSATION_ID");
+  }
   const state = await ensureDaemon();
+  if (managementCommands.has(cmd)) {
+    if ((await fetchStrictHealthyDaemon(state)).capabilities?.sessionManagement !== true) {
+      throw Object.assign(new Error("Running Bridge does not support session management"), { details: { code: "SESSION_MANAGEMENT_UNSUPPORTED" } });
+    }
+    const value = positional[1];
+    const route = cmd === "reconcile" ? `/ops/${encodeURIComponent(value)}/reconcile` : cmd === "manage-panel" ? "/panel/manage-grant" : `/${cmd}`;
+    const opId = flags["op-id"] ?? randomUUID();
+    const body = cmd === "reconcile" ? {} : cmd === "manage-panel" ? { threadId: value, ownerConversationId: OWNER_CONV_ID } :
+      { threadId: value, name: managementName, opId };
+    try { console.log(JSON.stringify(await apiStrict(state, "POST", route, body, 30_000), null, 2)); }
+    catch (error) {
+      if (!error.details && cmd !== "manage-panel") error.details = { opId: cmd === "reconcile" ? value : opId, outcome: "unknown" };
+      throw error;
+    }
+    return;
+  }
+  if (serviceTier !== undefined && (await fetchStrictHealthyDaemon(state)).capabilities?.serviceTier !== true) {
+    throw new Error("Running bridge daemon does not support --service-tier. Finish active tasks and run `codex-ctl.mjs stop` to upgrade.");
+  }
 
   if (cmd === "health") {
     const res = await httpRequestJson(state.port, "GET", "/health", { timeoutMs: 5000 });
     console.log(JSON.stringify(res.data, null, 2));
+    return;
+  }
+
+  if (cmd === "panel") {
+    const result = await api(state, "POST", "/panel/grant", { threadId: positional[1], ownerConversationId: OWNER_CONV_ID });
+    console.log(JSON.stringify(result));
     return;
   }
 
@@ -579,6 +684,7 @@ async function main() {
       sandbox: flags.sandbox || "workspace-write",
       approvalPolicy: flags.approval || "on-request",
       effort: flags.effort,
+      serviceTier,
       mode: flags.mode,
       name: flags.name,
       ephemeral: Boolean(flags.ephemeral),
@@ -607,6 +713,7 @@ async function main() {
       sandbox: flags.sandbox,
       approvalPolicy: flags.approval,
       effort: flags.effort,
+      serviceTier,
       mode: flags.mode,
       prompt,
     });
@@ -626,6 +733,7 @@ async function main() {
       sandbox: flags.sandbox,
       approvalPolicy: flags.approval,
       effort: flags.effort,
+      serviceTier,
       mode: flags.mode,
       name: flags.name,
       ephemeral: flags.ephemeral !== undefined ? Boolean(flags.ephemeral) : undefined,
@@ -641,6 +749,7 @@ async function main() {
       threadId: positional[1],
       model: flags.model,
       effort: flags.effort,
+      serviceTier,
       mode: flags.mode,
       cwd: flags.cwd,
       approvalPolicy: flags.approval,
@@ -655,6 +764,7 @@ async function main() {
       ownerConversationId: OWNER_CONV_ID,
       threadId: positional[1],
       expectedTurnId: flags["turn-id"],
+      serviceTier,
       fallbackSend: Boolean(flags["fallback-send"]),
       prompt,
     });
@@ -684,22 +794,43 @@ async function main() {
   }
 
   if (cmd === "wait") {
-    const r = await apiStrict(
-      state,
-      "POST",
-      "/wait",
-      {
-        ownerConversationId: OWNER_CONV_ID,
-        // Always declare batch support on new CLI so `--no-ack` still receives `ackBatchId` for manual `inbox ack`
-        supportsAckBatch: true,
-        threadId: positional[1],
-        after: flags.after ?? 0,
-        timeout: timeoutSec,
-        events: flags.events || "critical",
-        forceWait: Boolean(flags.force),
-      },
-      timeoutSec > 0 ? (timeoutSec + 15) * 1000 : 0
-    );
+    const health = await fetchStrictHealthyDaemon(state);
+    const hasStallWatchdog = health.capabilities?.stallWatchdog === true;
+
+    if (!hasStallWatchdog && explicitStallSec !== undefined) {
+      throw new Error(
+        "Running bridge daemon does not support --stall-timeout. Finish active tasks and run `codex-ctl.mjs stop` to upgrade."
+      );
+    }
+
+    const effectiveTimeoutSec = hasStallWatchdog
+      ? (explicitTimeoutSec ?? 0)
+      : (explicitTimeoutSec ?? 600);
+
+    const reqBody = {
+      ownerConversationId: OWNER_CONV_ID,
+      // Always declare batch support on new CLI so `--no-ack` still receives `ackBatchId` for manual `inbox ack`
+      supportsAckBatch: true,
+      threadId: positional[1],
+      after: flags.after ?? 0,
+      timeout: effectiveTimeoutSec,
+      events: flags.events || "critical",
+      forceWait: Boolean(flags.force),
+    };
+
+    if (hasStallWatchdog) {
+      reqBody.stallTimeout =
+        explicitStallSec !== undefined
+          ? explicitStallSec
+          : (effectiveTimeoutSec > 0 ? Math.min(600, effectiveTimeoutSec) : 0);
+      reqBody.timeoutReceiptMode = flags["no-ack"] ? "manual" : "auto";
+      if (effectiveTimeoutSec === 0 || effectiveTimeoutSec > 1800 || reqBody.stallTimeout > 1800) {
+        reqBody.allowExtendedTimeout = true;
+      }
+    }
+
+    const httpTimeoutMs = effectiveTimeoutSec > 0 ? (effectiveTimeoutSec + 15) * 1000 : 0;
+    const r = await apiStrict(state, "POST", "/wait", reqBody, httpTimeoutMs);
     await writeStdoutComplete(JSON.stringify(r) + "\n");
     if (!flags["no-ack"] && r.ackBatchId) {
       await sendBestEffortAck(state, r.ackBatchId, OWNER_CONV_ID);
@@ -723,6 +854,6 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error(JSON.stringify({ error: err.message || String(err) }));
+  console.error(JSON.stringify({ error: err.message || String(err), ...err.details }));
   process.exit(1);
 });

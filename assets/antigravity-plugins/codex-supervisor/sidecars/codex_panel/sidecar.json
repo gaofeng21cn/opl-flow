@@ -1,0 +1,21 @@
+{
+  "command": "node",
+  "args": ["main.mjs"],
+  "restart_policy": "always",
+  "display_name": "Codex Supervisor",
+  "description": "Local side-pane workspace for supervising OpenAI Codex sessions: Home model/effort sync, 3-level Session Tree, live chat stream, yearly token usage heatmap, and settings.",
+  "has_web_ui": true,
+  "agent_permissions": {
+    "allows_user_interactions": false
+  },
+  "ui_config": {
+    "display_name": "Codex Supervisor",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "Codex Supervisor"
+      }
+    ]
+  }
+}
