@@ -459,6 +459,43 @@ class FleetInventoryTests(unittest.TestCase):
             ],
         )
 
+    def test_specialized_software_reports_live_running_fan_control_processes(self) -> None:
+        definitions = [
+            {
+                "id": "gpu-fan-management",
+                "purpose": "GPU fan and thermal management",
+                "windows_display_name_patterns": ["Fan Control"],
+            }
+        ]
+        active_payload = {
+            "installed": [{"name": "Fan Control", "version": "287"}],
+            "processes": ["explorer", "FanControl", "FanControl.Service", "svchost"],
+        }
+        with mock.patch.object(inventory, "powershell_json", return_value=active_payload):
+            active_res = inventory.specialized_software(definitions, True)
+        self.assertEqual(
+            active_res,
+            [
+                {
+                    "id": "gpu-fan-management",
+                    "purpose": "GPU fan and thermal management",
+                    "name": "Fan Control",
+                    "version": "287",
+                    "running": True,
+                    "running_processes": ["FanControl", "FanControl.Service"],
+                }
+            ],
+        )
+
+        stopped_payload = {
+            "installed": [{"name": "Fan Control", "version": "287"}],
+            "processes": ["explorer", "svchost"],
+        }
+        with mock.patch.object(inventory, "powershell_json", return_value=stopped_payload):
+            stopped_res = inventory.specialized_software(definitions, True)
+        self.assertEqual(stopped_res[0]["running"], False)
+        self.assertEqual(stopped_res[0]["running_processes"], [])
+
     def test_android_emulator_capability_is_reported_without_raw_paths(self) -> None:
         with (
             mock.patch.object(inventory, "powershell_json", return_value={"android_emulator": True}),

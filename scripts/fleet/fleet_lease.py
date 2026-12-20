@@ -1178,6 +1178,7 @@ def select_nodes(
     include_drifted_always_on: bool = True,
     allow_busy: bool = False,
     routes: dict[str, dict[str, Any]] | None = None,
+    now: dt.datetime | None = None,
 ) -> list[dict[str, Any]]:
     selected = []
     route_map = routes or {}
@@ -1210,13 +1211,13 @@ def select_nodes(
         availability_policy = str(policy.get("availability_policy") or "always_on")
         if (
             receipt.get("state") == "CURRENT"
-            and inventory_is_fresh(inventory, max_age_hours)
+            and inventory_is_fresh(inventory, max_age_hours, now=now)
         ):
             selection_status = "online"
         elif (
             availability_policy == "always_on"
             and include_drifted_always_on
-            and inventory_is_fresh(inventory, max_age_hours)
+            and inventory_is_fresh(inventory, max_age_hours, now=now)
         ):
             selection_status = "online_drifted"
         elif availability_policy == "on_demand":

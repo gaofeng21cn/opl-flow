@@ -513,38 +513,95 @@ def software_versions(allowlist: list[str]) -> dict[str, dict[str, Any]]:
     return software
 
 
+DEFAULT_SPECIALIZED_PROCESS_PATTERNS: dict[str, tuple[str, ...]] = {
+    "gpu-fan-management": (
+        "fancontrol",
+        "msiafterburner",
+        "gputweak",
+        "precisionx",
+        "aorus",
+        "gcc",
+        "armourycrate",
+        "l-connect",
+        "icue",
+    ),
+}
+
+
 def specialized_software(definitions: list[dict[str, Any]], is_wsl: bool) -> list[dict[str, Any]]:
     if not is_wsl or not definitions:
         return []
-    installed = powershell_json(
+    raw = powershell_json(
         "$paths=@('HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*',"
         "'HKLM:\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*',"
         "'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*');"
-        "@(Get-ItemProperty $paths -ErrorAction SilentlyContinue | "
+        "$apps=@(Get-ItemProperty $paths -ErrorAction SilentlyContinue | "
         "Where-Object {$_.DisplayName} | ForEach-Object {"
-        "[pscustomobject]@{name=$_.DisplayName;version=$_.DisplayVersion}})|"
-        "ConvertTo-Json -Compress"
+        "[pscustomobject]@{name=$_.DisplayName;version=$_.DisplayVersion}});"
+        "$procs=@(Get-Process -ErrorAction SilentlyContinue | "
+        "Where-Object {$_.ProcessName} | Select-Object -ExpandProperty ProcessName -Unique);"
+        "[pscustomobject]@{installed=$apps;processes=$procs} | ConvertTo-Json -Compress -Depth 4"
     )
-    if isinstance(installed, dict):
-        installed = [installed]
-    installed = installed if isinstance(installed, list) else []
+    processes_reported = False
+    running_procs: list[str] = []
+    if isinstance(raw, dict) and "installed" in raw:
+        installed = raw.get("installed")
+        if isinstance(installed, dict):
+            installed = [installed]
+        installed = installed if isinstance(installed, list) else []
+        raw_procs = raw.get("processes")
+        if isinstance(raw_procs, str):
+            raw_procs = [raw_procs]
+        if isinstance(raw_procs, list):
+            processes_reported = True
+            running_procs = sorted(
+                {clean_text(p, 80) for p in raw_procs if clean_text(p, 80)}
+            )
+    else:
+        installed = [raw] if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+
     found: list[dict[str, Any]] = []
     for definition in definitions:
+        def_id = clean_text(definition.get("id"), 80)
         patterns = [
             str(item).casefold()
             for item in definition.get("windows_display_name_patterns", [])
         ]
+        raw_proc_patterns = definition.get("windows_process_patterns")
+        if isinstance(raw_proc_patterns, list) and raw_proc_patterns:
+            proc_patterns = [str(item).casefold() for item in raw_proc_patterns if str(item).strip()]
+        else:
+            compact_from_names = [
+                re.sub(r"[\s._-]+", "", pat) for pat in patterns if re.sub(r"[\s._-]+", "", pat)
+            ]
+            proc_patterns = list(
+                dict.fromkeys(
+                    [*DEFAULT_SPECIALIZED_PROCESS_PATTERNS.get(def_id, ()), *compact_from_names]
+                )
+            )
+        matched_procs: list[str] = []
+        if processes_reported and proc_patterns:
+            for proc in running_procs:
+                norm_proc = re.sub(r"[\s._-]+", "", proc.casefold())
+                if any(
+                    pat in proc.casefold() or re.sub(r"[\s._-]+", "", pat) in norm_proc
+                    for pat in proc_patterns
+                ):
+                    matched_procs.append(proc)
+
         for app in installed:
             name = clean_text(app.get("name"))
             if name and any(pattern in name.casefold() for pattern in patterns):
-                found.append(
-                    {
-                        "id": clean_text(definition.get("id"), 80),
-                        "purpose": clean_text(definition.get("purpose")),
-                        "name": name,
-                        "version": clean_text(app.get("version")) or None,
-                    }
-                )
+                entry: dict[str, Any] = {
+                    "id": def_id,
+                    "purpose": clean_text(definition.get("purpose")),
+                    "name": name,
+                    "version": clean_text(app.get("version")) or None,
+                }
+                if processes_reported:
+                    entry["running"] = bool(matched_procs)
+                    entry["running_processes"] = matched_procs
+                found.append(entry)
     return found
 
 

@@ -344,6 +344,7 @@ def dispatch_candidates(
     *,
     catalog: dict[str, Any] | None = None,
     node_leases: dict[str, list[dict[str, Any]]] | None = None,
+    now: dt.datetime | None = None,
 ) -> list[dict[str, Any]]:
     if not request["requires_fleet"]:
         return []
@@ -375,6 +376,7 @@ def dispatch_candidates(
         exclusive_node=bool(request.get("exclusive_node", False)),
         exclusive_tags=request.get("exclusive_tags"),
         include_drifted_always_on=False,
+        now=now,
         **lease_kwargs,
     )
     role = request.get("role")
@@ -1098,15 +1100,30 @@ def _doctor_matches_run_requirements(
     min_gpu_memory_gb: int,
     gpu_model: str | None,
     allow_interactive: bool = False,
+    requested_slots: int = 1,
+    exclusive_node: bool = False,
+    exclusive_tags: list[str] | tuple[str, ...] | set[str] = (),
 ) -> tuple[bool, str | None]:
-    policy_avail = doctor.get("availability_policy")
     scheduling = doctor.get("scheduling") or {}
     slot_info = doctor.get("slots")
-    has_slot_capacity = (
-        (int(slot_info.get("free_slots", 0)) > 0 and not bool(slot_info.get("exclusive_locked")))
-        if isinstance(slot_info, dict)
-        else (doctor.get("lease") or {}).get("state", "available") == "available"
-    )
+    req_slots = max(1, int(requested_slots or 1))
+    req_tags = {str(t) for t in (exclusive_tags or ()) if str(t)}
+    if isinstance(slot_info, dict):
+        free_slots = int(slot_info.get("free_slots", 0))
+        used_slots = int(slot_info.get("used_slots", 0))
+        max_slots = int(slot_info.get("max_slots", 1))
+        held_tags = {str(t) for t in (slot_info.get("held_exclusive_tags") or ())}
+        if req_slots > max_slots:
+            return False, "slot-capacity-exceeded"
+        if bool(slot_info.get("exclusive_locked")) or (exclusive_node and used_slots > 0):
+            return False, "active-lease"
+        if req_tags and (req_tags & held_tags):
+            return False, "exclusive-tag-conflict"
+        has_slot_capacity = free_slots >= req_slots
+    else:
+        has_slot_capacity = (doctor.get("lease") or {}).get("state", "available") == "available"
+    if not has_slot_capacity:
+        return False, "slot-capacity-exceeded"
     interactive_fallback = bool(
         allow_interactive
         and doctor.get("approved")
@@ -1244,6 +1261,9 @@ def fleet_run_pool(
     node_id: str | None = None,
     cwd: str | None = None,
     timeout_seconds: int = 900,
+    slots: int | None = None,
+    exclusive_node: bool | None = None,
+    exclusive_tags: Any = None,
     allow_wake: bool = False,
     allow_interactive: bool = False,
     fallback_local: bool = False,
@@ -1256,6 +1276,15 @@ def fleet_run_pool(
         raise FleetError("run requirements are invalid")
     if not 1 <= timeout_seconds <= REMOTE_EXECUTION_TIMEOUT_SECONDS:
         raise FleetError("run timeout is invalid")
+    slotted_explicit = (
+        slots is not None
+        or exclusive_node is not None
+        or (exclusive_tags is not None and str(exclusive_tags).strip() != "")
+    )
+    requested_slots = int(slots) if slots is not None else 1
+    if not 1 <= requested_slots <= 64:
+        raise FleetError("run slots must be between 1 and 64")
+    parsed_exclusive_tags = normalize_exclusive_tags(exclusive_tags)
 
     controller_guard()
     run_id = f"run-{uuid.uuid4().hex[:8]}"
@@ -1293,6 +1322,9 @@ def fleet_run_pool(
         gpu_api=gpu_api,
         min_gpu_memory_gb=min_gpu_memory_gb,
         gpu_model=gpu_model,
+        requested_slots=requested_slots,
+        exclusive_node=bool(exclusive_node),
+        exclusive_tags=parsed_exclusive_tags,
         prefer=prefer_set,
         include_wakeable=allow_wake,
         include_on_demand_stale=True,
@@ -1322,6 +1354,9 @@ def fleet_run_pool(
                 min_gpu_memory_gb=min_gpu_memory_gb,
                 gpu_model=gpu_model,
                 allow_interactive=allow_interactive,
+                requested_slots=requested_slots,
+                exclusive_node=bool(exclusive_node),
+                exclusive_tags=parsed_exclusive_tags,
             )
             if not ok:
                 skipped.append(f"{cid}:{reason}")
@@ -1411,6 +1446,9 @@ def fleet_run_pool(
             min_gpu_memory_gb=min_gpu_memory_gb,
             gpu_model=gpu_model,
             allow_interactive=allow_interactive,
+            requested_slots=requested_slots,
+            exclusive_node=bool(exclusive_node),
+            exclusive_tags=parsed_exclusive_tags,
         )
         if not ok:
             skipped.append(f"{cid}:{reason}")
@@ -1437,22 +1475,34 @@ def fleet_run_pool(
             min_gpu_memory_gb=min_gpu_memory_gb,
             gpu_model=gpu_model,
         )
-        lease = acquire_lease_record(
-            node_id=cid,
-            owner_task=owner_task,
-            owner_thread=owner_task,
-            owner_run=owner_run,
-            role=None,
-            workload_class="job",
-            priority=300,
-            preemptible=False,
-            phase="interruptible",
-            ttl_seconds=max(300, min(86_400, timeout_seconds + 120)),
-            control_revision=control_commit(),
-            admission=admission,
-            dispatch_adapter_name="ssh-session",
-            state_root=state_root,
-        )
+        slot_kwargs: dict[str, Any] = {}
+        if slotted_explicit:
+            slot_kwargs["slots"] = requested_slots
+            if exclusive_node is not None:
+                slot_kwargs["exclusive_node"] = bool(exclusive_node)
+            if parsed_exclusive_tags:
+                slot_kwargs["exclusive_tags"] = parsed_exclusive_tags
+        try:
+            lease = acquire_lease_record(
+                node_id=cid,
+                owner_task=owner_task,
+                owner_thread=owner_task,
+                owner_run=owner_run,
+                role=None,
+                workload_class="job",
+                priority=300,
+                preemptible=False,
+                phase="interruptible",
+                ttl_seconds=max(300, min(86_400, timeout_seconds + 120)),
+                control_revision=control_commit(),
+                admission=admission,
+                dispatch_adapter_name="ssh-session",
+                state_root=state_root,
+                **slot_kwargs,
+            )
+        except FleetError as exc:
+            skipped.append(f"{cid}:lease-conflict:{exc.error_code or 'busy'}")
+            continue
         fleet_telemetry.push_matrix_ingest_best_effort(
             {
                 "event": "start",
