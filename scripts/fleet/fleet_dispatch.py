@@ -344,6 +344,7 @@ def dispatch_candidates(
     *,
     catalog: dict[str, Any] | None = None,
     node_leases: dict[str, list[dict[str, Any]]] | None = None,
+    now: dt.datetime | None = None,
 ) -> list[dict[str, Any]]:
     if not request["requires_fleet"]:
         return []
@@ -375,6 +376,7 @@ def dispatch_candidates(
         exclusive_node=bool(request.get("exclusive_node", False)),
         exclusive_tags=request.get("exclusive_tags"),
         include_drifted_always_on=False,
+        now=now,
         **lease_kwargs,
     )
     role = request.get("role")

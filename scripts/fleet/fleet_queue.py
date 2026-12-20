@@ -360,7 +360,7 @@ def plan_queue(
                 "node_id": item.get("node_id"),
                 "role": item.get("role"),
             }
-            candidates = dispatch_candidates(request, catalog=catalog, node_leases={})
+            candidates = dispatch_candidates(request, catalog=catalog, node_leases={}, now=now_dt)
 
         admissible_choices: list[tuple[tuple[int, int, str], str, int, bool, list[str], dict[str, Any]]] = []
         reject_reasons: list[str] = []

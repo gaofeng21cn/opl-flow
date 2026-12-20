@@ -484,6 +484,7 @@ class FleetAttemptsAndQueueTests(unittest.TestCase):
             min_memory_gb=16,
             max_age_hours=36,
             node_leases=lease_mod.active_node_leases(state_root=self.state_root, now=now),
+            now=now,
         )
         by_id = {c["node_id"]: c for c in selected_mid}
         self.assertEqual(by_id["mini-m5pro"]["score_breakdown"]["slot_headroom"], 40)

@@ -10,8 +10,13 @@ from .fleet_common import FleetError, GPU_APIS, LIVE_ONLY_POLICY_FEATURES, parse
 MAX_FUTURE_CLOCK_SKEW_SECONDS = 300
 
 
-def inventory_is_fresh(inventory: dict[str, Any], max_age_hours: int) -> bool:
-    age = inventory_age_seconds(inventory)
+def inventory_is_fresh(
+    inventory: dict[str, Any],
+    max_age_hours: int,
+    *,
+    now: dt.datetime | None = None,
+) -> bool:
+    age = inventory_age_seconds(inventory, now=now)
     return -MAX_FUTURE_CLOCK_SKEW_SECONDS <= age <= max_age_hours * 3600
 
 def inventory_age_seconds(
