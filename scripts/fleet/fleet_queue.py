@@ -643,6 +643,7 @@ def admit_queue(
                 request,
                 catalog=resolved_catalog,
                 node_leases={},
+                now=now_dt,
             )
 
     admitted_results: list[dict[str, Any]] = []
