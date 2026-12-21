@@ -5077,6 +5077,24 @@ class OplFleetFacadeTests(unittest.TestCase):
             completed.stdout,
         )
 
+    def test_cli_help_bootstraps_venv_under_bare_base_python(self) -> None:
+        base_python = Path(sys.base_prefix) / "bin" / "python3"
+        if not base_python.is_file():
+            self.skipTest("base python3 interpreter unavailable")
+        env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        completed = subprocess.run(
+            [str(base_python), str(SCRIPT), "--help"],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertIn(
+            "OPL Fleet engine backed by one private OPL Instance.",
+            completed.stdout,
+        )
+
     def test_facade_main_help_exits_zero_without_side_effects(self) -> None:
         with contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaises(SystemExit) as raised:

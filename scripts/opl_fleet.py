@@ -53,6 +53,11 @@ def _try_exec_native_cli() -> None:
 
 if __name__ == "__main__":
     _try_exec_native_cli()
+    # Attach the repo .venv / cached uv site-packages before importing fleet_cli (typer).
+    try:
+        import opl_runtime as _opl_runtime  # noqa: F401
+    except ModuleNotFoundError:
+        from scripts import opl_runtime as _opl_runtime  # noqa: F401
     from fleet.fleet_cli import main as _cli_main
 
     try:
