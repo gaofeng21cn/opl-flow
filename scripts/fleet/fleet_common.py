@@ -481,13 +481,23 @@ def configure_instance(
 
 def install_fleet_command() -> Path:
     source = FLEET_ENTRY_SCRIPT
-    destination = Path.home() / ".local/bin/opl-fleet"
-    destination.parent.mkdir(parents=True, exist_ok=True)
+    bin_dir = Path.home() / ".local/bin"
+    destination = bin_dir / "opl-fleet"
+    bin_dir.mkdir(parents=True, exist_ok=True)
     staged = destination.with_name(f".{destination.name}.stage-{os.getpid()}")
     if staged.exists() or staged.is_symlink():
         staged.unlink()
     staged.symlink_to(source)
     staged.replace(destination)
+
+    native_source = FLOW_ROOT / "native/opl-fleet-core/target/release/opl-fleet-core"
+    if native_source.is_file() and os.access(native_source, os.X_OK):
+        native_dest = bin_dir / "opl-fleet-core"
+        native_staged = native_dest.with_name(f".{native_dest.name}.stage-{os.getpid()}")
+        if native_staged.exists() or native_staged.is_symlink():
+            native_staged.unlink()
+        native_staged.symlink_to(native_source)
+        native_staged.replace(native_dest)
     return destination
 
 def write_instance_pointer(instance: Path) -> Path:

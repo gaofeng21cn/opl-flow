@@ -11,6 +11,7 @@ import contextlib
 import datetime as dt
 import hashlib
 import importlib
+import importlib.util
 import json
 import os
 import plistlib
@@ -44,8 +45,9 @@ def _site_packages_dir(venv_root: Path) -> Path | None:
 def _all_third_party_modules_available() -> bool:
     for module_name in _REQUIRED_THIRD_PARTY_MODULES:
         try:
-            __import__(module_name)
-        except (ModuleNotFoundError, ImportError):
+            if importlib.util.find_spec(module_name) is None:
+                return False
+        except (ModuleNotFoundError, ImportError, ValueError):
             return False
     return True
 

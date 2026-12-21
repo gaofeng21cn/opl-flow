@@ -68,6 +68,7 @@ CORE_TEST_MODULES = (
     "tests/test_package_descriptor.py",
     "tests/test_record_browser_gif.py",
     "tests/test_fleet_bridge_provenance.py",
+    "tests/test_opl_fleet_native_core.py",
 )
 
 

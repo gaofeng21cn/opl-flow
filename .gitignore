@@ -6,3 +6,5 @@ __pycache__/
 docs/site/latest/
 tmp/
 decision-dashboard/node_modules/
+native/*/target/
+

@@ -1,0 +1,20 @@
+[package]
+name = "opl-fleet-core"
+version = "0.4.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Native Rust hot-path lease store (show/renew/release/reap) and run_history reader for OPL Flow Fleet controller"
+
+[dependencies]
+libc = "0.2"
+serde_json = "1.0"
+
+[[bin]]
+name = "opl-fleet-core"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

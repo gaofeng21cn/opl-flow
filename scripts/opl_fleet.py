@@ -21,6 +21,47 @@ import sys
 from pathlib import Path
 from typing import Any
 
+
+def _try_exec_native_cli() -> None:
+    if os.environ.get("OPL_FLEET_DISABLE_NATIVE", "").strip().lower() in {"1", "true", "yes"}:
+        return
+    raw = sys.argv[1:]
+    if not raw or "-h" in raw or "--help" in raw:
+        return
+    idx = 0
+    while idx < len(raw) and raw[idx].startswith("-"):
+        flag = raw[idx].split("=", 1)[0]
+        if flag not in {"--instance", "--instance-pointer", "--routes", "--state-root"}:
+            return
+        if "=" not in raw[idx]:
+            idx += 1
+        idx += 1
+    if idx >= len(raw):
+        return
+    cmd = raw[idx]
+    sub = raw[idx + 1] if idx + 1 < len(raw) else ""
+    if not (cmd == "runs" or (cmd == "lease" and sub in {"show", "renew", "release", "reap"})):
+        return
+    flow_root = Path(__file__).resolve().parent.parent
+    for candidate in (
+        flow_root / "native/opl-fleet-core/target/release/opl-fleet-core",
+        Path.home() / ".local/bin/opl-fleet-core",
+    ):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            os.execv(str(candidate), [str(candidate), *raw])
+
+
+if __name__ == "__main__":
+    _try_exec_native_cli()
+    from fleet.fleet_cli import main as _cli_main
+
+    try:
+        raise SystemExit(_cli_main())
+    except Exception as _exc:
+        _ts = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
+        print(f"[{_ts}] opl-fleet failed: {_exc}", file=sys.stderr)
+        raise SystemExit(1)
+
 from fleet_inventory import collect_inventory, validate_inventory
 
 from fleet import (
