@@ -93,7 +93,7 @@ unmarked headings):
 python3 scripts/opl_workflow.py antigravity apply --json
 ```
 
-Apply installs missing `agy-fast` (bundled baseline `0.3.5`, including `dist/benchmark.mjs` and `dist/updater.mjs`) and `codex-supervisor` from the Package, and upgrades older installed bundled plugins in-place while preserving `mcp_config.json`, `rules/AGENTS.local.md`, and `update-state.json` (never downgrading newer versions). `antigravity doctor` reports version drift against the bundled baseline.
+Apply installs missing `agy-fast` (bundled baseline `0.4.0`, including outline cache, failure-first `run_checks` overflow, subagent `SessionStart` isolation, `.gitignore`-aware snapshots, `dist/benchmark.mjs`, and `dist/updater.mjs`) and `codex-supervisor` from the Package, and upgrades older installed bundled plugins in-place while preserving `mcp_config.json`, `rules/AGENTS.local.md`, and `update-state.json` (never downgrading newer versions). `antigravity doctor` reports version drift against the bundled baseline.
 To allow upstream downloads for plugins whose bundled payload is unavailable:
 
 ```bash
