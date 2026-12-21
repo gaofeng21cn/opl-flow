@@ -41,6 +41,11 @@ const SPILL_SCAN_MAX_ENTRIES = 200;
 const SPILL_CONFIG_MAX_BYTES = 64 * 1024;
 const SPILL_DISABLED_VALUES = new Set(["0", "off", "false", "no"]);
 const SPILL_ENABLED_VALUES = new Set(["1", "on", "true", "yes"]);
+const SWARM_RULES_START_MARKER = "<!-- agy-fast:swarm-cli:start -->";
+const SWARM_RULES_END_MARKER = "<!-- agy-fast:swarm-cli:end -->";
+const SWARM_RULES_EXCLUDE_START = "# agy-fast:swarm-cli:start";
+const SWARM_RULES_EXCLUDE_END = "# agy-fast:swarm-cli:end";
+const SWARM_RULES_STATE_FILENAME = "swarm-rules-state.json";
 const STAGING_DIR_RE = /^staging-\d+-\d+$/;
 const DEFAULT_REPO_URL = "https://github.com/INK-Q/agy-fast.git";
 const DEFAULT_CHECK_INTERVAL_HOURS = 4;
@@ -60,7 +65,10 @@ const CONFIG_PREFERENCE_KEYS = [
   "editsFormat",
   "toolLoading",
   "toolProfile",
+  "rulesProfile",
+  "nodePath",
   "spill",
+  "swarmRules",
 ];
 const KNOWN_COMMANDS = new Set([
   "install",
@@ -256,6 +264,480 @@ function parseSpillConfigValue(val) {
   return null;
 }
 
+function parseSwarmRulesFlagValue(raw) {
+  const norm = String(raw ?? "").trim().toLowerCase();
+  if (norm === "on" || norm === "true" || norm === "1" || norm === "yes") return true;
+  if (norm === "off" || norm === "false" || norm === "0" || norm === "no") return false;
+  return null;
+}
+
+function parseSwarmRulesConfigValue(val) {
+  return parseSpillConfigValue(val);
+}
+
+const EPHEMERAL_NODE_PATH_RE = /(?:^|[\\/])fnm_multishells?(?:[_\\/]|$)/i;
+const HOMEBREW_CELLAR_NODE_RE = /^(.*)\/Cellar\/(node(?:@[^/]+)?)\/[^/]+\/bin\/node$/;
+const POSIX_HOOK_TAIL_MARKER = '; [ -n "$N" ] && exec "$N" ';
+const POSIX_HOOK_END_SUFFIX = " || printf '{}'";
+
+function getEnvValueCaseAware(env, key, platform = process.platform) {
+  if (env[key] !== undefined) return env[key];
+  if (platform !== "win32") return undefined;
+  const upper = key.toUpperCase();
+  for (const [k, v] of Object.entries(env)) {
+    if (k.toUpperCase() === upper && v !== undefined) {
+      return v;
+    }
+  }
+  return undefined;
+}
+
+function parseNodePathValue(raw, env = process.env, platform = process.platform) {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith("-") || CONTROL_CHAR_RE.test(trimmed)) {
+    return "";
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower === "auto") return "auto";
+  if (lower === "node" || lower === "bare") return "node";
+  const expanded = expandHomePrefix(trimmed, env, platform);
+  if (!expanded || CONTROL_CHAR_RE.test(expanded) || !path.isAbsolute(expanded)) {
+    return "";
+  }
+  return path.normalize(expanded);
+}
+
+function safeRealpathSync(targetPath) {
+  try {
+    return typeof fsSync.realpathSync.native === "function"
+      ? fsSync.realpathSync.native(targetPath)
+      : fsSync.realpathSync(targetPath);
+  } catch {
+    return null;
+  }
+}
+
+function isExecutableFileSync(filePath, platform = process.platform) {
+  try {
+    const st = fsSync.statSync(filePath);
+    if (!st.isFile()) return false;
+    if (platform !== "win32") {
+      fsSync.accessSync(filePath, fsConstants.X_OK);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isEphemeralNodePath(candidatePath, env = process.env, platform = process.platform) {
+  const normalized = path.resolve(candidatePath);
+  if (EPHEMERAL_NODE_PATH_RE.test(normalized)) {
+    return true;
+  }
+  const cmp = toComparePath(normalized, platform);
+  const tmpRoots = new Set();
+  const envTmp =
+    getEnvValueCaseAware(env, "TMPDIR", platform) ||
+    getEnvValueCaseAware(env, "TEMP", platform);
+  if (envTmp) {
+    tmpRoots.add(toComparePath(envTmp, platform));
+    const realEnvTmp = safeRealpathSync(envTmp);
+    if (realEnvTmp) tmpRoots.add(toComparePath(realEnvTmp, platform));
+  } else {
+    const osTmp = os.tmpdir();
+    if (osTmp) {
+      tmpRoots.add(toComparePath(osTmp, platform));
+      const realTmp = safeRealpathSync(osTmp);
+      if (realTmp) tmpRoots.add(toComparePath(realTmp, platform));
+    }
+  }
+  for (const root of tmpRoots) {
+    const prefix = root.endsWith(path.sep) ? root : `${root}${path.sep}`;
+    if (cmp.startsWith(prefix)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isElectronNodeProcess(env = process.env, platform = process.platform) {
+  const raw = getEnvValueCaseAware(env, "ELECTRON_RUN_AS_NODE", platform)?.trim().toLowerCase();
+  return Boolean(raw && raw !== "0" && raw !== "false");
+}
+
+function probeNodeMajorSync(binPath) {
+  try {
+    const args = ["-p", "process.versions.node"];
+    const baseOpts = {
+      encoding: "utf8",
+      timeout: 3000,
+      windowsHide: true,
+    };
+    const res =
+      process.platform === "win32" && /\.(?:cmd|bat)$/i.test(binPath)
+        ? spawnSync(
+            "cmd.exe",
+            [
+              "/d",
+              "/s",
+              "/c",
+              `"${[binPath, ...args].map((s) => `"${String(s).replace(/"/g, '""')}"`).join(" ")}"`,
+            ],
+            { ...baseOpts, windowsVerbatimArguments: true },
+          )
+        : spawnSync(binPath, args, baseOpts);
+    if (res.error || res.status !== 0) return null;
+    const match = /^v?(\d+)\.\d+\.\d+/.exec((res.stdout || "").trim());
+    if (!match) return null;
+    const major = Number.parseInt(match[1], 10);
+    return Number.isInteger(major) ? major : null;
+  } catch {
+    return null;
+  }
+}
+
+function getRawPathEntriesSync(env = process.env, platform = process.platform) {
+  const rawPath = getEnvValueCaseAware(env, "PATH", platform) || "";
+  const entries = [];
+  for (const raw of rawPath.split(path.delimiter)) {
+    let entry = raw.trim();
+    if (!entry) continue;
+    if (
+      platform === "win32" &&
+      entry.startsWith('"') &&
+      entry.endsWith('"') &&
+      entry.length >= 2
+    ) {
+      entry = entry.slice(1, -1).trim();
+    }
+    entry = expandHomePrefix(entry, env, platform);
+    if (entry && path.isAbsolute(entry)) {
+      entries.push(entry);
+    }
+  }
+  return entries;
+}
+
+function isAgyNodeWrapperPath(candidatePath) {
+  const base = path.basename(candidatePath).toLowerCase();
+  return base === "agy-node" || base === "agy-node.cmd";
+}
+
+function listPosixNvmNodeCandidates(home) {
+  const nvmDir = path.join(home, ".nvm", "versions", "node");
+  try {
+    const dirs = fsSync
+      .readdirSync(nvmDir, { withFileTypes: true })
+      .filter((d) => d.isDirectory() && /^v?\d+\.\d+\.\d+$/.test(d.name))
+      .map((d) => d.name)
+      .sort((a, b) => {
+        const pa = a.replace(/^v/, "").split(".").map(Number);
+        const pb = b.replace(/^v/, "").split(".").map(Number);
+        for (let i = 0; i < 3; i++) {
+          if ((pa[i] ?? 0) !== (pb[i] ?? 0)) return (pb[i] ?? 0) - (pa[i] ?? 0);
+        }
+        return 0;
+      });
+    return dirs.map((d) => path.join(nvmDir, d, "bin", "node"));
+  } catch {
+    return [];
+  }
+}
+
+function getKnownPosixNodePaths(home) {
+  return [
+    "/opt/homebrew/bin/node",
+    "/usr/local/bin/node",
+    "/home/linuxbrew/.linuxbrew/bin/node",
+    "/opt/local/bin/node",
+    "/usr/bin/node",
+    path.join(home, ".nvm", "current", "bin", "node"),
+    path.join(home, ".local", "share", "fnm", "aliases", "default", "bin", "node"),
+    path.join(home, ".local", "bin", "node"),
+    path.join(home, ".volta", "bin", "node"),
+  ];
+}
+
+function getKnownWindowsNodePaths(env, home, platform) {
+  const out = [];
+  const nvmSym = getEnvValueCaseAware(env, "NVM_SYMLINK", platform)?.trim();
+  if (nvmSym) out.push(path.join(nvmSym, "node.exe"));
+  const progFiles = getEnvValueCaseAware(env, "ProgramFiles", platform)?.trim();
+  if (progFiles) out.push(path.join(progFiles, "nodejs", "node.exe"));
+  const progFilesX86 = getEnvValueCaseAware(env, "ProgramFiles(x86)", platform)?.trim();
+  if (progFilesX86) out.push(path.join(progFilesX86, "nodejs", "node.exe"));
+  const localAppData = getEnvValueCaseAware(env, "LOCALAPPDATA", platform)?.trim();
+  if (localAppData) out.push(path.join(localAppData, "Programs", "nodejs", "node.exe"));
+  out.push(path.join(home, "scoop", "apps", "nodejs", "current", "node.exe"));
+  out.push(path.join(home, "scoop", "apps", "nodejs-lts", "current", "node.exe"));
+  return out;
+}
+
+function resolveAutoNodeCommand({
+  env = process.env,
+  platform = process.platform,
+  execPath = process.execPath,
+  existingCommand = null,
+  probeNodeMajor = probeNodeMajorSync,
+} = {}) {
+  const home = getHomeDir(env, platform);
+  const existing =
+    typeof existingCommand === "string" && existingCommand.trim()
+      ? existingCommand.trim()
+      : null;
+
+  if (!isElectronNodeProcess(env, platform) && execPath && path.isAbsolute(execPath)) {
+    const execReal = safeRealpathSync(execPath) ?? path.resolve(execPath);
+    const execRealCmp = toComparePath(execReal, platform);
+
+    const names = platform === "win32" ? ["node.exe"] : ["node"];
+    for (const dir of getRawPathEntriesSync(env, platform)) {
+      for (const name of names) {
+        const cand = path.join(dir, name);
+        if (isEphemeralNodePath(cand, env, platform)) continue;
+        if (!isExecutableFileSync(cand, platform)) continue;
+        const real = safeRealpathSync(cand);
+        if (real && toComparePath(real, platform) === execRealCmp) {
+          return { command: cand, source: "path-symlink" };
+        }
+      }
+    }
+
+    if (platform !== "win32") {
+      const m = HOMEBREW_CELLAR_NODE_RE.exec(execReal.replace(/\\/g, "/"));
+      if (m) {
+        const prefix = m[1];
+        const pkg = m[2];
+        for (const cand of [
+          path.join(prefix, "bin", "node"),
+          path.join(prefix, "opt", pkg, "bin", "node"),
+        ]) {
+          if (!isExecutableFileSync(cand, platform)) continue;
+          const real = safeRealpathSync(cand);
+          if (real && toComparePath(real, platform) === execRealCmp) {
+            return { command: cand, source: "homebrew-prefix" };
+          }
+        }
+      }
+    }
+
+    const knownPaths =
+      platform === "win32"
+        ? getKnownWindowsNodePaths(env, home, platform)
+        : getKnownPosixNodePaths(home);
+    for (const cand of knownPaths) {
+      if (!isExecutableFileSync(cand, platform)) continue;
+      const real = safeRealpathSync(cand);
+      if (real && toComparePath(real, platform) === execRealCmp) {
+        return { command: cand, source: "known-symlink" };
+      }
+    }
+
+    if (
+      existing &&
+      path.isAbsolute(existing) &&
+      !isEphemeralNodePath(existing, env, platform) &&
+      isExecutableFileSync(existing, platform)
+    ) {
+      const existingReal = safeRealpathSync(existing);
+      if (existingReal && toComparePath(existingReal, platform) === execRealCmp) {
+        return { command: existing, source: "existing-command" };
+      }
+    }
+
+    const safeExec = isEphemeralNodePath(execPath, env, platform) ? execReal : execPath;
+    if (isExecutableFileSync(safeExec, platform)) {
+      return { command: safeExec, source: "exec-path" };
+    }
+  }
+
+  const standaloneCandidates = [];
+  if (
+    existing &&
+    path.isAbsolute(existing) &&
+    !isAgyNodeWrapperPath(existing) &&
+    !isEphemeralNodePath(existing, env, platform)
+  ) {
+    standaloneCandidates.push(existing);
+  }
+  const pathNames = platform === "win32" ? ["node.exe"] : ["node"];
+  for (const dir of getRawPathEntriesSync(env, platform)) {
+    for (const name of pathNames) {
+      const cand = path.join(dir, name);
+      if (!isEphemeralNodePath(cand, env, platform)) {
+        standaloneCandidates.push(cand);
+      }
+    }
+  }
+  if (platform === "win32") {
+    standaloneCandidates.push(...getKnownWindowsNodePaths(env, home, platform));
+  } else {
+    standaloneCandidates.push(...getKnownPosixNodePaths(home), ...listPosixNvmNodeCandidates(home));
+  }
+
+  const seen = new Set();
+  for (const cand of standaloneCandidates) {
+    const key = toComparePath(cand, platform);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (!isExecutableFileSync(cand, platform)) continue;
+    const major = probeNodeMajor(cand);
+    if (major !== null && major >= 20) {
+      return { command: cand, source: "electron-fallback-node" };
+    }
+  }
+
+  const agyCandidates = [];
+  const envAgyNode = getEnvValueCaseAware(env, "ANTIGRAVITY_NODE_PATH", platform)?.trim();
+  if (envAgyNode && path.isAbsolute(envAgyNode)) {
+    agyCandidates.push(envAgyNode);
+  }
+  if (platform === "darwin") {
+    agyCandidates.push(
+      path.join(home, "Library", "Application Support", "Antigravity", "bin", "agy-node"),
+    );
+  } else if (platform === "win32") {
+    const appData = getEnvValueCaseAware(env, "APPDATA", platform)?.trim();
+    if (appData) agyCandidates.push(path.join(appData, "Antigravity", "bin", "agy-node.cmd"));
+  } else {
+    agyCandidates.push(path.join(home, ".antigravity", "bin", "agy-node"));
+  }
+  for (const cand of agyCandidates) {
+    if (!isExecutableFileSync(cand, platform)) continue;
+    const major = probeNodeMajor(cand);
+    if (major !== null && major >= 20) {
+      return { command: cand, source: "agy-node" };
+    }
+  }
+
+  return { command: "node", source: "bare-fallback" };
+}
+
+function resolveNodeCommandForPlugin({
+  modeOrPath = "auto",
+  env = process.env,
+  platform = process.platform,
+  execPath = process.execPath,
+  existingCommand = null,
+  probeNodeMajor = probeNodeMajorSync,
+} = {}) {
+  const mode = parseNodePathValue(modeOrPath, env, platform) || "auto";
+  if (mode === "node") {
+    return { command: "node", source: "explicit-bare" };
+  }
+  if (mode !== "auto") {
+    if (isExecutableFileSync(mode, platform)) {
+      const execReal = !isElectronNodeProcess(env, platform) ? safeRealpathSync(execPath) : null;
+      const modeReal = safeRealpathSync(mode);
+      if (
+        execReal &&
+        modeReal &&
+        toComparePath(execReal, platform) === toComparePath(modeReal, platform)
+      ) {
+        return { command: mode, source: "explicit-path" };
+      }
+      const major = probeNodeMajor(mode);
+      if (major !== null && major >= 20) {
+        return { command: mode, source: "explicit-path" };
+      }
+    }
+    const autoRes = resolveAutoNodeCommand({
+      env,
+      platform,
+      execPath,
+      existingCommand,
+      probeNodeMajor,
+    });
+    return { command: autoRes.command, source: "explicit-fallback-auto" };
+  }
+  return resolveAutoNodeCommand({
+    env,
+    platform,
+    execPath,
+    existingCommand,
+    probeNodeMajor,
+  });
+}
+
+function extractSessionStartNodeArgs(command) {
+  if (typeof command !== "string") return null;
+  const trimmed = command.trim();
+  const bareMatch = /^node\s+([\s\S]+)$/.exec(trimmed);
+  if (bareMatch?.[1]) {
+    return bareMatch[1];
+  }
+  const winMatch = /^call\s+"[^"]+"\s+([\s\S]+)$/.exec(trimmed);
+  if (winMatch?.[1]) {
+    return winMatch[1];
+  }
+  const markerIdx = trimmed.indexOf(POSIX_HOOK_TAIL_MARKER);
+  if (markerIdx !== -1 && trimmed.endsWith(POSIX_HOOK_END_SUFFIX)) {
+    const start = markerIdx + POSIX_HOOK_TAIL_MARKER.length;
+    const end = trimmed.length - POSIX_HOOK_END_SUFFIX.length;
+    if (end > start) {
+      return trimmed.slice(start, end);
+    }
+  }
+  return null;
+}
+
+function extractPinnedHookNodePath(command) {
+  if (typeof command !== "string") return null;
+  const trimmed = command.trim();
+  const winMatch = /^call\s+"([^"]+)"\s+/.exec(trimmed);
+  if (winMatch?.[1]) {
+    return winMatch[1];
+  }
+  if (trimmed.startsWith("N='")) {
+    const endQuoteIdx = trimmed.indexOf("'; [ -f \"$N\" ]");
+    if (endQuoteIdx > 3) {
+      return trimmed.slice(3, endQuoteIdx).replace(/'\\''/g, "'");
+    }
+  }
+  return null;
+}
+
+function renderSessionStartHookCommand(nodeArgs, nodeCommand, platform = process.platform) {
+  if (nodeCommand === "node") {
+    return `node ${nodeArgs}`;
+  }
+  if (CONTROL_CHAR_RE.test(nodeCommand)) {
+    throw new Error(`Unsafe control character in Node executable path: ${nodeCommand}`);
+  }
+  if (platform === "win32") {
+    if (nodeCommand.includes('"')) {
+      throw new Error(`Unsafe quote character in Windows Node executable path: ${nodeCommand}`);
+    }
+    return `call "${nodeCommand}" ${nodeArgs}`;
+  }
+  const quoted = `'${escapePosixSingleQuoted(nodeCommand)}'`;
+  return (
+    `N=${quoted}; ` +
+    `[ -f "$N" ] && [ -x "$N" ] || { ` +
+    `N=''; ` +
+    `for c in "$(command -v node 2>/dev/null || true)" /opt/homebrew/bin/node /usr/local/bin/node /home/linuxbrew/.linuxbrew/bin/node /opt/local/bin/node /usr/bin/node "\${HOME:+$HOME/.local/bin/node}" "\${HOME:+$HOME/.volta/bin/node}" "\${HOME:+$HOME/.local/share/fnm/aliases/default/bin/node}" "\${HOME:+$HOME/.nvm/current/bin/node}" "\${ANTIGRAVITY_NODE_PATH:-}" "\${HOME:+$HOME/Library/Application Support/Antigravity/bin/agy-node}"; do ` +
+    `[ -n "$c" ] && [ -f "$c" ] && [ -x "$c" ] && N="$c" && break; ` +
+    `done; :; }; ` +
+    `[ -n "$N" ] && exec "$N" ${nodeArgs}${POSIX_HOOK_END_SUFFIX}`
+  );
+}
+
+function assertValidExplicitNodePath(nodePath) {
+  if (!isExecutableFileSync(nodePath)) {
+    throw new Error(
+      `Invalid value after --node-path '${nodePath}': executable file not found.`,
+    );
+  }
+  const major = probeNodeMajorSync(nodePath);
+  if (major === null || major < 20) {
+    throw new Error(
+      `Invalid value after --node-path '${nodePath}': executable must be Node.js >= 20 (found ${major === null ? "non-Node executable" : `v${major}`}).`,
+    );
+  }
+}
+
 function isOwnedByCurrentUser(st) {
   return process.platform === "win32" || st.uid === process.getuid();
 }
@@ -435,7 +917,10 @@ function resolveEffectiveConfig(cfg = {}, env = process.env) {
   const savedEditsFormat = parseEditsFormat(cfg.editsFormat) || null;
   const savedToolLoading = parseToolLoadingValue(cfg.toolLoading) || null;
   const savedToolProfile = parseToolProfileValue(cfg.toolProfile) || null;
+  const savedRulesProfile = parseRulesProfileValue(cfg.rulesProfile) || null;
+  const savedNodePath = parseNodePathValue(cfg.nodePath, env) || null;
   const savedSpill = parseSpillConfigValue(cfg.spill);
+  const savedSwarmRules = parseSwarmRulesConfigValue(cfg.swarmRules);
 
   const envAutoUpdate = parseAutoUpdateMode(env.AGY_FAST_AUTO_UPDATE);
   const envInterval = parseIntervalHours(env.AGY_FAST_UPDATE_INTERVAL_HOURS, {
@@ -446,8 +931,13 @@ function resolveEffectiveConfig(cfg = {}, env = process.env) {
   const envEditsFormat = parseEditsFormat(env.AGY_FAST_EDITS_FORMAT);
   const envToolLoading = parseToolLoadingValue(env.AGY_FAST_TOOL_LOADING);
   const envToolProfile = parseToolProfileValue(env.AGY_FAST_PROFILE);
+  const envRulesProfile = parseRulesProfileValue(env.AGY_FAST_RULES_PROFILE);
+  const envNodePath = parseNodePathValue(env.AGY_FAST_NODE_PATH, env);
   const rawEnvSpill = typeof env.AGY_FAST_SPILL === "string" ? env.AGY_FAST_SPILL.trim() : "";
   const envSpill = rawEnvSpill ? !SPILL_DISABLED_VALUES.has(rawEnvSpill.toLowerCase()) : null;
+  const rawEnvSwarmRules =
+    typeof env.AGY_FAST_SWARM_RULES === "string" ? env.AGY_FAST_SWARM_RULES.trim() : "";
+  const envSwarmRules = rawEnvSwarmRules ? parseSwarmRulesFlagValue(rawEnvSwarmRules) : null;
 
   const saved = {
     autoUpdate: savedAutoUpdate,
@@ -457,7 +947,10 @@ function resolveEffectiveConfig(cfg = {}, env = process.env) {
     editsFormat: savedEditsFormat,
     toolLoading: savedToolLoading,
     toolProfile: savedToolProfile,
+    rulesProfile: savedRulesProfile,
+    ...(savedNodePath ? { nodePath: savedNodePath } : {}),
     spill: savedSpill,
+    swarmRules: savedSwarmRules,
   };
 
   const effective = {
@@ -468,7 +961,11 @@ function resolveEffectiveConfig(cfg = {}, env = process.env) {
     editsFormat: envEditsFormat || savedEditsFormat || "auto",
     toolLoading: envToolLoading || savedToolLoading || "eager",
     toolProfile: envToolProfile || savedToolProfile || "full",
+    rulesProfile: envRulesProfile || savedRulesProfile || "default",
+    ...(envNodePath || savedNodePath ? { nodePath: envNodePath || savedNodePath } : {}),
     spill: envSpill !== null ? envSpill : savedSpill !== null ? savedSpill : true,
+    swarmRules:
+      envSwarmRules !== null ? envSwarmRules : savedSwarmRules !== null ? savedSwarmRules : false,
   };
 
   const envOverrides = {};
@@ -479,13 +976,22 @@ function resolveEffectiveConfig(cfg = {}, env = process.env) {
   if (envEditsFormat) envOverrides.editsFormat = "AGY_FAST_EDITS_FORMAT";
   if (envToolLoading) envOverrides.toolLoading = "AGY_FAST_TOOL_LOADING";
   if (envToolProfile) envOverrides.toolProfile = "AGY_FAST_PROFILE";
+  if (envRulesProfile) envOverrides.rulesProfile = "AGY_FAST_RULES_PROFILE";
+  if (envNodePath) envOverrides.nodePath = "AGY_FAST_NODE_PATH";
   if (envSpill !== null) envOverrides.spill = "AGY_FAST_SPILL";
+  if (envSwarmRules !== null) envOverrides.swarmRules = "AGY_FAST_SWARM_RULES";
 
   const invalidEnvOverrides = {};
   if (typeof env.AGY_FAST_REPO === "string" && env.AGY_FAST_REPO.trim() && !envRepoUrl) {
     invalidEnvOverrides.repoUrl = {
       envVar: "AGY_FAST_REPO",
       value: env.AGY_FAST_REPO.trim(),
+    };
+  }
+  if (typeof env.AGY_FAST_NODE_PATH === "string" && env.AGY_FAST_NODE_PATH.trim() && !envNodePath) {
+    invalidEnvOverrides.nodePath = {
+      envVar: "AGY_FAST_NODE_PATH",
+      value: env.AGY_FAST_NODE_PATH.trim(),
     };
   }
 
@@ -599,7 +1105,10 @@ function parseArgs(argv) {
   let editsFormat = "";
   let toolLoading = "";
   let toolProfile = "";
+  let rulesProfile = "";
+  let nodePath = "";
   let spill = null;
+  let swarmRules = null;
   let mcpHost = "";
   let mcpToolsRaw = null;
   let schemaCompat = "";
@@ -758,6 +1267,46 @@ function parseArgs(argv) {
         );
       }
       toolProfile = norm;
+    } else if (matchFlag(a, "--rules-profile")) {
+      const { value, nextIdx } = consumeFlagValue(
+        args,
+        i,
+        "--rules-profile",
+        false,
+        "Invalid value after --rules-profile (expected: default | compact)",
+      );
+      i = nextIdx;
+      const norm = parseRulesProfileValue(value);
+      if (!norm) {
+        throw new Error(
+          `Invalid value after --rules-profile '${value}' (expected: default | compact)`,
+        );
+      }
+      rulesProfile = norm;
+    } else if (matchFlag(a, "--node-path")) {
+      const { value, nextIdx } = consumeFlagValue(
+        args,
+        i,
+        "--node-path",
+        false,
+        "Missing value after --node-path (expected: auto | node | /path/to/node)",
+      );
+      i = nextIdx;
+      const trimmed = value.trim();
+      const lower = trimmed.toLowerCase();
+      if (lower === "auto") {
+        nodePath = "auto";
+      } else if (lower === "node" || lower === "bare") {
+        nodePath = "node";
+      } else {
+        if (trimmed.startsWith("-")) {
+          throw new Error(
+            `Invalid value after --node-path '${value}' (expected: auto | node | /path/to/node)`,
+          );
+        }
+        const expanded = expandHomePrefix(trimmed);
+        nodePath = path.resolve(expanded);
+      }
     } else if (matchFlag(a, "--spill")) {
       const { value, nextIdx } = consumeFlagValue(
         args,
@@ -774,6 +1323,22 @@ function parseArgs(argv) {
         );
       }
       spill = parsedSpill;
+    } else if (matchFlag(a, "--swarm-rules")) {
+      const { value, nextIdx } = consumeFlagValue(
+        args,
+        i,
+        "--swarm-rules",
+        false,
+        "Missing value after --swarm-rules (expected: on | off | true | false | 1 | 0)",
+      );
+      i = nextIdx;
+      const parsedSwarmRules = parseSwarmRulesFlagValue(value);
+      if (parsedSwarmRules === null) {
+        throw new Error(
+          `Invalid value after --swarm-rules '${value}' (expected: on | off | true | false | 1 | 0)`,
+        );
+      }
+      swarmRules = parsedSwarmRules;
     } else if (matchFlag(a, "--host")) {
       const { value, nextIdx } = consumeFlagValue(
         args,
@@ -910,7 +1475,10 @@ function parseArgs(argv) {
     editsFormat,
     toolLoading,
     toolProfile,
+    rulesProfile,
+    nodePath,
     spill,
+    swarmRules,
     mcpHost,
     mcpToolsRaw,
     schemaCompat,
@@ -968,6 +1536,7 @@ function validateCommandOptions(opts) {
   if (opts.repoUrl || opts.clearRepoUrl) configMutationFlags.push("--repo");
   if (opts.editsFormat) configMutationFlags.push("--edits-format");
   if (opts.spill !== null) configMutationFlags.push("--spill");
+  if (opts.swarmRules !== null) configMutationFlags.push("--swarm-rules");
 
   if (
     configMutationFlags.length > 0 &&
@@ -993,13 +1562,42 @@ function validateCommandOptions(opts) {
       "--profile is only supported with 'install', 'update', 'config', 'mcp-config', or 'swarm-brief'.",
     );
   }
+  if (
+    opts.rulesProfile &&
+    !["install", "update", "config", "mcp-config"].includes(opts.command)
+  ) {
+    throw new Error(
+      "--rules-profile is only supported with 'install', 'update', 'config', or 'mcp-config'.",
+    );
+  }
+  if (opts.command === "mcp-config" && opts.rulesProfile && !opts.printRules) {
+    throw new Error("--rules-profile with 'mcp-config' requires --rules.");
+  }
+  if (
+    opts.nodePath &&
+    !["install", "update", "config", "mcp-config"].includes(opts.command)
+  ) {
+    throw new Error(
+      "--node-path is only supported with 'install', 'update', 'config', or 'mcp-config'.",
+    );
+  }
   if (opts.toolProfile && opts.mcpToolsRaw !== null) {
     throw new Error("Cannot combine --profile and --tools; specify one or the other.");
   }
-  if (opts.reset && (configMutationFlags.length > 0 || opts.toolLoading || opts.toolProfile)) {
+  if (
+    opts.reset &&
+    (configMutationFlags.length > 0 ||
+      opts.toolLoading ||
+      opts.toolProfile ||
+      opts.rulesProfile ||
+      opts.nodePath)
+  ) {
     throw new Error(
-      "--reset cannot be combined with config modification flags (--auto-update, --interval, --channel, --repo, --edits-format, --tool-loading, --profile, --spill).",
+      "--reset cannot be combined with config modification flags (--auto-update, --interval, --channel, --repo, --edits-format, --tool-loading, --profile, --rules-profile, --node-path, --spill, --swarm-rules).",
     );
+  }
+  if (opts.nodePath && opts.nodePath !== "auto" && opts.nodePath !== "node") {
+    assertValidExplicitNodePath(opts.nodePath);
   }
 
   if (opts.useLink && opts.command !== "install") {
@@ -1066,10 +1664,14 @@ Options (all value flags accept both '--flag value' and '--flag=value'):
   --repo <url|default>          Override git repository URL ('default'/'none'/'clear'/'reset' resets in config; one-shot on update)
   --edits-format auto|array|string
                                 Configure apply_edits.edits schema preference (default auto)
-  --tool-loading eager|lazy     Configure MCP tool loading mode in mcp_config.json (default eager)
+  --tool-loading eager|lazy     Configure MCP tool loading mode in mcp_config.json (default eager; use lazy on Antigravity ACP 1.5.25+)
   --profile full|readonly|minimal
                                 Configure enabled MCP tool preset (default full)
+  --rules-profile default|compact
+                                Configure always-on rules/AGENTS.md preset (default ~7.6 KB; compact ~2.5 KB)
+  --node-path auto|node|<path>  Pin Node.js executable in copied configs (default auto)
   --spill on|off                Save >8.8 KB tool outputs to private spill cache (default on)
+  --swarm-rules on|off          Inject compact Swarm worker CLI rules into workspace GEMINI.md on SessionStart (default off; git-safe via .git/info/exclude, skips tracked GEMINI.md)
   --reset                       (config) Clear persisted preferences in config.json
   --json                        (doctor, status, config) Emit structured JSON output
   --host <target>               (mcp-config) Target JSON format: mcp-only | json | generic | antigravity
@@ -1130,6 +1732,25 @@ function hasCommand(bin, args = ["--version"]) {
     timeout: 3000,
   });
   return !res.error && res.status === 0;
+}
+
+function extractSemverFromLabel(raw) {
+  const m = /(?:^|[^0-9.])v?(\d+\.\d+\.\d+)(?:$|[^0-9.])/.exec(String(raw || "").trim());
+  return m ? m[1] : null;
+}
+
+function probeAgyCli() {
+  const res = spawnCliSync("agy", ["--version"], {
+    encoding: "utf8",
+    timeout: 3000,
+  });
+  if (res.error || res.status !== 0) {
+    return { available: false, version: null };
+  }
+  const combined = [res.stdout, res.stderr]
+    .filter((s) => typeof s === "string" && s.trim())
+    .join("\n");
+  return { available: true, version: extractSemverFromLabel(combined) };
 }
 
 async function pathExists(p) {
@@ -1209,8 +1830,15 @@ async function isDirOnPath(dirPath, pathCompareSet) {
   return pathCompareSet.has(compare);
 }
 
-function getBinShimFileName(baseName) {
-  return process.platform === "win32" ? `${baseName}.cmd` : baseName;
+function getBinShimFileName(baseName, variant = "default") {
+  if (process.platform === "win32") {
+    return variant === "ps1" ? `${baseName}.ps1` : `${baseName}.cmd`;
+  }
+  return baseName;
+}
+
+function getBinShimVariants() {
+  return process.platform === "win32" ? ["cmd", "ps1"] : ["default"];
 }
 
 function escapePosixSingleQuoted(str) {
@@ -1293,6 +1921,159 @@ function renderWindowsCmdShim(targetScriptPath) {
   ].join("\r\n");
 }
 
+function toWindowsPs1StringExpr(str) {
+  const raw = String(str);
+  if (!/[^\x20-\x7e]/.test(raw)) {
+    return `'${raw.replace(/'/g, "''")}'`;
+  }
+  const parts = [];
+  let asciiBuf = "";
+  const flushAscii = () => {
+    if (asciiBuf) {
+      parts.push(`'${asciiBuf.replace(/'/g, "''")}'`);
+      asciiBuf = "";
+    }
+  };
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i);
+    if (code >= 0x20 && code <= 0x7e) {
+      asciiBuf += raw[i];
+    } else {
+      flushAscii();
+      parts.push(`[char]0x${code.toString(16).padStart(4, "0")}`);
+    }
+  }
+  flushAscii();
+  if (parts.length === 0) {
+    return "''";
+  }
+  if (!parts[0].startsWith("'")) {
+    parts.unshift("''");
+  }
+  return `(${parts.join(" + ")})`;
+}
+
+function decodeWindowsPs1StringExpr(expr) {
+  const trimmed = String(expr || "").trim();
+  const singleMatch = /^'((?:[^']|'')*)'$/.exec(trimmed);
+  if (singleMatch) {
+    return singleMatch[1].replace(/''/g, "'");
+  }
+  if (!trimmed.startsWith("(") || !trimmed.endsWith(")")) {
+    return null;
+  }
+  const inner = trimmed.slice(1, -1).trim();
+  const tokenRe = /'((?:[^']|'')*)'|\[char\]0x([0-9a-fA-F]{4})/g;
+  let out = "";
+  let pos = 0;
+  let matchedAny = false;
+  while (pos < inner.length) {
+    while (pos < inner.length && (inner[pos] === " " || inner[pos] === "\t")) pos++;
+    if (matchedAny) {
+      if (inner[pos] !== "+") return null;
+      pos++;
+      while (pos < inner.length && (inner[pos] === " " || inner[pos] === "\t")) pos++;
+    }
+    tokenRe.lastIndex = pos;
+    const m = tokenRe.exec(inner);
+    if (!m || m.index !== pos) return null;
+    matchedAny = true;
+    if (m[1] !== undefined) {
+      out += m[1].replace(/''/g, "'");
+    } else {
+      out += String.fromCharCode(Number.parseInt(m[2], 16));
+    }
+    pos = tokenRe.lastIndex;
+    while (pos < inner.length && (inner[pos] === " " || inner[pos] === "\t")) pos++;
+  }
+  return matchedAny ? out : null;
+}
+
+function isAbsoluteAnyPlatform(p) {
+  const s = String(p || "");
+  return path.isAbsolute(s) || /^[a-zA-Z]:[\\/]/.test(s) || s.startsWith("\\\\");
+}
+
+function renderWindowsPs1Shim(targetScriptPath, nodeExecutable = null) {
+  const raw = String(targetScriptPath);
+  if (/[\r\n\0]/.test(raw)) {
+    throw new Error(`Unsafe character in Windows PowerShell shim target path: ${raw}`);
+  }
+  const rawNode =
+    typeof nodeExecutable === "string" && nodeExecutable.trim() ? nodeExecutable.trim() : null;
+  if (rawNode && /[\r\n\0]/.test(rawNode)) {
+    throw new Error(`Unsafe character in Windows PowerShell shim node path: ${rawNode}`);
+  }
+  const pinNode = Boolean(rawNode && isAbsoluteAnyPlatform(rawNode));
+  const lines = [
+    `# ${BIN_SHIM_MARKER}`,
+    `# agy-fast-target: ${toAsciiJsonString(raw)}`,
+  ];
+  if (pinNode) {
+    lines.push(`$nodeBin = ${toWindowsPs1StringExpr(rawNode)}`);
+    lines.push("if (-not (Test-Path -LiteralPath $nodeBin)) { $nodeBin = 'node' }");
+  } else {
+    lines.push("$nodeBin = 'node'");
+  }
+  lines.push(`$target = ${toWindowsPs1StringExpr(raw)}`);
+  lines.push("if ($MyInvocation.ExpectingInput) {");
+  lines.push("  $OutputEncoding = [System.Text.UTF8Encoding]::new($false)");
+  lines.push("  $input | & $nodeBin $target @args");
+  lines.push("} else {");
+  lines.push("  & $nodeBin $target @args");
+  lines.push("}");
+  lines.push("exit $LASTEXITCODE");
+  lines.push("");
+  return lines.join("\r\n");
+}
+
+function isPowerShellExecutionPolicyPermissive(policy) {
+  const norm = String(policy || "").trim().toLowerCase();
+  return norm === "remotesigned" || norm === "unrestricted" || norm === "bypass";
+}
+
+function probeWindowsPowerShellExecutionPolicy({
+  env = process.env,
+  platform = process.platform,
+} = {}) {
+  const override = String(env.AGY_FAST_BIN_SHIM_PS1 || "").trim().toLowerCase();
+  if (override === "1" || override === "true" || override === "on") {
+    return { allowed: true, policy: "env-override", source: "env" };
+  }
+  if (override === "0" || override === "false" || override === "off") {
+    return { allowed: false, policy: "env-disabled", source: "env" };
+  }
+  if (platform !== "win32") {
+    return { allowed: false, policy: "non-windows", source: "platform" };
+  }
+  const systemRoot = env.SystemRoot || env.WINDIR || "C:\\Windows";
+  const winPs = path.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const psExe = fsSync.existsSync(winPs) ? winPs : "powershell.exe";
+  try {
+    const res = spawnSync(psExe, ["-NoProfile", "-Command", "Get-ExecutionPolicy"], {
+      env,
+      encoding: "utf8",
+      timeout: 3000,
+      windowsHide: true,
+    });
+    if (res.status === 0 && typeof res.stdout === "string") {
+      const policy =
+        res.stdout
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .find(Boolean) || "";
+      return {
+        allowed: isPowerShellExecutionPolicyPermissive(policy),
+        policy: policy || "unknown",
+        source: "probe",
+      };
+    }
+  } catch {
+    // Fail safe: skip .ps1 shim if policy cannot be determined
+  }
+  return { allowed: false, policy: "unknown", source: "probe-error" };
+}
+
 function parseShimWrapper(content) {
   const lines = content.split(/\r?\n/).map((l) => l.trim());
   const hasMarker = lines.some(
@@ -1334,6 +2115,17 @@ function parseShimWrapper(content) {
     if (line.startsWith("exec node '") && line.endsWith("' \"$@\"")) {
       const inner = line.slice("exec node '".length, -"' \"$@\"".length);
       return { hasMarker: true, targetPath: inner.replace(/'\\''/g, "'") };
+    }
+    const psTargetMatch = /^\$target[ \t]*=[ \t]*(.+)$/.exec(line);
+    if (psTargetMatch) {
+      const decoded = decodeWindowsPs1StringExpr(psTargetMatch[1]);
+      if (decoded) {
+        return { hasMarker: true, targetPath: decoded };
+      }
+    }
+    const psInvokeMatch = /^&[ \t]+(?:\$nodeBin|node)[ \t]+'((?:[^']|'')+)'[ \t]+@args$/.exec(line);
+    if (psInvokeMatch) {
+      return { hasMarker: true, targetPath: psInvokeMatch[1].replace(/''/g, "'") };
     }
   }
   return { hasMarker: true, targetPath: null };
@@ -1377,8 +2169,8 @@ async function inspectPluginDirOwnership(pluginRoot) {
   return (await isDirSafe(pluginRoot)) ? "unknown-dir" : "missing";
 }
 
-async function inspectBinShim(binDir, spec) {
-  const fileName = getBinShimFileName(spec.name);
+async function inspectBinShim(binDir, spec, variant = "default") {
+  const fileName = getBinShimFileName(spec.name, variant);
   const shimPath = path.join(binDir, fileName);
   const stat = await lstatSafe(shimPath);
   if (!stat) {
@@ -1651,27 +2443,84 @@ async function installBinShims(resolvedPluginDir, opts) {
   const installed = [];
   const skipped = [];
   const targetPluginCompare = await canonicalizeEntryComparePath(resolvedPluginDir);
-  for (const spec of BIN_SHIM_SPECS) {
-    const targetScriptPath = path.join(resolvedPluginDir, spec.relTarget);
-    const targetStat = await statSafe(targetScriptPath);
-    if (!targetStat?.isFile()) {
-      throw new Error(`Cannot create bin shim '${spec.name}': missing ${targetScriptPath}`);
+  if (process.platform === "win32") {
+    const ps1NodeExecutable = await resolveWindowsPs1NodeExecutable(opts.nodePath);
+    const ps1Policy = probeWindowsPowerShellExecutionPolicy();
+    const eligibleForPs1 = [];
+    for (const spec of BIN_SHIM_SPECS) {
+      const targetScriptPath = path.join(resolvedPluginDir, spec.relTarget);
+      const targetStat = await statSafe(targetScriptPath);
+      if (!targetStat?.isFile()) {
+        throw new Error(`Cannot create bin shim '${spec.name}': missing ${targetScriptPath}`);
+      }
+      const existingCmd = await inspectBinShim(binDir, spec, "cmd");
+      if (existingCmd.status !== "absent" && !existingCmd.owned) {
+        skipped.push(existingCmd);
+        if (!opts.quiet) {
+          console.warn(
+            `Warning: skipped bin shim ${existingCmd.shimPath}: existing file or symlink is not managed by ${PLUGIN_NAME}.`,
+          );
+        }
+        continue;
+      }
+      await writeFileAtomically(existingCmd.shimPath, renderWindowsCmdShim(targetScriptPath));
+      installed.push({ name: existingCmd.fileName, path: existingCmd.shimPath, mode: "cmd" });
+      eligibleForPs1.push({ spec, targetScriptPath });
     }
-    const existing = await inspectBinShim(binDir, spec);
-    if (existing.status !== "absent" && !existing.owned) {
-      skipped.push(existing);
-      if (!opts.quiet) {
-        console.warn(
-          `Warning: skipped bin shim ${existing.shimPath}: existing file or symlink is not managed by ${PLUGIN_NAME}.`,
+    if (ps1Policy.allowed) {
+      for (const { spec, targetScriptPath } of eligibleForPs1) {
+        const existingPs1 = await inspectBinShim(binDir, spec, "ps1");
+        if (existingPs1.status !== "absent" && !existingPs1.owned) {
+          skipped.push(existingPs1);
+          if (!opts.quiet) {
+            console.warn(
+              `Warning: skipped bin shim ${existingPs1.shimPath}: existing file or symlink is not managed by ${PLUGIN_NAME}.`,
+            );
+          }
+          continue;
+        }
+        await writeFileAtomically(
+          existingPs1.shimPath,
+          renderWindowsPs1Shim(targetScriptPath, ps1NodeExecutable),
+        );
+        installed.push({ name: existingPs1.fileName, path: existingPs1.shimPath, mode: "ps1" });
+      }
+    } else if (eligibleForPs1.length > 0) {
+      for (const { spec } of eligibleForPs1) {
+        const existingPs1 = await inspectBinShim(binDir, spec, "ps1");
+        if (existingPs1.status !== "absent" && existingPs1.owned) {
+          try {
+            await fs.unlink(existingPs1.shimPath);
+          } catch (err) {
+            if (err?.code !== "ENOENT") {
+              throw err;
+            }
+          }
+        }
+      }
+      if (!opts.quiet && ps1Policy.source !== "env") {
+        console.log(
+          `Note: skipped PowerShell .ps1 shim(s) because ExecutionPolicy is ${ps1Policy.policy} (run 'Set-ExecutionPolicy RemoteSigned -Scope CurrentUser' and re-run --bin-shim for safe '|'/'&' regex args in PowerShell).`,
         );
       }
-      continue;
     }
-
-    if (process.platform === "win32") {
-      await writeFileAtomically(existing.shimPath, renderWindowsCmdShim(targetScriptPath));
-      installed.push({ name: existing.fileName, path: existing.shimPath, mode: "cmd" });
-    } else {
+  } else {
+    for (const spec of BIN_SHIM_SPECS) {
+      const targetScriptPath = path.join(resolvedPluginDir, spec.relTarget);
+      const targetStat = await statSafe(targetScriptPath);
+      if (!targetStat?.isFile()) {
+        throw new Error(`Cannot create bin shim '${spec.name}': missing ${targetScriptPath}`);
+      }
+      const existing = await inspectBinShim(binDir, spec);
+      if (existing.status !== "absent" && !existing.owned) {
+        skipped.push(existing);
+        if (!opts.quiet) {
+          console.warn(
+            `Warning: skipped bin shim ${existing.shimPath}: existing file or symlink is not managed by ${PLUGIN_NAME}.`,
+          );
+        }
+        continue;
+      }
       if ((targetStat.mode & 0o111) === 0) {
         await fs.chmod(targetScriptPath, 0o755);
       }
@@ -1729,12 +2578,14 @@ async function collectBinShimStatuses(targetDir, binShimDir = "") {
     if (!dirExists && !binShimDir) continue;
     const entries = [];
     if (dirExists) {
-      for (const spec of BIN_SHIM_SPECS) {
-        const info = await inspectBinShim(dir, spec);
-        const pluginCompare = info.pluginDir
-          ? await canonicalizeEntryComparePath(info.pluginDir)
-          : null;
-        entries.push({ ...info, pluginCompare });
+      for (const variant of getBinShimVariants()) {
+        for (const spec of BIN_SHIM_SPECS) {
+          const info = await inspectBinShim(dir, spec, variant);
+          const pluginCompare = info.pluginDir
+            ? await canonicalizeEntryComparePath(info.pluginDir)
+            : null;
+          entries.push({ ...info, pluginCompare });
+        }
       }
     }
     const owned = entries.filter((e) => e.owned);
@@ -1777,11 +2628,13 @@ async function findMatchingBinShims(targetPluginDir, binShimDir = "") {
   const matches = [];
   for (const dir of dirs) {
     if (!(await isDirSafe(dir))) continue;
-    for (const spec of BIN_SHIM_SPECS) {
-      const info = await inspectBinShim(dir, spec);
-      if (!info.owned || !info.pluginDir) continue;
-      if ((await canonicalizeEntryComparePath(info.pluginDir)) === targetCompare) {
-        matches.push({ ...info, binDir: dir });
+    for (const variant of getBinShimVariants()) {
+      for (const spec of BIN_SHIM_SPECS) {
+        const info = await inspectBinShim(dir, spec, variant);
+        if (!info.owned || !info.pluginDir) continue;
+        if ((await canonicalizeEntryComparePath(info.pluginDir)) === targetCompare) {
+          matches.push({ ...info, binDir: dir });
+        }
       }
     }
   }
@@ -1892,15 +2745,29 @@ async function removeTargetPath(targetPath, stat, { quiet = false } = {}) {
   await fs.rm(targetPath, { force: true });
 }
 
-async function verifyMcpServerLive(mcpScriptPath, extraArgs = []) {
+async function verifyMcpServerLive(mcpScriptPath, extraArgs = [], nodeExecutable = process.execPath) {
   const cleanMcpEnv = { ...process.env };
   delete cleanMcpEnv.AGY_FAST_TOOLS;
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [mcpScriptPath, ...extraArgs], {
+    const spawnArgs = [mcpScriptPath, ...extraArgs];
+    const baseSpawnOpts = {
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
       env: cleanMcpEnv,
-    });
+    };
+    const child =
+      process.platform === "win32" && /\.(?:cmd|bat)$/i.test(nodeExecutable)
+        ? spawn(
+            "cmd.exe",
+            [
+              "/d",
+              "/s",
+              "/c",
+              `"${[nodeExecutable, ...spawnArgs].map((s) => `"${String(s).replace(/"/g, '""')}"`).join(" ")}"`,
+            ],
+            { ...baseSpawnOpts, windowsVerbatimArguments: true },
+          )
+        : spawn(nodeExecutable, spawnArgs, baseSpawnOpts);
 
     let stdout = "";
     let stderr = "";
@@ -2112,10 +2979,62 @@ function parseToolLoadingValue(raw) {
   return v === "eager" || v === "lazy" ? v : "";
 }
 
+const COMPACT_RULES_MARKER = "<!-- agy-fast:rules-profile=compact -->";
+
 function parseToolProfileValue(raw) {
   if (typeof raw !== "string") return "";
   const v = raw.trim().toLowerCase();
   return Object.prototype.hasOwnProperty.call(TOOL_PROFILES, v) ? v : "";
+}
+
+function parseRulesProfileValue(raw) {
+  if (typeof raw !== "string") return "";
+  const v = raw.trim().toLowerCase();
+  return v === "default" || v === "compact" ? v : "";
+}
+
+function detectInstalledRulesProfile(content) {
+  if (typeof content === "string" && content.includes(COMPACT_RULES_MARKER)) {
+    return "compact";
+  }
+  return "default";
+}
+
+function renderCompactPluginRules() {
+  return [
+    "# agy-fast Compact Rules",
+    COMPACT_RULES_MARKER,
+    "",
+    "Every extra round-trip replays context and adds ~1.1-1.5s cloud review per MCP/edit/shell call (`read_file` is local, ~7ms, 46 KB/800 lines). Minimize turns, batch work, keep outputs tight.",
+    "",
+    "## 1. Parallelism & Hygiene",
+    "- **Parallelize & reuse snapshot**: Issue independent reads/searches/checks in one turn. Reuse `[agy-fast startup snapshot]` instead of `ls`/`git status`. Merge shell probes into one compound or inline heredoc `run_command` (no write-then-run).",
+    "- **Avoid spills & empty turns**: Print counts/failure summaries (`git status --short && git diff --stat`). Read `Full output saved:` spill paths via ranged `read_file`/`batch_search`. Piggyback `update_steps` on real tool calls (never solo turns) and stop once checks pass.",
+    "",
+    "## 2. `agy-fast` Routing (8800B cap)",
+    'Call `mcp_agy-fast_fast_*` directly with brief `toolSummary` when eager (or `call_mcp_tool` with `ServerName: "agy-fast_fast"` when lazy; never read `mcp/agy-fast_fast/*.json`). Pass abs `cwd`; avoid 2 parallel calls to the same tool:',
+    '- **`batch_search`**: Pack `>=2` text/regex/symbol/related/glob/fuzzy/read-only git queries. Use `files_with_matches`/`count` for broad scans, `type: "symbol"` (`enclosing: true` for defs), `type: "related"` for importers/tests.',
+    '- **`quick_outline` + `read_file`**: Known-small `<=800`-line files (cap `<=3`, no `glob` fan-out) -> parallel whole `read_file`. Unknown/`>800`-line/`>=3` files -> `quick_outline(mode: "skeleton")` or `batch_search` first, then ranged `read_file` (`<=200` pinpoint, `400-800` contiguous; no re-reads). `read_slices` only for `symbols` or `<=120`-line slices.',
+    "- **`apply_edits`**: Pack `>=2` files, `>=2` hunks, or edit + `<=45s` `verify`. **Omit `startLine`/`endLine` on unique targets** (bounds only for duplicates). `bestEffort: true` for `>=3` files; skip in Plan Mode; 1 small edit -> `edit_file`. On nested corruption (`boolean`/`null`/empty `edits`), **do NOT retry**—fall back to `edit_file`/`write_file`.",
+    "- **`run_checks`**: Pack `>=2` independent non-interactive checks (`compact`, `CI=1`, `<=45s`). Single cmds / stdout probes -> `run_command`.",
+    "",
+    "## 3. Images & Subagents",
+    "- **`>150k` / bulk images**: Delegate image audits to a subagent returning text-only findings.",
+    "- **Subagents / Swarm (no MCP/rules)**: In every read/edit/QA brief, pass `agy-fast-mcp --cli <search|outline|slice|edit|check>` (never MCP names alone; `outline --skeleton`/`search` first).",
+    "",
+    "> Personal overrides: `rules/AGENTS.local.md` (`---\\ntrigger: always_on\\n---`, preserved on updates).",
+    "",
+  ].join("\n");
+}
+
+async function resolveEffectiveRulesProfile(explicitOverride = "") {
+  const explicit = parseRulesProfileValue(explicitOverride);
+  if (explicit) return explicit;
+  const fromEnv = parseRulesProfileValue(process.env.AGY_FAST_RULES_PROFILE || "");
+  if (fromEnv) return fromEnv;
+  const cfgPath = path.join(getUpdaterCacheDir(), "config.json");
+  const cfg = (await readJsonSafe(cfgPath)) || {};
+  return parseRulesProfileValue(cfg.rulesProfile) || "default";
 }
 
 async function resolveEffectiveToolLoading(explicitOverride = "") {
@@ -2126,6 +3045,26 @@ async function resolveEffectiveToolLoading(explicitOverride = "") {
   const cfgPath = path.join(getUpdaterCacheDir(), "config.json");
   const cfg = (await readJsonSafe(cfgPath)) || {};
   return parseToolLoadingValue(cfg.toolLoading) || "eager";
+}
+
+async function resolveEffectiveNodePath(explicitOverride = "", env = process.env) {
+  const explicit = parseNodePathValue(explicitOverride, env);
+  if (explicit) return explicit;
+  const fromEnv = parseNodePathValue(env.AGY_FAST_NODE_PATH || "", env);
+  if (fromEnv) return fromEnv;
+  const customCache = typeof env.AGY_FAST_CACHE_DIR === "string" ? env.AGY_FAST_CACHE_DIR.trim() : "";
+  const cfgPath = path.join(customCache ? path.resolve(customCache) : getUpdaterCacheDir(), "config.json");
+  const cfg = (await readJsonSafe(cfgPath)) || {};
+  return parseNodePathValue(cfg.nodePath, env) || "auto";
+}
+
+async function resolveWindowsPs1NodeExecutable(explicitNodePath = "", env = process.env) {
+  const effectiveNodePath = await resolveEffectiveNodePath(explicitNodePath, env);
+  const resolved = resolveNodeCommandForPlugin({
+    modeOrPath: effectiveNodePath,
+    env,
+  }).command;
+  return resolved && resolved !== "node" ? resolved : null;
 }
 
 async function resolveEffectiveToolProfile(explicitOverride = "") {
@@ -2188,13 +3127,29 @@ function sameToolSet(a, b) {
   return sa.length === sb.length && sa.every((v, idx) => v === sb[idx]);
 }
 
-async function applyToolLoadingToCopiedPluginDir(pluginDir, mode, profile = "full") {
+// Config commands can target an arbitrary existing directory. Only rewrite
+// runtime files in a copied install identified by its own plugin manifest.
+async function copiedPluginSkipReason(pluginDir) {
   const dirStat = await lstatSafe(pluginDir);
-  if (!dirStat) return { applied: false, reason: "missing" };
-  if (dirStat.isSymbolicLink()) return { applied: false, reason: "symlink" };
-  if (await pathExists(path.join(pluginDir, ".git"))) {
-    return { applied: false, reason: "git-clone" };
+  if (!dirStat) return "missing";
+  if (dirStat.isSymbolicLink()) return "symlink";
+  if (!dirStat.isDirectory()) return "unmanaged";
+  if (await pathExists(path.join(pluginDir, ".git"))) return "git-clone";
+  const manifest = path.join(pluginDir, "plugin.json");
+  if (!(await lstatSafe(manifest))?.isFile() || (await readJsonSafe(manifest))?.name !== PLUGIN_NAME) {
+    return "unmanaged";
   }
+  return null;
+}
+
+async function applyToolLoadingToCopiedPluginDir(
+  pluginDir,
+  mode,
+  profile = "full",
+  nodeCommand = null,
+) {
+  const reason = await copiedPluginSkipReason(pluginDir);
+  if (reason) return { applied: false, reason };
   const mcpPath = path.join(pluginDir, "mcp_config.json");
   const cfg = await readJsonSafe(mcpPath);
   if (!cfg?.mcpServers?.fast || typeof cfg.mcpServers.fast !== "object") {
@@ -2202,6 +3157,10 @@ async function applyToolLoadingToCopiedPluginDir(pluginDir, mode, profile = "ful
   }
   const effectiveProfile = parseToolProfileValue(profile) || "full";
   const enabledTools = TOOL_PROFILES[effectiveProfile] || EXPECTED_MCP_TOOLS;
+
+  if (typeof nodeCommand === "string" && nodeCommand.trim()) {
+    cfg.mcpServers.fast.command = nodeCommand.trim();
+  }
 
   if (Array.isArray(cfg.mcpServers.fast.args)) {
     const cleanedArgs = [];
@@ -2243,6 +3202,104 @@ async function applyToolLoadingToCopiedPluginDir(pluginDir, mode, profile = "ful
     }
   }
   return { applied: true, reason: null, enabledTools };
+}
+
+async function applyNodeCommandToCopiedHooks(pluginDir, nodeCommand) {
+  if (typeof nodeCommand !== "string" || !nodeCommand.trim()) {
+    return { applied: false, reason: "no-node-command" };
+  }
+  const reason = await copiedPluginSkipReason(pluginDir);
+  if (reason) return { applied: false, reason };
+  const hooksPath = path.join(pluginDir, "hooks.json");
+  const cfg = await readJsonSafe(hooksPath);
+  const sessionStart = cfg?.["agy-fast-snapshot"]?.SessionStart;
+  if (!Array.isArray(sessionStart) || sessionStart.length === 0) {
+    return { applied: false, reason: "invalid-hooks-config" };
+  }
+  let changed = false;
+  for (const entry of sessionStart) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    if (typeof entry.command !== "string") continue;
+    const nodeArgs = extractSessionStartNodeArgs(entry.command);
+    if (!nodeArgs) continue;
+    const nextCmd = renderSessionStartHookCommand(nodeArgs, nodeCommand.trim());
+    if (nextCmd !== entry.command) {
+      entry.command = nextCmd;
+      changed = true;
+    }
+  }
+  if (!changed) {
+    return { applied: true, reason: null };
+  }
+  await writeFileAtomically(hooksPath, `${JSON.stringify(cfg, null, 2)}\n`);
+  return { applied: true, reason: null };
+}
+
+async function applyRulesProfileToCopiedPluginDir(
+  pluginDir,
+  rulesProfile = "default",
+  { defaultSourcePath = null } = {},
+) {
+  const reason = await copiedPluginSkipReason(pluginDir);
+  if (reason) return { applied: false, reason };
+  for (const subdir of ["rules", "scripts"]) {
+    if ((await lstatSafe(path.join(pluginDir, subdir)))?.isSymbolicLink()) {
+      return { applied: false, reason: "symlink" };
+    }
+  }
+  const effectiveProfile = parseRulesProfileValue(rulesProfile) || "default";
+  const rulesPath = path.join(pluginDir, "rules", "AGENTS.md");
+  const backupPath = path.join(pluginDir, "scripts", ".rules-default.md");
+  const sourceBackupPath =
+    defaultSourcePath && path.basename(path.dirname(defaultSourcePath)) === "rules"
+      ? path.join(path.dirname(path.dirname(defaultSourcePath)), "scripts", ".rules-default.md")
+      : null;
+  let currentContent = null;
+  try {
+    currentContent = await fs.readFile(rulesPath, "utf8");
+  } catch {
+    currentContent = null;
+  }
+
+  // Only a fresh copy supplies a paired external source. Config and post-update
+  // passes use the installed release's rules and backup, even from an older CLI.
+  let defaultContent = null;
+  let fromBackup = false;
+  for (const candidate of [defaultSourcePath, sourceBackupPath, rulesPath, backupPath]) {
+    if (!candidate) continue;
+    try {
+      const text = candidate === rulesPath ? currentContent : await fs.readFile(candidate, "utf8");
+      if (text !== null && detectInstalledRulesProfile(text) === "default") {
+        defaultContent = text;
+        fromBackup = candidate === backupPath;
+        break;
+      }
+    } catch {
+      // Try the next candidate.
+    }
+  }
+
+  if (effectiveProfile === "compact") {
+    if (defaultContent !== null && !fromBackup) {
+      await fs.mkdir(path.dirname(backupPath), { recursive: true });
+      await writeFileAtomically(backupPath, defaultContent);
+    }
+    if (detectInstalledRulesProfile(currentContent) !== "compact") {
+      await fs.mkdir(path.dirname(rulesPath), { recursive: true });
+      await writeFileAtomically(rulesPath, renderCompactPluginRules());
+    }
+    return { applied: true, reason: null, profile: "compact" };
+  }
+
+  if (defaultContent !== null) {
+    if (currentContent !== defaultContent) {
+      await fs.mkdir(path.dirname(rulesPath), { recursive: true });
+      await writeFileAtomically(rulesPath, defaultContent);
+    }
+    await fs.rm(backupPath, { force: true }).catch(() => {});
+    return { applied: true, reason: null, profile: "default" };
+  }
+  return { applied: false, reason: "missing-default-source", profile: "default" };
 }
 
 async function snapshotLocalRuleFiles(pluginDir) {
@@ -2693,6 +3750,25 @@ async function syncIsolatedPluginDir(resolvedSrc, primaryGlobalDir, isolated, op
   let mode = shouldCopyIsolated ? "copied" : "symlink";
   let migratedToPrimary = { restored: [], keptExisting: [] };
   let seededFromPrimary = { restored: [], keptExisting: [] };
+  const configureIsolatedCopy = async () => {
+    if (opts.effectiveToolLoading || opts.effectiveToolProfile || opts.effectiveNodeCommand) {
+      await applyToolLoadingToCopiedPluginDir(
+        isolated.pluginDir,
+        opts.effectiveToolLoading || "eager",
+        opts.effectiveToolProfile || "full",
+        opts.effectiveNodeCommand || null,
+      );
+    }
+    if (opts.effectiveNodeCommand) {
+      await applyNodeCommandToCopiedHooks(isolated.pluginDir, opts.effectiveNodeCommand);
+    }
+    if (opts.effectiveRulesProfile) {
+      await applyRulesProfileToCopiedPluginDir(isolated.pluginDir, opts.effectiveRulesProfile, {
+        defaultSourcePath: path.join(resolvedSrc, "rules", "AGENTS.md"),
+      });
+    }
+    await restoreLocalRuleFiles(isolated.pluginDir, preservedIsoLocalRules);
+  };
   try {
     await removeTargetPath(isolated.pluginDir, isoStat, { quiet: opts.quiet });
   } catch (err) {
@@ -2705,14 +3781,7 @@ async function syncIsolatedPluginDir(resolvedSrc, primaryGlobalDir, isolated, op
         }
         throw syncErr;
       }
-      if (opts.effectiveToolLoading || opts.effectiveToolProfile) {
-        await applyToolLoadingToCopiedPluginDir(
-          isolated.pluginDir,
-          opts.effectiveToolLoading || "eager",
-          opts.effectiveToolProfile || "full",
-        );
-      }
-      await restoreLocalRuleFiles(isolated.pluginDir, preservedIsoLocalRules);
+      await configureIsolatedCopy();
       if (primaryLocalRules.length > 0) {
         seededFromPrimary = await restoreLocalRuleFiles(isolated.pluginDir, primaryLocalRules);
       }
@@ -2732,14 +3801,7 @@ async function syncIsolatedPluginDir(resolvedSrc, primaryGlobalDir, isolated, op
   if (mode !== "copied-in-place") {
     if (shouldCopyIsolated) {
       await copyRuntimeFiles(resolvedSrc, isolated.pluginDir);
-      if (opts.effectiveToolLoading || opts.effectiveToolProfile) {
-        await applyToolLoadingToCopiedPluginDir(
-          isolated.pluginDir,
-          opts.effectiveToolLoading || "eager",
-          opts.effectiveToolProfile || "full",
-        );
-      }
-      await restoreLocalRuleFiles(isolated.pluginDir, preservedIsoLocalRules);
+      await configureIsolatedCopy();
       if (primaryLocalRules.length > 0) {
         seededFromPrimary = await restoreLocalRuleFiles(isolated.pluginDir, primaryLocalRules);
       }
@@ -2752,14 +3814,7 @@ async function syncIsolatedPluginDir(resolvedSrc, primaryGlobalDir, isolated, op
         const code = err?.code;
         if (code === "EPERM" || code === "ENOTSUP" || code === "EXDEV") {
           await copyRuntimeFiles(resolvedSrc, isolated.pluginDir);
-          if (opts.effectiveToolLoading || opts.effectiveToolProfile) {
-            await applyToolLoadingToCopiedPluginDir(
-              isolated.pluginDir,
-              opts.effectiveToolLoading || "eager",
-              opts.effectiveToolProfile || "full",
-            );
-          }
-          await restoreLocalRuleFiles(isolated.pluginDir, preservedIsoLocalRules);
+          await configureIsolatedCopy();
           if (!opts.useLink) {
             const { preserved: fallbackPrimaryRules } =
               await snapshotLocalRuleFiles(primaryRealPath);
@@ -3151,6 +4206,7 @@ async function inspectHostContextHygiene(workspaceDir = process.cwd()) {
   for (const surface of [
     { label: "Desktop", dir: path.join(geminiRoot, "antigravity", "mcp") },
     { label: "CLI", dir: path.join(geminiRoot, "antigravity-cli", "mcp") },
+    { label: "ACP", dir: path.join(geminiRoot, "antigravity-acp", "mcp") },
   ]) {
     if (Date.now() >= deadlineMs) break;
     try {
@@ -3417,6 +4473,229 @@ async function inspectSpillCache() {
   return result;
 }
 
+function findMarkedSpanInText(text, startMarker, endMarker) {
+  const start = text.indexOf(startMarker);
+  if (start === -1) return null;
+  const endPos = text.indexOf(endMarker, start + startMarker.length);
+  if (endPos === -1) return null;
+  return { start, end: endPos + endMarker.length };
+}
+
+function stripMarkedBlockInText(existing, startMarker, endMarker) {
+  const span = findMarkedSpanInText(existing, startMarker, endMarker);
+  if (!span) {
+    return { content: existing, removed: false, isEmpty: existing.trim().length === 0 };
+  }
+  const eol = existing.includes("\r\n") ? "\r\n" : "\n";
+  const before = existing.slice(0, span.start).replace(/(?:\r?\n)+$/, "");
+  const after = existing.slice(span.end).replace(/^(?:\r?\n)+/, "");
+  let content = "";
+  if (before && after) {
+    content = `${before}${eol}${eol}${after}`;
+    if (!content.endsWith(eol)) content += eol;
+  } else if (before) {
+    content = `${before}${eol}`;
+  } else if (after) {
+    content = after;
+    if (!content.endsWith(eol)) content += eol;
+  }
+  return { content, removed: true, isEmpty: content.trim().length === 0 };
+}
+
+async function removeManagedGitInfoExcludeEntry(excludePath, entry) {
+  try {
+    const st = await tryLstat(excludePath);
+    if (!st || st.isSymbolicLink() || !st.isFile()) return false;
+    const existing = await fs.readFile(excludePath, "utf8");
+    const span = findMarkedSpanInText(
+      existing,
+      SWARM_RULES_EXCLUDE_START,
+      SWARM_RULES_EXCLUDE_END,
+    );
+    if (!span) return false;
+    const body = existing.slice(
+      span.start + SWARM_RULES_EXCLUDE_START.length,
+      span.end - SWARM_RULES_EXCLUDE_END.length,
+    );
+    const remaining = body
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l && l !== entry);
+    if (remaining.length === 0) {
+      const stripped = stripMarkedBlockInText(
+        existing,
+        SWARM_RULES_EXCLUDE_START,
+        SWARM_RULES_EXCLUDE_END,
+      );
+      if (stripped.removed) {
+        await writeFileAtomically(excludePath, stripped.content);
+        return true;
+      }
+      return false;
+    }
+    const eol = existing.includes("\r\n") ? "\r\n" : "\n";
+    const nextBlock = [
+      SWARM_RULES_EXCLUDE_START,
+      ...remaining,
+      SWARM_RULES_EXCLUDE_END,
+    ].join(eol);
+    const next = `${existing.slice(0, span.start)}${nextBlock}${existing.slice(span.end)}`;
+    if (next !== existing) {
+      await writeFileAtomically(excludePath, next);
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+async function inspectSwarmRulesStatus() {
+  const paths = resolveSpillCachePaths();
+  const rawEnv = process.env.AGY_FAST_SWARM_RULES?.trim() || "";
+  const customCache = process.env.AGY_FAST_CACHE_DIR?.trim() || "";
+  const geminiHome = process.env.GEMINI_HOME?.trim() || "";
+  const result = {
+    enabled: false,
+    source: "default",
+    envValue: null,
+    ...(rawEnv ? { envOverride: "AGY_FAST_SWARM_RULES" } : {}),
+    trackedCount: 0,
+    activeCount: 0,
+    statePath: paths?.cacheDir ? path.join(paths.cacheDir, SWARM_RULES_STATE_FILENAME) : null,
+  };
+
+  const primaryCheck = paths
+    ? await verifySafeCacheDir(paths.cacheDir, paths.strictDirs.slice(0, -1))
+    : { safeDir: null, unsafe: false };
+  const updaterCacheDir = getUpdaterCacheDir();
+  const sameAsPrimary =
+    Boolean(paths?.cacheDir) &&
+    toComparePath(updaterCacheDir) === toComparePath(paths.cacheDir);
+  let updaterCheck = primaryCheck;
+  if (!sameAsPrimary) {
+    const updaterOwnedDirs = customCache
+      ? [updaterCacheDir]
+      : [path.dirname(updaterCacheDir), updaterCacheDir];
+    updaterCheck = await verifySafeCacheDir(updaterCacheDir, updaterOwnedDirs);
+  }
+
+  const parsedEnv = rawEnv ? parseSwarmRulesFlagValue(rawEnv) : null;
+  if (parsedEnv !== null) {
+    result.enabled = parsedEnv;
+    result.source = "env";
+    result.envValue = rawEnv;
+  } else {
+    const primaryCfg = primaryCheck.safeDir
+      ? await readSafeCacheConfigJson(primaryCheck.safeDir)
+      : null;
+    const primaryVal = primaryCfg ? parseSwarmRulesConfigValue(primaryCfg.swarmRules) : null;
+    if (primaryVal !== null) {
+      result.enabled = primaryVal;
+      result.source = "config";
+    } else if (!customCache && geminiHome && updaterCheck.safeDir) {
+      const updaterCfg = await readSafeCacheConfigJson(updaterCheck.safeDir);
+      const updaterVal = updaterCfg ? parseSwarmRulesConfigValue(updaterCfg.swarmRules) : null;
+      if (updaterVal !== null) {
+        result.enabled = updaterVal;
+        result.source = "config";
+      }
+    }
+  }
+
+  if (primaryCheck.safeDir) {
+    const statePath = path.join(primaryCheck.safeDir, SWARM_RULES_STATE_FILENAME);
+    result.statePath = statePath;
+    try {
+      const st = await tryLstat(statePath);
+      if (st && isSafeOwnedEntry(st, "file") && st.size <= SPILL_CONFIG_MAX_BYTES * 4) {
+        const parsed = JSON.parse(await fs.readFile(statePath, "utf8"));
+        const entries = Array.isArray(parsed?.entries) ? parsed.entries : [];
+        result.trackedCount = entries.length;
+        for (const entry of entries) {
+          if (typeof entry?.filePath !== "string") continue;
+          const fst = await tryLstat(entry.filePath);
+          if (fst && !fst.isSymbolicLink() && fst.isFile()) {
+            result.activeCount++;
+          }
+        }
+      }
+    } catch {
+      // Read-only fail-open
+    }
+  }
+
+  return result;
+}
+
+async function cleanupTrackedSwarmRulesFromCache() {
+  const summary = {
+    cleanedFiles: 0,
+    deletedFiles: 0,
+    cleanedExcludes: 0,
+    remainingEntries: 0,
+  };
+  const paths = resolveSpillCachePaths();
+  if (!paths?.cacheDir) return summary;
+  const primaryCheck = await verifySafeCacheDir(paths.cacheDir, paths.strictDirs.slice(0, -1));
+  if (!primaryCheck.safeDir) return summary;
+  const statePath = path.join(primaryCheck.safeDir, SWARM_RULES_STATE_FILENAME);
+  let entries = [];
+  try {
+    const st = await tryLstat(statePath);
+    if (!st || !isSafeOwnedEntry(st, "file") || st.size > SPILL_CONFIG_MAX_BYTES * 4) {
+      return summary;
+    }
+    const parsed = JSON.parse(await fs.readFile(statePath, "utf8"));
+    entries = Array.isArray(parsed?.entries) ? parsed.entries : [];
+  } catch {
+    return summary;
+  }
+
+  const remaining = [];
+  for (const entry of entries) {
+    if (!entry || typeof entry.filePath !== "string") continue;
+    try {
+      const fst = await tryLstat(entry.filePath);
+      if (fst && !fst.isSymbolicLink() && fst.isFile()) {
+        const raw = await fs.readFile(entry.filePath, "utf8");
+        const stripped = stripMarkedBlockInText(
+          raw,
+          SWARM_RULES_START_MARKER,
+          SWARM_RULES_END_MARKER,
+        );
+        if (stripped.removed) {
+          if (entry.createdFile && stripped.isEmpty) {
+            await fs.unlink(entry.filePath);
+            summary.deletedFiles++;
+          } else {
+            await writeFileAtomically(entry.filePath, stripped.content);
+            summary.cleanedFiles++;
+          }
+        }
+      }
+      if (entry.excludePath && entry.excludeEntry) {
+        if (await removeManagedGitInfoExcludeEntry(entry.excludePath, entry.excludeEntry)) {
+          summary.cleanedExcludes++;
+        }
+      }
+    } catch {
+      remaining.push(entry);
+    }
+  }
+
+  summary.remainingEntries = remaining.length;
+  if (remaining.length === 0) {
+    await fs.unlink(statePath).catch(() => {});
+  } else {
+    await writeFileAtomically(
+      statePath,
+      `${JSON.stringify({ version: 1, entries: remaining }, null, 2)}\n`,
+    ).catch(() => {});
+  }
+  return summary;
+}
+
 async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
   const emitJson = Boolean(doctorOpts.json);
   const printText = !quiet && !emitJson;
@@ -3444,7 +4723,8 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
       ? await findBundledRipgrep()
       : null;
   const hasRg = Boolean(explicitRg) || hasPathRg || Boolean(bundledRg);
-  const hasAgy = hasCommand("agy", ["--version"]);
+  const agyProbe = !hasEmptyPathIsolation ? probeAgyCli() : { available: false, version: null };
+  const hasAgy = agyProbe.available;
   const dstLstat = await lstatSafe(targetDir);
 
   const report = {
@@ -3452,6 +4732,7 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
     nodeVersion: nodeVer,
     ripgrep: hasRg,
     agyCli: hasAgy,
+    agyCliVersion: agyProbe.version,
     targetDir,
     installed: Boolean(dstLstat),
     brokenSymlink: false,
@@ -3460,17 +4741,20 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
     mcpError: null,
     hookError: null,
     version: null,
+    nodeCommand: null,
     mcpTools: [],
     hookLatencyMs: null,
     hookBytes: null,
     toolLoading: null,
     toolProfile: null,
+    rulesProfile: null,
     hostCompat: null,
     updater: null,
     agyValidated: null,
     isolatedProfiles: [],
     binShims: [],
     spillCache: null,
+    swarmRules: null,
     localStorage: null,
     hostHygiene: null,
     localRules: null,
@@ -3533,6 +4817,12 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
   const mcpPath = path.join(targetDir, "dist", "mcp-server.mjs");
   const hookPath = path.join(targetDir, "dist", "session-start.mjs");
   const installedMcpCfg = await readJsonSafe(path.join(targetDir, "mcp_config.json"));
+  const installedHooksCfg = await readJsonSafe(path.join(targetDir, "hooks.json"));
+  const configuredMcpCommand =
+    typeof installedMcpCfg?.mcpServers?.fast?.command === "string"
+      ? installedMcpCfg.mcpServers.fast.command.trim()
+      : "";
+  const isExplicitMcpNode = Boolean(configuredMcpCommand && configuredMcpCommand !== "node");
   const { configuredTools, mcpServerArgs } = extractConfiguredMcpTools(installedMcpCfg);
   const mcpConfigTools = configuredTools || EXPECTED_MCP_TOOLS;
   const installedProfile = configuredTools ? inferToolProfileFromList(configuredTools) : "full";
@@ -3541,8 +4831,14 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
     const mcpStat = await fs.stat(mcpPath);
     if (!mcpStat.isFile()) {
       report.mcpError = `MCP server entrypoint is not a file: ${mcpPath}`;
+    } else if (isExplicitMcpNode && !(await isExecutableFile(configuredMcpCommand))) {
+      report.mcpError = `Configured MCP Node.js executable not found or not executable: ${configuredMcpCommand}`;
     } else {
-      mcpCheck = await verifyMcpServerLive(mcpPath, mcpServerArgs);
+      mcpCheck = await verifyMcpServerLive(
+        mcpPath,
+        mcpServerArgs,
+        isExplicitMcpNode ? configuredMcpCommand : process.execPath,
+      );
     }
   } catch (err) {
     if (err?.code === "ENOENT" || err?.code === "ENOTDIR") {
@@ -3553,10 +4849,20 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
   }
 
   let hookCheck = { durationMs: null, bytes: 0 };
+  let hookNodeMissing = "";
+  const hookCmd = installedHooksCfg?.["agy-fast-snapshot"]?.SessionStart?.[0]?.command;
+  const pinnedHookNode = typeof hookCmd === "string" ? extractPinnedHookNodePath(hookCmd) : null;
   try {
     const hookStat = await fs.stat(hookPath);
     if (!hookStat.isFile()) {
       report.hookError = `SessionStart hook entrypoint is not a file: ${hookPath}`;
+    } else if (pinnedHookNode && !(await isExecutableFile(pinnedHookNode))) {
+      if (process.platform === "win32") {
+        report.hookError = `Configured SessionStart Node.js executable not found or not executable: ${pinnedHookNode}`;
+      } else {
+        hookNodeMissing = pinnedHookNode;
+        hookCheck = await verifySessionStartLive(hookPath, targetDir);
+      }
     } else {
       hookCheck = await verifySessionStartLive(hookPath, targetDir);
     }
@@ -3607,6 +4913,20 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
   const effectiveEditsFormat = effective.editsFormat;
   const effectiveToolLoading = effective.toolLoading;
   const effectiveToolProfile = effective.toolProfile;
+  const effectiveRulesProfile = effective.rulesProfile;
+  let installedRulesContent = null;
+  try {
+    installedRulesContent = await fs.readFile(path.join(targetDir, "rules", "AGENTS.md"), "utf8");
+  } catch {
+    installedRulesContent = null;
+  }
+  const installedRulesProfile = detectInstalledRulesProfile(installedRulesContent);
+  const installedRulesBytes =
+    installedRulesContent !== null ? Buffer.byteLength(installedRulesContent, "utf8") : 0;
+  const installedRulesTokens =
+    installedRulesContent !== null ? estimateRuleTokens(installedRulesContent) : 0;
+  const rulesProfileMismatch =
+    installedRulesContent !== null && installedRulesProfile !== effectiveRulesProfile;
   const effectiveProfileTools = TOOL_PROFILES[effectiveToolProfile] || EXPECTED_MCP_TOOLS;
   const installedToolsMap =
     installedMcpCfg?.mcpServers?.fast?.tools &&
@@ -3644,6 +4964,34 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
       )
     : [];
 
+  const geminiRootDir = process.env.GEMINI_HOME?.trim()
+    ? path.resolve(expandHomePath(process.env.GEMINI_HOME.trim()))
+    : path.join(getHomeDir(), ".gemini");
+  const hasAcpSurface =
+    isolatedProfiles.some(
+      (iso) => /acp/i.test(iso.label) || /antigravity-acp/i.test(iso.pluginDir),
+    ) ||
+    /antigravity-acp$/i.test(
+      (process.env.ANTIGRAVITY_APP_DATA_DIR || "").trim().replace(/[\\/]+$/, ""),
+    ) ||
+    /\bacp\b|antigravity[-_\s]?acp/i.test(hostEnvLabel) ||
+    Boolean(
+      doctorOpts.checkIsolated &&
+        (await isDirSafe(path.join(geminiRootDir, "antigravity-acp"))),
+    );
+  const rawLsVersion = process.env.ANTIGRAVITY_LS_VERSION?.trim() || "";
+  const detectedCliSemver = validHostOverride
+    ? /^(?:cli|acp)/i.test(validHostOverride)
+      ? extractSemverFromLabel(validHostOverride)
+      : null
+    : rawLsVersion && /^(?:antigravity[-_\s]?)?(?:cli|acp)/i.test(rawLsVersion)
+      ? extractSemverFromLabel(rawLsVersion)
+      : agyProbe.version;
+  const acpEagerRisk =
+    totalEagerCount > 0 &&
+    hasAcpSurface &&
+    (detectedCliSemver === null || compareSemverSimple(detectedCliSemver, "1.5.25") >= 0);
+
   const availCmp = updaterState.availableVersion
     ? compareSemverSimple(updaterState.availableVersion, installedVersion)
     : null;
@@ -3668,12 +5016,14 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
   );
 
   report.version = installedVersion;
+  report.nodeCommand = configuredMcpCommand || null;
   report.toolLoading = {
     effective: effectiveToolLoading,
     saved: saved.toolLoading,
     eagerCount: eagerToolCount,
     expectedCount: mcpConfigTools.length,
     mismatch: toolLoadingMismatch,
+    acpEagerRisk,
     profile: effectiveToolProfile,
     installedProfile,
     profileMismatch,
@@ -3688,6 +5038,15 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
     configuredTools: [...mcpConfigTools],
     mismatch: profileMismatch,
     ...(envOverrides.toolProfile ? { envOverride: envOverrides.toolProfile } : {}),
+  };
+  report.rulesProfile = {
+    effective: effectiveRulesProfile,
+    saved: saved.rulesProfile,
+    installed: installedRulesProfile,
+    bytes: installedRulesBytes,
+    estimatedTokens: installedRulesTokens,
+    mismatch: rulesProfileMismatch,
+    ...(envOverrides.rulesProfile ? { envOverride: envOverrides.rulesProfile } : {}),
   };
   report.hostCompat = {
     editsFormat: effectiveEditsFormat,
@@ -3716,6 +5075,7 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
   };
   report.isolatedProfiles = isolatedProfiles;
   report.spillCache = await inspectSpillCache();
+  report.swarmRules = await inspectSwarmRulesStatus();
   report.localStorage = doctorOpts.checkStorage
     ? await inspectLocalAntigravityStorage()
     : null;
@@ -3773,6 +5133,37 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
     console.log(`  - Plugin path : ${targetDir}`);
     console.log(`  - Version     : v${installedVersion}`);
     console.log(`  - Node.js     : v${nodeVer} (OK)`);
+    const installerScriptPath = path.join(targetDir, "scripts", "install.mjs");
+    const targetFlag = isNonGlobalTarget ? ` --target "${targetDir}"` : "";
+    if (configuredMcpCommand) {
+      const cmdLabel =
+        configuredMcpCommand === "node"
+          ? 'bare "node" (PATH lookup)'
+          : configuredMcpCommand;
+      console.log(`  - MCP command : ${cmdLabel}`);
+      if (configuredMcpCommand === "node" && (effective.nodePath || "auto") === "auto") {
+        if (installKind === "copied") {
+          console.log(
+            `      Hint: mcp_config.json uses bare "node"; run 'node "${installerScriptPath}" config --node-path auto${targetFlag}' so GUI hosts without shell PATH can launch agy-fast.`,
+          );
+        } else if (
+          process.platform !== "win32" &&
+          !(await isExecutableFile("/usr/bin/node")) &&
+          !(await isExecutableFile("/bin/node"))
+        ) {
+          const autoNode = resolveAutoNodeCommand().command;
+          console.log(
+            `      Note: ${installKind} install uses bare "node" (current runtime: ${autoNode}); GUI hosts without Homebrew/nvm on $PATH may fail unless using a copied install.`,
+          );
+        }
+      }
+    }
+    if (invalidEnvOverrides.nodePath) {
+      const compactBadNode = invalidEnvOverrides.nodePath.value.replace(/\s+/g, " ").slice(0, 80);
+      console.log(
+        `      Warning: AGY_FAST_NODE_PATH="${compactBadNode}" is invalid (expected: auto | node | absolute path).`,
+      );
+    }
     console.log(
       `  - ripgrep (rg): ${
         explicitRg
@@ -3813,8 +5204,6 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
     console.log(
       `  - Tool loading: ${effectiveToolLoading} (${eagerToolCount}/${mcpConfigTools.length} tools eager in mcp_config.json${profileSuffix})${toolLoadingEnvTag}`,
     );
-    const installerScriptPath = path.join(targetDir, "scripts", "install.mjs");
-    const targetFlag = isNonGlobalTarget ? ` --target "${targetDir}"` : "";
     if (toolLoadingMismatch) {
       if (envOverrides.toolLoading) {
         if (installKind === "symlink" || installKind === "git-clone") {
@@ -3833,6 +5222,21 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
       } else {
         console.log(
           `      Hint: run 'node "${installerScriptPath}" config --tool-loading ${effectiveToolLoading}${targetFlag}' to sync mcp_config.json.`,
+        );
+      }
+    }
+    if (acpEagerRisk && !toolLoadingMismatch) {
+      if (installKind === "symlink" || installKind === "git-clone") {
+        console.log(
+          '      Warning: Antigravity ACP (1.5.25+) may fail to load eager MCP tools ("tool ... is not enabled for server agy-fast_fast"); remove the "tools": { ... "eager": true } block in mcp_config.json manually if affected.',
+        );
+      } else if (detectedCliSemver !== null) {
+        console.log(
+          `      Warning: Antigravity ACP (1.5.25+) may fail to load eager MCP tools ("tool ... is not enabled for server agy-fast_fast"); if affected, run 'node "${installerScriptPath}" config --tool-loading lazy${targetFlag}'.`,
+        );
+      } else {
+        console.log(
+          `      Note: Antigravity ACP detected with eager mode; if tools fail to load on agy 1.5.25+, run 'node "${installerScriptPath}" config --tool-loading lazy${targetFlag}'.`,
         );
       }
     }
@@ -3859,8 +5263,28 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
       }
     }
     console.log(
+      `  - Rules       : ${installedRulesProfile} (${formatByteSize(installedRulesBytes)}, ~${installedRulesTokens} est. tokens)${rulesProfileMismatch ? ` [configured: ${effectiveRulesProfile}]` : ""}${envOverrides.rulesProfile ? ` [env: ${envOverrides.rulesProfile}]` : ""}`,
+    );
+    if (rulesProfileMismatch) {
+      if (installKind === "symlink" || installKind === "git-clone") {
+        console.log(
+          `      Hint: rulesProfile='${effectiveRulesProfile}' differs from rules/AGENTS.md (${installKind} install is not rewritten automatically; reinstall as a copied install or use 'mcp-config --rules --rules-profile ${effectiveRulesProfile}').`,
+        );
+      } else {
+        console.log(
+          `      Hint: run 'node "${installerScriptPath}" config --rules-profile ${effectiveRulesProfile}${targetFlag}' to sync rules/AGENTS.md.`,
+        );
+      }
+    }
+    console.log(
       `  - Host compat : editsFormat=${effectiveEditsFormat} (active edits schema: ${mcpCheck.applyEditsSchemaType}; host=${hostEnvLabel})${envOverrides.editsFormat ? ` [env: ${envOverrides.editsFormat}]` : ""}`,
     );
+    const lsSemver = rawLsVersion ? extractSemverFromLabel(rawLsVersion) : null;
+    if (!validHostOverride && lsSemver && agyProbe.version && lsSemver !== agyProbe.version) {
+      console.log(
+        `      Note: host=${hostEnvLabel} comes from ANTIGRAVITY_LS_VERSION, while 'agy --version' reports v${agyProbe.version}.`,
+      );
+    }
     console.log(
       `  - SessionStart: ${
         report.hookError
@@ -3868,6 +5292,11 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
           : `${hookCheck.bytes > 0 ? "OK" : "EMPTY (FAILED)"} (${hookCheck.durationMs}ms, ${hookCheck.bytes} bytes)`
       }`,
     );
+    if (hookNodeMissing) {
+      console.log(
+        `      Hint: SessionStart hooks.json pins missing Node path '${hookNodeMissing}'; run 'node "${installerScriptPath}" config --node-path auto${targetFlag}' to refresh.`,
+      );
+    }
     const sc = report.spillCache;
     if (sc) {
       const spillParts = [];
@@ -3896,6 +5325,18 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
       const spillEnvTag = sc.source === "env" ? " [env: AGY_FAST_SPILL]" : "";
       console.log(
         `  - Spill cache : ${sc.enabled ? "on" : "off"} (${spillParts.join("; ")})${spillEnvTag}`,
+      );
+    }
+    const sr = report.swarmRules;
+    if (sr) {
+      const srEnvTag = sr.source === "env" ? " [env: AGY_FAST_SWARM_RULES]" : "";
+      const srDetail = sr.enabled
+        ? `workspace GEMINI.md via SessionStart; ${sr.activeCount} active workspace(s)`
+        : sr.activeCount > 0
+          ? `${sr.activeCount} workspace GEMINI.md still tracked`
+          : "opt-in via --swarm-rules on";
+      console.log(
+        `  - Swarm rules : ${sr.enabled ? "on" : "off"} (${srDetail})${srEnvTag}`,
       );
     }
 
@@ -4219,7 +5660,26 @@ async function runInstall(opts) {
   await assertSourceFilesPresent(resolvedSrc);
   const effectiveToolLoading = await resolveEffectiveToolLoading(opts.toolLoading);
   const effectiveToolProfile = await resolveEffectiveToolProfile(opts.toolProfile);
-  const installOpts = { ...opts, effectiveToolLoading, effectiveToolProfile };
+  const effectiveRulesProfile = await resolveEffectiveRulesProfile(opts.rulesProfile);
+  const effectiveNodePath = await resolveEffectiveNodePath(opts.nodePath);
+  const prevMcpCfg = !sameDirectory && !opts.useLink
+    ? await readJsonSafe(path.join(resolvedDst, "mcp_config.json"))
+    : null;
+  const existingCommand =
+    typeof prevMcpCfg?.mcpServers?.fast?.command === "string"
+      ? prevMcpCfg.mcpServers.fast.command
+      : null;
+  const resolvedNode = resolveNodeCommandForPlugin({
+    modeOrPath: effectiveNodePath,
+    existingCommand: opts.nodePath ? null : existingCommand,
+  });
+  const installOpts = {
+    ...opts,
+    effectiveToolLoading,
+    effectiveToolProfile,
+    effectiveRulesProfile,
+    effectiveNodeCommand: resolvedNode.command,
+  };
 
   if (sameDirectory) {
     if (!opts.quiet) {
@@ -4286,7 +5746,12 @@ async function runInstall(opts) {
       resolvedDst,
       effectiveToolLoading,
       effectiveToolProfile,
+      resolvedNode.command,
     );
+    await applyNodeCommandToCopiedHooks(resolvedDst, resolvedNode.command);
+    await applyRulesProfileToCopiedPluginDir(resolvedDst, effectiveRulesProfile, {
+      defaultSourcePath: path.join(resolvedSrc, "rules", "AGENTS.md"),
+    });
     const { restored } = await restoreLocalRuleFiles(resolvedDst, preservedLocalRules);
     if (!opts.quiet) {
       console.log(`Installed agy-fast to ${resolvedDst}`);
@@ -4304,6 +5769,11 @@ async function runInstall(opts) {
       if (effectiveToolProfile !== "full") {
         console.log(
           `Applied MCP tool profile: ${effectiveToolProfile} (${activeProfileTools.join(", ")}).`,
+        );
+      }
+      if (effectiveRulesProfile !== "default") {
+        console.log(
+          `Applied rules profile: ${effectiveRulesProfile} (rules/AGENTS.md).`,
         );
       }
       if (restored.length > 0) {
@@ -4352,7 +5822,10 @@ async function runInstall(opts) {
     opts.editsFormat ||
     opts.toolLoading ||
     opts.toolProfile ||
-    opts.spill !== null
+    opts.rulesProfile ||
+    opts.nodePath ||
+    opts.spill !== null ||
+    opts.swarmRules !== null
   ) {
     const patch = {};
     const deleteKeys = [];
@@ -4364,8 +5837,15 @@ async function runInstall(opts) {
     if (opts.editsFormat) patch.editsFormat = opts.editsFormat;
     if (opts.toolLoading) patch.toolLoading = opts.toolLoading;
     if (opts.toolProfile) patch.toolProfile = opts.toolProfile;
+    if (opts.rulesProfile) patch.rulesProfile = opts.rulesProfile;
+    if (opts.nodePath === "auto") deleteKeys.push("nodePath");
+    else if (opts.nodePath) patch.nodePath = opts.nodePath;
     if (opts.spill !== null) patch.spill = opts.spill;
+    if (opts.swarmRules !== null) patch.swarmRules = opts.swarmRules;
     await writeUpdaterConfigFile(patch, { deleteKeys });
+    if (opts.swarmRules === false) {
+      await cleanupTrackedSwarmRulesFromCache();
+    }
   }
 
   let shimInstallRes = null;
@@ -4437,7 +5917,11 @@ async function runConfig(opts) {
     if (opts.editsFormat) patch.editsFormat = opts.editsFormat;
     if (opts.toolLoading) patch.toolLoading = opts.toolLoading;
     if (opts.toolProfile) patch.toolProfile = opts.toolProfile;
+    if (opts.rulesProfile) patch.rulesProfile = opts.rulesProfile;
+    if (opts.nodePath === "auto") deleteKeys.push("nodePath");
+    else if (opts.nodePath) patch.nodePath = opts.nodePath;
     if (opts.spill !== null) patch.spill = opts.spill;
+    if (opts.swarmRules !== null) patch.swarmRules = opts.swarmRules;
 
     if (Object.keys(patch).length > 0 || deleteKeys.length > 0) {
       const res = await writeUpdaterConfigFile(patch, { deleteKeys });
@@ -4452,24 +5936,43 @@ async function runConfig(opts) {
   const resolvedDst = path.resolve(opts.targetDir);
 
   let appliedToolLoadingNote = "";
-  const shouldSyncMcpConfig = Boolean(opts.toolLoading || opts.toolProfile || opts.reset);
+  const shouldSyncMcpConfig = Boolean(
+    opts.toolLoading || opts.toolProfile || opts.nodePath || opts.reset,
+  );
   if (shouldSyncMcpConfig) {
     const targetToolLoading = opts.toolLoading || effective.toolLoading;
     const targetToolProfile = opts.toolProfile || effective.toolProfile;
+    const targetNodePath = opts.nodePath || effective.nodePath || "auto";
+    const existingMcpCfg = await readJsonSafe(path.join(resolvedDst, "mcp_config.json"));
+    const existingCommand =
+      !opts.nodePath && !opts.reset && typeof existingMcpCfg?.mcpServers?.fast?.command === "string"
+        ? existingMcpCfg.mcpServers.fast.command
+        : null;
+    const resolvedNode = resolveNodeCommandForPlugin({
+      modeOrPath: targetNodePath,
+      existingCommand,
+    });
     const applyRes = await applyToolLoadingToCopiedPluginDir(
       resolvedDst,
       targetToolLoading,
       targetToolProfile,
+      resolvedNode.command,
     );
-    const prefDesc = opts.reset
-      ? prevToolProfile || targetToolProfile !== "full"
-        ? `toolLoading='${targetToolLoading}', toolProfile='${targetToolProfile}'`
-        : `toolLoading to '${targetToolLoading}'`
-      : opts.toolLoading && opts.toolProfile
-        ? `toolLoading='${targetToolLoading}', toolProfile='${targetToolProfile}'`
-        : opts.toolProfile
-          ? `toolProfile='${targetToolProfile}'`
-          : `toolLoading='${targetToolLoading}'`;
+    if (applyRes.applied) {
+      await applyNodeCommandToCopiedHooks(resolvedDst, resolvedNode.command);
+    }
+    const hasToolPrefChange = Boolean(opts.toolLoading || opts.toolProfile || opts.reset);
+    const prefDesc = hasToolPrefChange
+      ? opts.reset
+        ? prevToolProfile || targetToolProfile !== "full"
+          ? `toolLoading='${targetToolLoading}', toolProfile='${targetToolProfile}'`
+          : `toolLoading to '${targetToolLoading}'`
+        : opts.toolLoading && opts.toolProfile
+          ? `toolLoading='${targetToolLoading}', toolProfile='${targetToolProfile}'`
+          : opts.toolProfile
+            ? `toolProfile='${targetToolProfile}'`
+            : `toolLoading='${targetToolLoading}'`
+      : `nodePath='${targetNodePath}'`;
     if (applyRes.applied) {
       const isGlobalTarget = !opts.isProject && !opts.isCustomTarget;
       if (isGlobalTarget && !opts.skipAcp) {
@@ -4479,16 +5982,22 @@ async function runConfig(opts) {
             iso.pluginDir,
             targetToolLoading,
             targetToolProfile,
+            resolvedNode.command,
           );
+          await applyNodeCommandToCopiedHooks(iso.pluginDir, resolvedNode.command);
         }
       }
-      const profilePart =
-        opts.toolProfile ||
-        targetToolProfile !== "full" ||
-        (opts.reset && prevToolProfile && prevToolProfile !== "full")
-          ? ` (profile='${targetToolProfile}')`
-          : "";
-      appliedToolLoadingNote = `Applied '${targetToolLoading}' mode${profilePart} to ${path.join(resolvedDst, "mcp_config.json")} (start a new session to take effect).`;
+      if (hasToolPrefChange) {
+        const profilePart =
+          opts.toolProfile ||
+          targetToolProfile !== "full" ||
+          (opts.reset && prevToolProfile && prevToolProfile !== "full")
+            ? ` (profile='${targetToolProfile}')`
+            : "";
+        appliedToolLoadingNote = `Applied '${targetToolLoading}' mode${profilePart} to ${path.join(resolvedDst, "mcp_config.json")} (start a new session to take effect).`;
+      } else {
+        appliedToolLoadingNote = `Applied nodePath='${targetNodePath}' (${resolvedNode.command}) to ${path.join(resolvedDst, "mcp_config.json")} and hooks.json (start a new session to take effect).`;
+      }
     } else if (applyRes.reason === "symlink" || applyRes.reason === "git-clone") {
       appliedToolLoadingNote = opts.reset
         ? `Reset ${prefDesc} in config.json (skipped rewriting ${resolvedDst}/mcp_config.json because it is a ${applyRes.reason}; edit manually or reinstall as a copied install).`
@@ -4497,10 +6006,45 @@ async function runConfig(opts) {
       appliedToolLoadingNote = opts.reset
         ? `Reset ${prefDesc} in config.json (plugin not yet installed at ${resolvedDst}; will apply on next install/update).`
         : `Saved ${prefDesc} in config.json (plugin not yet installed at ${resolvedDst}; will apply on next install/update).`;
+    } else if (applyRes.reason === "unmanaged") {
+      appliedToolLoadingNote = `Skipped rewriting ${resolvedDst}/mcp_config.json because the target has no valid ${PLUGIN_NAME} plugin.json.`;
     } else if (applyRes.reason === "invalid-mcp-config") {
       appliedToolLoadingNote = opts.reset
         ? `Reset ${prefDesc} in config.json (skipped rewriting ${resolvedDst}/mcp_config.json because it is missing or invalid).`
         : `Saved ${prefDesc} in config.json (skipped rewriting ${resolvedDst}/mcp_config.json because it is missing or invalid).`;
+    }
+  }
+
+  let appliedRulesProfileNote = "";
+  if (opts.rulesProfile || opts.reset) {
+    const targetRulesProfile = opts.rulesProfile || effective.rulesProfile;
+    const rulesRes = await applyRulesProfileToCopiedPluginDir(resolvedDst, targetRulesProfile);
+    if (rulesRes.applied) {
+      const isGlobalTarget = !opts.isProject && !opts.isCustomTarget;
+      if (isGlobalTarget && !opts.skipAcp) {
+        const isolatedTargets = await discoverIsolatedPluginDirs(resolvedDst);
+        for (const iso of isolatedTargets) {
+          await applyRulesProfileToCopiedPluginDir(iso.pluginDir, targetRulesProfile);
+        }
+      }
+      appliedRulesProfileNote = `Applied rulesProfile='${targetRulesProfile}' to ${path.join(resolvedDst, "rules", "AGENTS.md")} (start a new session to take effect).`;
+    } else if (rulesRes.reason === "symlink" || rulesRes.reason === "git-clone") {
+      appliedRulesProfileNote = `${opts.reset ? "Reset" : "Saved"} rulesProfile='${targetRulesProfile}' in config.json (skipped rewriting ${resolvedDst}/rules/AGENTS.md because it is a ${rulesRes.reason}; reinstall as a copied install to switch bundled rules).`;
+    } else if (rulesRes.reason === "missing") {
+      appliedRulesProfileNote = `${opts.reset ? "Reset" : "Saved"} rulesProfile='${targetRulesProfile}' in config.json (plugin not yet installed at ${resolvedDst}; will apply on next install/update).`;
+    } else if (rulesRes.reason === "unmanaged") {
+      appliedRulesProfileNote = `${opts.reset ? "Reset" : "Saved"} rulesProfile='${targetRulesProfile}' in config.json (skipped rewriting rules because ${resolvedDst} has no valid ${PLUGIN_NAME} plugin.json).`;
+    } else if (rulesRes.reason === "missing-default-source") {
+      appliedRulesProfileNote = `${opts.reset ? "Reset" : "Saved"} rulesProfile='${targetRulesProfile}' in config.json (could not find default rules backup; run 'install' or 'update --force' to restore default rules/AGENTS.md).`;
+    }
+  }
+
+  let swarmRulesCleanupNote = "";
+  if (opts.swarmRules === false || opts.reset) {
+    const cleaned = await cleanupTrackedSwarmRulesFromCache();
+    const totalFiles = cleaned.cleanedFiles + cleaned.deletedFiles;
+    if (totalFiles > 0 || cleaned.cleanedExcludes > 0) {
+      swarmRulesCleanupNote = `Cleaned Swarm CLI rules from ${totalFiles} workspace GEMINI.md file(s) (${cleaned.deletedFiles} deleted, ${cleaned.cleanedFiles} stripped, ${cleaned.cleanedExcludes} git exclude(s) removed).`;
     }
   }
 
@@ -4527,6 +6071,8 @@ async function runConfig(opts) {
       envOverrides,
       ...(Object.keys(invalidEnvOverrides).length > 0 ? { invalidEnvOverrides } : {}),
       ...(appliedToolLoadingNote ? { appliedToolLoadingNote } : {}),
+      ...(appliedRulesProfileNote ? { appliedRulesProfileNote } : {}),
+      ...(swarmRulesCleanupNote ? { swarmRulesCleanupNote } : {}),
       ...(tagPinNote ? { tagPinNote } : {}),
     };
     process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
@@ -4543,8 +6089,13 @@ async function runConfig(opts) {
     console.log(`  - editsFormat       : ${effective.editsFormat}${envNote("editsFormat")}`);
     console.log(`  - toolLoading       : ${effective.toolLoading}${envNote("toolLoading")}`);
     console.log(`  - toolProfile       : ${effective.toolProfile}${envNote("toolProfile")}`);
+    console.log(`  - rulesProfile      : ${effective.rulesProfile}${envNote("rulesProfile")}`);
+    console.log(`  - nodePath          : ${effective.nodePath || "auto"}${envNote("nodePath")}`);
     console.log(
       `  - spill             : ${effective.spill ? "on (save >8.8 KB tool outputs to private cache)" : "off"}${envNote("spill")}`,
+    );
+    console.log(
+      `  - swarmRules        : ${effective.swarmRules ? "on (inject workspace GEMINI.md via SessionStart)" : "off"}${envNote("swarmRules")}`,
     );
     if (invalidEnvOverrides.repoUrl) {
       const compactBadRepo = invalidEnvOverrides.repoUrl.value.replace(/\s+/g, " ").slice(0, 80);
@@ -4552,11 +6103,23 @@ async function runConfig(opts) {
         `  Warning: AGY_FAST_REPO="${compactBadRepo}" is invalid (updater checks will fail until unset or fixed).`,
       );
     }
+    if (invalidEnvOverrides.nodePath) {
+      const compactBadNode = invalidEnvOverrides.nodePath.value.replace(/\s+/g, " ").slice(0, 80);
+      console.log(
+        `  Warning: AGY_FAST_NODE_PATH="${compactBadNode}" is invalid (expected: auto | node | absolute path).`,
+      );
+    }
     if (opts.reset) {
       console.log("  Reset persisted preferences in config.json.");
     }
     if (appliedToolLoadingNote) {
       console.log(`  ${appliedToolLoadingNote}`);
+    }
+    if (appliedRulesProfileNote) {
+      console.log(`  ${appliedRulesProfileNote}`);
+    }
+    if (swarmRulesCleanupNote) {
+      console.log(`  ${swarmRulesCleanupNote}`);
     }
     if (tagPinNote) {
       console.log(`  ${tagPinNote}`);
@@ -4611,21 +6174,33 @@ async function runUpdate(opts) {
   }
 
   if (
-    opts.autoUpdate ||
-    opts.intervalHours !== null ||
-    opts.editsFormat ||
-    opts.toolLoading ||
-    opts.toolProfile ||
-    opts.spill !== null
+    !opts.checkOnly &&
+    (opts.autoUpdate ||
+      opts.intervalHours !== null ||
+      opts.editsFormat ||
+      opts.toolLoading ||
+      opts.toolProfile ||
+      opts.rulesProfile ||
+      opts.nodePath ||
+      opts.spill !== null ||
+      opts.swarmRules !== null)
   ) {
     const patch = {};
+    const deleteKeys = [];
     if (opts.autoUpdate) patch.autoUpdate = opts.autoUpdate;
     if (opts.intervalHours !== null) patch.checkIntervalHours = opts.intervalHours;
     if (opts.editsFormat) patch.editsFormat = opts.editsFormat;
     if (opts.toolLoading) patch.toolLoading = opts.toolLoading;
     if (opts.toolProfile) patch.toolProfile = opts.toolProfile;
+    if (opts.rulesProfile) patch.rulesProfile = opts.rulesProfile;
+    if (opts.nodePath === "auto") deleteKeys.push("nodePath");
+    else if (opts.nodePath) patch.nodePath = opts.nodePath;
     if (opts.spill !== null) patch.spill = opts.spill;
-    await writeUpdaterConfigFile(patch);
+    if (opts.swarmRules !== null) patch.swarmRules = opts.swarmRules;
+    await writeUpdaterConfigFile(patch, { deleteKeys });
+    if (opts.swarmRules === false) {
+      await cleanupTrackedSwarmRulesFromCache();
+    }
   }
 
   // Prefer the updater paired with this install.mjs so new CLI flags (e.g. --skip-version)
@@ -4741,10 +6316,53 @@ async function runUpdate(opts) {
     if (opts.force) updaterArgs.push("--force");
     parsed = invokeUpdaterJson(updaterPath, updaterArgs);
   }
-  if ((opts.toolLoading || opts.toolProfile) && !opts.checkOnly) {
-    const effectiveMode = await resolveEffectiveToolLoading(opts.toolLoading);
-    const effectiveProfile = await resolveEffectiveToolProfile(opts.toolProfile);
-    await applyToolLoadingToCopiedPluginDir(resolvedDst, effectiveMode, effectiveProfile);
+  const effectiveNodePathForUpdate = await resolveEffectiveNodePath(opts.nodePath);
+  let resolvedUpdateNodeCommand = null;
+  if (!opts.checkOnly && parsed.status !== "error" && !/^skipped-/.test(String(parsed.status || ""))) {
+    const existingMcp = await readJsonSafe(path.join(resolvedDst, "mcp_config.json"));
+    const existingCommand =
+      !opts.nodePath && typeof existingMcp?.mcpServers?.fast?.command === "string"
+        ? existingMcp.mcpServers.fast.command
+        : null;
+    resolvedUpdateNodeCommand = resolveNodeCommandForPlugin({
+      modeOrPath: effectiveNodePathForUpdate,
+      existingCommand,
+    }).command;
+    const existingHooks = await readJsonSafe(path.join(resolvedDst, "hooks.json"));
+    const existingHookCmd = existingHooks?.["agy-fast-snapshot"]?.SessionStart?.[0]?.command;
+    const existingMcpCmd =
+      typeof existingMcp?.mcpServers?.fast?.command === "string"
+        ? existingMcp.mcpServers.fast.command.trim()
+        : "";
+    const existingPinnedHookNode =
+      typeof existingHookCmd === "string" ? extractPinnedHookNodePath(existingHookCmd) : null;
+    const needsAutoNodeHeal =
+      effectiveNodePathForUpdate === "auto" &&
+      resolvedUpdateNodeCommand !== "node" &&
+      (existingMcpCmd === "node" ||
+        (existingMcpCmd !== "" && !isExecutableFileSync(existingMcpCmd)) ||
+        (typeof existingHookCmd === "string" && /^node\s+/.test(existingHookCmd.trim())) ||
+        (existingPinnedHookNode !== null && !isExecutableFileSync(existingPinnedHookNode)));
+    if (
+      opts.toolLoading ||
+      opts.toolProfile ||
+      opts.rulesProfile ||
+      opts.nodePath ||
+      opts.force ||
+      needsAutoNodeHeal
+    ) {
+      const effectiveMode = await resolveEffectiveToolLoading(opts.toolLoading);
+      const effectiveProfile = await resolveEffectiveToolProfile(opts.toolProfile);
+      const effectiveRules = await resolveEffectiveRulesProfile(opts.rulesProfile);
+      await applyToolLoadingToCopiedPluginDir(
+        resolvedDst,
+        effectiveMode,
+        effectiveProfile,
+        resolvedUpdateNodeCommand,
+      );
+      await applyNodeCommandToCopiedHooks(resolvedDst, resolvedUpdateNodeCommand);
+      await applyRulesProfileToCopiedPluginDir(resolvedDst, effectiveRules);
+    }
   }
 
   if (!opts.quiet) {
@@ -4816,6 +6434,10 @@ async function runUpdate(opts) {
       const linkTargetCompare = toComparePath(linkTarget);
       const effectiveToolLoading = await resolveEffectiveToolLoading(opts.toolLoading);
       const effectiveToolProfile = await resolveEffectiveToolProfile(opts.toolProfile);
+      const effectiveRulesProfile = await resolveEffectiveRulesProfile(opts.rulesProfile);
+      const effectiveNodeCommand =
+        resolvedUpdateNodeCommand ||
+        resolveNodeCommandForPlugin({ modeOrPath: effectiveNodePathForUpdate }).command;
       for (const isolated of isolatedTargets) {
         const info = await inspectIsolatedPluginDir(isolated);
         const resolvedLinkTarget =
@@ -4833,17 +6455,27 @@ async function runUpdate(opts) {
           !opts.force &&
           !opts.toolLoading &&
           !opts.toolProfile &&
+          !opts.rulesProfile &&
+          !opts.nodePath &&
           (info.status === "ok" || info.status === "disabled") &&
           info.mode === "copied" &&
           Boolean(parsed.currentVersion) &&
           info.version === parsed.currentVersion;
         if (alreadySyncedCopy) {
           try {
-            const [primaryMcpBuf, isoMcpBuf] = await Promise.all([
-              fs.readFile(path.join(linkTarget, "mcp_config.json")),
-              fs.readFile(path.join(isolated.pluginDir, "mcp_config.json")),
-            ]);
-            alreadySyncedCopy = primaryMcpBuf.equals(isoMcpBuf);
+            const [primaryMcpBuf, isoMcpBuf, primaryHooksBuf, isoHooksBuf, primaryRulesBuf, isoRulesBuf] =
+              await Promise.all([
+                fs.readFile(path.join(linkTarget, "mcp_config.json")),
+                fs.readFile(path.join(isolated.pluginDir, "mcp_config.json")),
+                fs.readFile(path.join(linkTarget, "hooks.json")),
+                fs.readFile(path.join(isolated.pluginDir, "hooks.json")),
+                fs.readFile(path.join(linkTarget, "rules", "AGENTS.md")),
+                fs.readFile(path.join(isolated.pluginDir, "rules", "AGENTS.md")),
+              ]);
+            alreadySyncedCopy =
+              primaryMcpBuf.equals(isoMcpBuf) &&
+              primaryHooksBuf.equals(isoHooksBuf) &&
+              primaryRulesBuf.equals(isoRulesBuf);
           } catch {
             alreadySyncedCopy = false;
           }
@@ -4854,6 +6486,8 @@ async function runUpdate(opts) {
             useLink: false,
             effectiveToolLoading,
             effectiveToolProfile,
+            effectiveRulesProfile,
+            effectiveNodeCommand,
           });
         }
       }
@@ -5007,6 +6641,14 @@ async function runUninstall(opts) {
       }
     }
   }
+
+  const swarmCleanup = await cleanupTrackedSwarmRulesFromCache();
+  const totalCleaned = swarmCleanup.cleanedFiles + swarmCleanup.deletedFiles;
+  if (!opts.quiet && (totalCleaned > 0 || swarmCleanup.cleanedExcludes > 0)) {
+    console.log(
+      `Cleaned Swarm CLI rules from ${totalCleaned} workspace GEMINI.md file(s) (${swarmCleanup.deletedFiles} deleted, ${swarmCleanup.cleanedFiles} stripped, ${swarmCleanup.cleanedExcludes} git exclude(s) removed).`,
+    );
+  }
 }
 
 function parseMcpConfigTools(rawTools) {
@@ -5045,7 +6687,13 @@ async function resolveMcpEntryPosix(opts) {
   return { posix: chosen.split(path.sep).join("/"), exists };
 }
 
-function renderMcpConfigSnippet(host, mcpEntryPosix, opts, selectedTools = null) {
+function renderMcpConfigSnippet(
+  host,
+  mcpEntryPosix,
+  opts,
+  selectedTools = null,
+  nodeCommand = "node",
+) {
   const args = [mcpEntryPosix];
   if (selectedTools !== null) {
     args.push("--tools", selectedTools.join(","));
@@ -5055,7 +6703,7 @@ function renderMcpConfigSnippet(host, mcpEntryPosix, opts, selectedTools = null)
   }
   if (host === "antigravity") {
     const serverCfg = {
-      command: "node",
+      command: nodeCommand,
       args,
     };
     if (opts.toolLoading !== "lazy") {
@@ -5078,7 +6726,7 @@ function renderMcpConfigSnippet(host, mcpEntryPosix, opts, selectedTools = null)
     {
       mcpServers: {
         "agy-fast": {
-          command: "node",
+          command: nodeCommand,
           args,
         },
       },
@@ -5092,12 +6740,72 @@ function escapePosixDoubleQuoted(str) {
   return str.replace(/(["\\$`])/g, "\\$1");
 }
 
-function renderGenericRulesTemplate(selectedTools, mcpEntryPosix) {
+function renderCompactGenericRulesTemplate(selectedTools, mcpEntryPosix) {
+  const enabled = new Set(selectedTools || EXPECTED_MCP_TOOLS);
+  const toolBullets = [];
+  if (enabled.has("batch_search")) {
+    toolBullets.push(
+      '- **Batch search (`batch_search`)**: Pack `>=2` text/regex/symbol/related/glob/fuzzy/read-only git queries into 1 call (start broad scans with `outputMode: "files_with_matches"`/`"count"`, use `type: "symbol"` with `enclosing: true` for definitions, and `type: "related"` for importers/tests).',
+    );
+  }
+  if (enabled.has("quick_outline") || enabled.has("read_slices")) {
+    const sliceHint = enabled.has("read_slices")
+      ? " Use `read_slices` only for targeted `symbols` or `<=120`-line slices."
+      : "";
+    toolBullets.push(
+      `- **Tiered file reading (\`quick_outline\` + native reads)**: For known files \`<=800\` lines (cap \`<=3\`, never blind fan-out after \`glob\`), read in parallel; for unknown-length / \`>800\`-line / \`>=3\` files, run \`quick_outline(mode: "skeleton")\` or search first, then read in \`300-600\`-line chunks (no repeated narrow slices or re-reads).${sliceHint}`,
+    );
+  }
+  if (enabled.has("apply_edits")) {
+    toolBullets.push(
+      "- **Atomic edits (`apply_edits`)**: Pack edits across `>=2` files or multiple hunks in 1 file into 1 call (**omit `startLine`/`endLine` on unique targets**; pass bounds only for duplicates; `bestEffort: true` for `>=3` files; skip in read-only plan modes). Keep single small edits on the native editor.",
+    );
+  }
+  if (enabled.has("run_checks")) {
+    toolBullets.push(
+      '- **Batch checks (`run_checks`)**: Pack `>=2` independent non-interactive checks (tests, builds, lints) into 1 call (default `compact`, `CI=1`, shared 150s budget). Keep single commands or full-stdout probes on the native shell.',
+    );
+  }
+  const cliMap = [
+    ["batch_search", "search"],
+    ["quick_outline", "outline"],
+    ["read_slices", "slice"],
+    ["apply_edits", "edit"],
+    ["run_checks", "check"],
+  ];
+  const cliSubcmds = cliMap.filter(([tool]) => enabled.has(tool)).map(([, sub]) => sub);
+  const cliLine =
+    cliSubcmds.length > 0
+      ? `- **Subagent/CLI fallback**: \`node "${escapePosixDoubleQuoted(mcpEntryPosix)}" --cli <${cliSubcmds.join("|")}> ...\` (supports \`--from-file\`/\`--file <json>\`).`
+      : null;
+
+  return [
+    "## Efficient Execution & `agy-fast` Routing (Compact)",
+    COMPACT_RULES_MARKER,
+    "",
+    "Every extra round-trip replays full context and adds latency. Minimize turns, batch same-kind work, and keep outputs compact.",
+    "",
+    "### 1. Parallelism & Output Discipline",
+    "- **Parallelize independent read-only ops**: Issue independent searches, reads, and checks in the same turn; combine fragmented shell probes into one compound or inline heredoc command (no temporary write-then-run scripts).",
+    "- **Avoid stdout spills & redundant turns**: Print counts, key lines, or failure summaries (`git status --short && git diff --stat` over full `git diff`). Read `Full output saved:` spill paths on demand. Finish immediately once final checks pass.",
+    "",
+    "### 2. `agy-fast` vs Native Tools (8800B UTF-8 cap)",
+    "Always pass absolute `cwd` when `roots/list` is unavailable, and avoid parallel calls to the same `agy-fast` tool in one turn:",
+    ...toolBullets,
+    ...(cliLine ? [cliLine] : []),
+    "",
+  ].join("\n");
+}
+
+function renderGenericRulesTemplate(selectedTools, mcpEntryPosix, rulesProfile = "default") {
+  if (parseRulesProfileValue(rulesProfile) === "compact") {
+    return renderCompactGenericRulesTemplate(selectedTools, mcpEntryPosix);
+  }
   const enabled = new Set(selectedTools || EXPECTED_MCP_TOOLS);
   const rows = [];
   if (enabled.has("quick_outline")) {
     rows.push(
-      "| Map symbol/section line ranges in unknown large files (>800 lines, or >=3 >300-line files; prefer 5–8 medium/large, more for small/`skeleton`, max 40) | `quick_outline` | `mode: \"skeleton\"` for signatures/APIs without bodies |",
+      "| Map symbol/section line ranges in unknown-length or large files (>800 lines, or >=3 files to explore; prefer 5–8 medium/large, more for small/`skeleton`, max 40) | `quick_outline` | `mode: \"skeleton\"` before ranged reads; avoid blind whole-file dumps |",
     );
   }
   if (enabled.has("read_slices")) {
@@ -5117,7 +6825,7 @@ function renderGenericRulesTemplate(selectedTools, mcpEntryPosix) {
   }
   if (enabled.has("run_checks")) {
     rows.push(
-      "| Run >=2 independent non-interactive shell commands concurrently | `run_checks` | Default `compact`; optional `failFast`; shared 150s budget |",
+      "| Run >=2 independent tests, builds, lints, or pass/fail checks concurrently | `run_checks` | Default `compact`; parallel native shell for stdout probes; shared 150s budget |",
     );
   }
 
@@ -5126,7 +6834,7 @@ function renderGenericRulesTemplate(selectedTools, mcpEntryPosix) {
   ];
   if (enabled.has("quick_outline")) {
     bullets.push(
-      "- **Outline before reading**: For unknown files >800 lines (or >=3 >300-line files), run `quick_outline` first (prefer 5–8 medium/large files, more for small/`skeleton`, max 40; use `mode: \"skeleton\"` for signatures/APIs without bodies), then fetch targeted ranges.",
+      "- **Outline before reading**: For unknown-length or large (>800-line) files (or >=3 files to explore), run `quick_outline` (`mode: \"skeleton\"` for signatures/APIs without bodies; prefer 5–8 medium/large, max 40) or `batch_search` first before reading ranges—never fire blind whole-file read fan-outs.",
     );
   }
   if (enabled.has("read_slices")) {
@@ -5146,7 +6854,7 @@ function renderGenericRulesTemplate(selectedTools, mcpEntryPosix) {
   }
   if (enabled.has("run_checks")) {
     bullets.push(
-      "- **Use `run_checks` for >=2 commands**: Keep single lightweight commands in the native shell (or use `run_checks` when 1 command emits >10 KB noisy logs); default to `outputMode: \"compact\"` (use `\"full\"` only when passing stdout is needed), use `failFast: true` when you want to stop on the first failure, and stay within the shared `150`s MCP budget.",
+      "- **Use `run_checks` for >=2 pass/fail checks**: Keep single lightweight commands and multi-command full-stdout probes in the native shell (or use `run_checks` when 1 command emits >10 KB noisy logs); default to `outputMode: \"compact\"` (use `\"full\"` only for exit-0 warnings), use `failFast: true` when you want to stop on the first failure, and stay within the shared `150`s MCP budget.",
     );
   }
   if (enabled.has("batch_search") || enabled.has("apply_edits") || enabled.has("run_checks")) {
@@ -5277,10 +6985,17 @@ async function runMcpConfig(opts) {
     );
   }
   if (opts.printRules) {
-    process.stdout.write(renderGenericRulesTemplate(tools, entry.posix));
+    process.stdout.write(
+      renderGenericRulesTemplate(tools, entry.posix, opts.rulesProfile || "default"),
+    );
     return;
   }
-  process.stdout.write(renderMcpConfigSnippet(host, entry.posix, opts, tools));
+  const snippetNodeCommand = opts.nodePath
+    ? resolveNodeCommandForPlugin({ modeOrPath: opts.nodePath }).command
+    : "node";
+  process.stdout.write(
+    renderMcpConfigSnippet(host, entry.posix, opts, tools, snippetNodeCommand),
+  );
 }
 
 let parsedJsonErrorMode = null;
@@ -5371,12 +7086,24 @@ function isDirectExecution() {
 }
 
 export {
+  applyRulesProfileToCopiedPluginDir,
+  detectInstalledRulesProfile,
+  extractPinnedHookNodePath,
+  extractSessionStartNodeArgs,
   getDefaultBinShimDirs,
   inspectBinShim,
   isInsideNodeModules,
+  isPowerShellExecutionPolicyPermissive,
+  parseRulesProfileValue,
   parseShimWrapper,
+  probeWindowsPowerShellExecutionPolicy,
+  renderCompactPluginRules,
   renderPosixShimWrapper,
+  renderSessionStartHookCommand,
   renderWindowsCmdShim,
+  renderWindowsPs1Shim,
+  resolveNodeCommandForPlugin,
+  resolveWindowsPs1NodeExecutable,
   writeFileAtomically,
 };
 

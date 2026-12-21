@@ -70,7 +70,7 @@ class OplAntigravityTests(unittest.TestCase):
         self.assertTrue((agy_bundled / "dist" / "updater.mjs").is_file())
         agy_ver = opl_antigravity._parse_semver(opl_antigravity._read_plugin_version(agy_bundled))
         self.assertIsNotNone(agy_ver)
-        self.assertGreaterEqual(agy_ver, (0, 3, 5))
+        self.assertGreaterEqual(agy_ver, (0, 4, 0))
         sup_bundled = REPO_ROOT / "assets" / "antigravity-plugins" / "codex-supervisor"
         self.assertTrue((sup_bundled / "lib" / "session-management.mjs").is_file())
         self.assertTrue((sup_bundled / "skills" / "codex-supervisor" / "scripts" / "watchdog-core.mjs").is_file())

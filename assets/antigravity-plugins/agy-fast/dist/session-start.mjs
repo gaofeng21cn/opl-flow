@@ -2,8 +2,8 @@
 
 
 // src/session-start.ts
-import { promises as fs5 } from "node:fs";
-import path6 from "node:path";
+import { promises as fs6 } from "node:fs";
+import path8 from "node:path";
 import { fileURLToPath } from "node:url";
 
 // src/utils/output-filter.ts
@@ -283,6 +283,18 @@ function getHomeDirSafe(env = process.env, platform = process.platform) {
     return "";
   }
 }
+function isExecutableFileSync(filePath, platform = process.platform) {
+  try {
+    const st = fs.statSync(filePath);
+    if (!st.isFile()) return false;
+    if (platform !== "win32") {
+      fs.accessSync(filePath, fs.constants.X_OK);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
 function getEnvPathKeyAndValue(env, platform = process.platform) {
   if (platform !== "win32") {
     return { key: "PATH", value: env.PATH ?? "" };
@@ -370,6 +382,54 @@ function buildSpawnEnv(env, platform = process.platform) {
   next[pathKey] = enriched;
   return next;
 }
+var TERMUX_DEFAULT_PREFIX = "/data/data/com.termux/files/usr";
+var TERMUX_DEFAULT_SH = `${TERMUX_DEFAULT_PREFIX}/bin/sh`;
+var NON_POSIX_SHELL_RE = /(?:^|\/)(?:fish|nu|nushell|csh|tcsh|pwsh)$/i;
+function resolvePosixShellOption(env = process.env, platform = process.platform, checkExecutable = (p) => isExecutableFileSync(p, platform)) {
+  if (platform === "win32") return true;
+  const isAndroid = platform === "android";
+  const rawPrefix = env.PREFIX?.trim() ?? "";
+  const prefix = rawPrefix && path.posix.isAbsolute(rawPrefix) ? path.posix.normalize(rawPrefix).replace(/\/+$/, "") : "";
+  const hasAndroidPrefix = Boolean(
+    prefix && (isAndroid || Boolean(env.TERMUX_VERSION) || /^\/data\/(?:data|user\/\d+)\//.test(prefix))
+  );
+  if (!isAndroid && !hasAndroidPrefix) {
+    if (checkExecutable("/bin/sh")) {
+      return true;
+    }
+  } else if (!prefix || prefix === TERMUX_DEFAULT_PREFIX) {
+    if (checkExecutable(TERMUX_DEFAULT_SH)) {
+      return true;
+    }
+  }
+  const candidates = [];
+  if (prefix) {
+    candidates.push(path.posix.join(prefix, "bin", "sh"));
+  }
+  const { value: rawPath } = getEnvPathKeyAndValue(env, platform);
+  if (rawPath) {
+    for (const rawDir of rawPath.split(":")) {
+      const dir = rawDir.trim();
+      if (dir && path.posix.isAbsolute(dir)) {
+        candidates.push(path.posix.join(dir, "sh"));
+      }
+    }
+  }
+  candidates.push("/bin/sh", "/system/bin/sh", TERMUX_DEFAULT_SH);
+  const seen = /* @__PURE__ */ new Set();
+  for (const cand of candidates) {
+    if (seen.has(cand)) continue;
+    seen.add(cand);
+    if (checkExecutable(cand)) {
+      return cand;
+    }
+  }
+  const envShell = env.SHELL?.trim() ?? "";
+  if (envShell && path.posix.isAbsolute(envShell) && !NON_POSIX_SHELL_RE.test(envShell) && checkExecutable(envShell)) {
+    return envShell;
+  }
+  return true;
+}
 function spawnAndCollect(commandOrBin, args, shell, options) {
   if (options.signal?.aborted) {
     return Promise.resolve({
@@ -396,15 +456,17 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
     let settled = false;
     const stdoutChunks = [];
     const stderrChunks = [];
+    const spawnEnv = options.env !== void 0 ? options.env : buildSpawnEnv(process.env);
+    const effectiveShell = shell === true && process.platform !== "win32" ? resolvePosixShellOption(spawnEnv, process.platform) : shell;
     let child;
     try {
       child = spawn(commandOrBin, args, {
         cwd: options.cwd,
-        shell,
+        shell: effectiveShell,
         detached,
         windowsHide: true,
         stdio: ["ignore", "pipe", "pipe"],
-        env: options.env !== void 0 ? options.env : buildSpawnEnv(process.env)
+        env: spawnEnv
       });
     } catch (err) {
       resolve({
@@ -810,6 +872,339 @@ import os3 from "node:os";
 import path3 from "node:path";
 import { performance } from "node:perf_hooks";
 
+// src/utils/gitignore.ts
+var MAX_IGNORE_FILE_BYTES = 256 * 1024;
+var MAX_IGNORE_PATTERN_LENGTH = 1024;
+var MAX_IGNORE_RULES_PER_FILE = 4096;
+function stripUnescapedTrailingSpaces(line) {
+  let end = line.length;
+  while (end > 0 && line[end - 1] === " ") {
+    let bs = 0;
+    for (let k = end - 2; k >= 0 && line[k] === "\\"; k--) bs++;
+    if (bs % 2 === 1) break;
+    end--;
+  }
+  return line.slice(0, end);
+}
+function stripUnescapedTrailingSlashes(pat) {
+  let end = pat.length;
+  let dirOnly = false;
+  while (end > 0 && pat[end - 1] === "/") {
+    let bs = 0;
+    for (let k = end - 2; k >= 0 && pat[k] === "\\"; k--) bs++;
+    if (bs % 2 === 1) break;
+    dirOnly = true;
+    end--;
+  }
+  return { pat: pat.slice(0, end), dirOnly };
+}
+function splitPatternSegments(pat) {
+  const segs = [];
+  let start = 0;
+  let i = 0;
+  while (i < pat.length) {
+    const ch = pat[i];
+    if (ch === "\\" && i + 1 < pat.length) {
+      i += 2;
+      continue;
+    }
+    if (ch === "[") {
+      const close = findClosingBracket(pat, i);
+      if (close !== -1) {
+        i = close + 1;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === "/") {
+      segs.push(pat.slice(start, i));
+      start = i + 1;
+      i += 1;
+      continue;
+    }
+    i += 1;
+  }
+  segs.push(pat.slice(start));
+  return segs;
+}
+function findClosingBracket(str, openIdx) {
+  let i = openIdx + 1;
+  if (i < str.length && (str[i] === "!" || str[i] === "^")) i++;
+  if (i < str.length && str[i] === "]") i++;
+  while (i < str.length) {
+    const ch = str[i];
+    if (ch === "\\" && i + 1 < str.length) {
+      i += 2;
+      continue;
+    }
+    if (ch === "]") return i;
+    i++;
+  }
+  return -1;
+}
+function parseCharClass(seg, openIdx, closeIdx) {
+  let i = openIdx + 1;
+  let negated = false;
+  if (i < closeIdx && (seg[i] === "!" || seg[i] === "^")) {
+    negated = true;
+    i++;
+  }
+  const singles = /* @__PURE__ */ new Set();
+  const ranges = [];
+  const readUnit = () => {
+    if (seg[i] === "\\" && i + 1 < closeIdx) {
+      const code2 = seg.charCodeAt(i + 1);
+      i += 2;
+      return { code: code2, escaped: true };
+    }
+    const code = seg.charCodeAt(i);
+    i += 1;
+    return { code, escaped: false };
+  };
+  while (i < closeIdx) {
+    const first = readUnit();
+    if (i + 1 < closeIdx && seg[i] === "-") {
+      i += 1;
+      const second = readUnit();
+      const lo = Math.min(first.code, second.code);
+      const hi = Math.max(first.code, second.code);
+      ranges.push([lo, hi]);
+    } else {
+      singles.add(first.code);
+    }
+  }
+  return { kind: "class", negated, singles, ranges };
+}
+function tokenizeSegment(seg) {
+  const tokens = [];
+  let i = 0;
+  while (i < seg.length) {
+    const ch = seg[i];
+    if (ch === "\\" && i + 1 < seg.length) {
+      tokens.push({ kind: "lit", code: seg.charCodeAt(i + 1) });
+      i += 2;
+      continue;
+    }
+    if (ch === "*") {
+      if (tokens.length === 0 || tokens[tokens.length - 1].kind !== "star") {
+        tokens.push({ kind: "star" });
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === "?") {
+      tokens.push({ kind: "qmark" });
+      i += 1;
+      continue;
+    }
+    if (ch === "[") {
+      const close = findClosingBracket(seg, i);
+      if (close !== -1) {
+        tokens.push(parseCharClass(seg, i, close));
+        i = close + 1;
+        continue;
+      }
+      tokens.push({
+        kind: "lit",
+        code: 91
+        /* '[' */
+      });
+      i += 1;
+      continue;
+    }
+    tokens.push({ kind: "lit", code: seg.charCodeAt(i) });
+    i += 1;
+  }
+  return tokens;
+}
+function matchSingleCharToken(tok, code) {
+  if (tok.kind === "lit") return tok.code === code;
+  if (tok.kind === "qmark") return code !== 47;
+  if (tok.kind === "class") {
+    if (code === 47) return false;
+    let hit = tok.singles.has(code);
+    if (!hit) {
+      for (let r = 0; r < tok.ranges.length; r++) {
+        const range = tok.ranges[r];
+        if (code >= range[0] && code <= range[1]) {
+          hit = true;
+          break;
+        }
+      }
+    }
+    return tok.negated ? !hit : hit;
+  }
+  return false;
+}
+function matchSegment(tokens, str) {
+  let ti = 0;
+  let si = 0;
+  let starTi = -1;
+  let starSi = -1;
+  while (si < str.length) {
+    const tok = ti < tokens.length ? tokens[ti] : void 0;
+    if (tok && tok.kind === "star") {
+      starTi = ti++;
+      starSi = si;
+    } else if (tok && matchSingleCharToken(tok, str.charCodeAt(si))) {
+      ti++;
+      si++;
+    } else if (starTi !== -1) {
+      ti = starTi + 1;
+      si = ++starSi;
+    } else {
+      return false;
+    }
+  }
+  while (ti < tokens.length && tokens[ti].kind === "star") {
+    ti++;
+  }
+  return ti === tokens.length;
+}
+function matchSegments(patSegs, pathSegs) {
+  let pi = 0;
+  let si = 0;
+  let starPi = -1;
+  let starSi = -1;
+  while (si < pathSegs.length) {
+    const pseg = pi < patSegs.length ? patSegs[pi] : void 0;
+    if (pseg && pseg.kind === "globstar") {
+      if (pseg.requireOne) {
+        return true;
+      }
+      starPi = pi++;
+      starSi = si;
+    } else if (pseg && matchSegment(pseg.tokens, pathSegs[si])) {
+      pi++;
+      si++;
+    } else if (starPi !== -1) {
+      pi = starPi + 1;
+      si = ++starSi;
+    } else {
+      return false;
+    }
+  }
+  while (pi < patSegs.length) {
+    const tail = patSegs[pi];
+    if (tail.kind !== "globstar" || tail.requireOne) break;
+    pi++;
+  }
+  return pi === patSegs.length;
+}
+function compilePatternSegments(pat, anchored) {
+  const rawSegs = splitPatternSegments(pat).filter((s, _idx, arr) => {
+    return s.length > 0 || arr.length === 1;
+  });
+  if (rawSegs.length === 0 || rawSegs.length === 1 && rawSegs[0] === "") {
+    return null;
+  }
+  const compiled = [];
+  if (!anchored && rawSegs.length > 1) {
+    compiled.push({ kind: "globstar", requireOne: false });
+  }
+  for (let i = 0; i < rawSegs.length; i++) {
+    const seg = rawSegs[i];
+    if (seg === "**") {
+      const isTrailing = i === rawSegs.length - 1 && rawSegs.length > 1;
+      const prev = compiled[compiled.length - 1];
+      if (prev && prev.kind === "globstar") {
+        if (isTrailing) prev.requireOne = true;
+      } else {
+        compiled.push({ kind: "globstar", requireOne: isTrailing });
+      }
+    } else {
+      compiled.push({ kind: "seg", tokens: tokenizeSegment(seg) });
+    }
+  }
+  return compiled.length > 0 ? compiled : null;
+}
+function parseGitignoreRules(content, baseDir, priority = 0) {
+  const rules = [];
+  const normBase = baseDir.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  const stripped = content.charCodeAt(0) === 65279 ? content.slice(1) : content;
+  const lines = stripped.split(/\r?\n/);
+  for (const rawLine of lines) {
+    if (rules.length >= MAX_IGNORE_RULES_PER_FILE) break;
+    const trimmed = stripUnescapedTrailingSpaces(rawLine);
+    if (!trimmed) continue;
+    if (trimmed.length > MAX_IGNORE_PATTERN_LENGTH) continue;
+    if (trimmed.startsWith("#")) continue;
+    let pat = trimmed;
+    let negated = false;
+    if (pat.startsWith("!")) {
+      negated = true;
+      pat = pat.slice(1);
+    }
+    if (!pat) continue;
+    const trailing = stripUnescapedTrailingSlashes(pat);
+    const dirOnly = trailing.dirOnly;
+    pat = trailing.pat;
+    if (!pat) continue;
+    let anchored = false;
+    if (pat.startsWith("/")) {
+      anchored = true;
+      pat = pat.slice(1);
+      if (!pat) continue;
+    } else {
+      const segs = splitPatternSegments(pat);
+      if (segs.length > 1) {
+        anchored = true;
+      }
+    }
+    while (pat.startsWith("**/")) {
+      anchored = false;
+      pat = pat.slice(3);
+    }
+    if (!pat) continue;
+    const segments = compilePatternSegments(pat, anchored);
+    if (!segments) continue;
+    rules.push({
+      baseDir: normBase,
+      negated,
+      dirOnly,
+      anchored,
+      priority,
+      segments,
+      raw: trimmed
+    });
+  }
+  return rules;
+}
+function testRule(rule, targetPath, isDir) {
+  if (rule.dirOnly && !isDir) return false;
+  let rel = targetPath;
+  if (rule.baseDir) {
+    const prefix = `${rule.baseDir}/`;
+    if (!rel.startsWith(prefix)) return false;
+    rel = rel.slice(prefix.length);
+  }
+  if (!rel) return false;
+  if (!rule.anchored && rule.segments.length === 1) {
+    const only = rule.segments[0];
+    if (only.kind === "globstar") return true;
+    const lastSlash = rel.lastIndexOf("/");
+    const base = lastSlash === -1 ? rel : rel.slice(lastSlash + 1);
+    return matchSegment(only.tokens, base);
+  }
+  return matchSegments(rule.segments, rel.split("/"));
+}
+function isGitignored(relPosix, isDir, rules, rootPrefix = "") {
+  if (rules.length === 0) return false;
+  const fullRel = rootPrefix ? `${rootPrefix}/${relPosix}` : relPosix;
+  let ignored = false;
+  let matchedPriority = -1;
+  for (let i = 0; i < rules.length; i++) {
+    const rule = rules[i];
+    if (rule.priority < matchedPriority) continue;
+    if (testRule(rule, fullRel, isDir)) {
+      matchedPriority = rule.priority;
+      ignored = !rule.negated;
+    }
+  }
+  return ignored;
+}
+
 // src/utils/fs-utils.ts
 var DEFAULT_IGNORE_DIRS = /* @__PURE__ */ new Set([
   ".git",
@@ -837,8 +1232,186 @@ var DEFAULT_IGNORE_DIRS = /* @__PURE__ */ new Set([
   ".idea",
   "vendor"
 ]);
+function detectUtf16Bom(buf) {
+  if (buf.length < 2) return null;
+  if (buf[0] === 255 && buf[1] === 254) {
+    if (buf.length >= 4 && buf[2] === 0 && buf[3] === 0) {
+      return null;
+    }
+    return "UTF-16 LE";
+  }
+  if (buf[0] === 254 && buf[1] === 255) {
+    return "UTF-16 BE";
+  }
+  return null;
+}
 
 // src/utils/snapshot.ts
+function parseSnapshotJsonc(raw) {
+  let out = "";
+  const s = raw.charCodeAt(0) === 65279 ? raw.slice(1) : raw;
+  const skipWsAndComments = (pos) => {
+    let j = pos;
+    while (j < s.length) {
+      const c = s[j];
+      if (c === " " || c === "	" || c === "\r" || c === "\n") {
+        j += 1;
+        continue;
+      }
+      if (c === "/" && s[j + 1] === "/") {
+        j += 2;
+        while (j < s.length && s[j] !== "\n") j += 1;
+        continue;
+      }
+      if (c === "/" && s[j + 1] === "*") {
+        j += 2;
+        while (j < s.length) {
+          if (s[j] === "*" && s[j + 1] === "/") {
+            j += 2;
+            break;
+          }
+          j += 1;
+        }
+        continue;
+      }
+      break;
+    }
+    return j;
+  };
+  for (let i = 0; i < s.length; ) {
+    const ch = s[i];
+    if (ch === '"') {
+      out += ch;
+      i += 1;
+      while (i < s.length) {
+        const c = s[i];
+        if (c === "\\" && i + 1 < s.length) {
+          out += c + s[i + 1];
+          i += 2;
+          continue;
+        }
+        out += c;
+        i += 1;
+        if (c === '"' || c === "\n") break;
+      }
+      continue;
+    }
+    if (ch === "/" && s[i + 1] === "/") {
+      i += 2;
+      while (i < s.length && s[i] !== "\n") i += 1;
+      continue;
+    }
+    if (ch === "/" && s[i + 1] === "*") {
+      i += 2;
+      while (i < s.length) {
+        if (s[i] === "*" && s[i + 1] === "/") {
+          i += 2;
+          break;
+        }
+        if (s[i] === "\n") out += "\n";
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === ",") {
+      const nextIdx = skipWsAndComments(i + 1);
+      const nextCh = nextIdx < s.length ? s[nextIdx] : "";
+      if (nextCh === "}" || nextCh === "]") {
+        i += 1;
+        continue;
+      }
+    }
+    out += ch;
+    i += 1;
+  }
+  try {
+    const parsed = JSON.parse(out);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+function unquoteYamlScalar(raw) {
+  const t = raw.trim();
+  if (t.length >= 2 && (t.startsWith('"') && t.endsWith('"') || t.startsWith("'") && t.endsWith("'"))) {
+    return t.slice(1, -1).trim();
+  }
+  return t;
+}
+function stripYamlInlineComment(line) {
+  let quote = null;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (quote) {
+      if (ch === "\\" && quote === '"' && i + 1 < line.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "#" && (i === 0 || /\s/.test(line[i - 1]))) {
+      return line.slice(0, i);
+    }
+  }
+  return line;
+}
+function parsePnpmWorkspacePackages(raw) {
+  const s = raw.charCodeAt(0) === 65279 ? raw.slice(1) : raw;
+  const found = [];
+  let inPkgs = false;
+  for (const rawLine of s.split(/\r?\n/)) {
+    const line = stripYamlInlineComment(rawLine);
+    if (!inPkgs) {
+      const topMatch = /^packages\s*:(.*)$/.exec(line);
+      if (!topMatch) continue;
+      const inline = (topMatch[1] ?? "").trim();
+      if (inline.startsWith("[")) {
+        const closeIdx = inline.indexOf("]");
+        const inner = closeIdx === -1 ? inline.slice(1) : inline.slice(1, closeIdx);
+        for (const item of inner.split(",")) {
+          const val = unquoteYamlScalar(item);
+          if (val) found.push(val);
+        }
+        break;
+      }
+      inPkgs = true;
+      continue;
+    }
+    if (!line.trim()) continue;
+    const itemMatch = /^\s*-\s+(.+)$/.exec(line);
+    if (itemMatch?.[1]) {
+      const val = unquoteYamlScalar(itemMatch[1]);
+      if (val) found.push(val);
+      continue;
+    }
+    if (/^\S/.test(line)) break;
+  }
+  return found;
+}
+function sanitizeWorkspacePattern(rawPat) {
+  const trimmed = rawPat.trim().replace(/\\/g, "/");
+  if (!trimmed || /[\0\r\n]/.test(trimmed) || trimmed.startsWith("!") || trimmed.startsWith("/") || /^[A-Za-z]:/.test(trimmed)) {
+    return null;
+  }
+  let clean = trimmed;
+  while (clean.startsWith("./")) clean = clean.slice(2);
+  clean = clean.replace(/\/+$/, "");
+  if (!clean || clean === "." || clean === "..") return null;
+  const segments = clean.split("/");
+  for (const seg of segments) {
+    if (!seg || seg === "." || seg === "..") return null;
+  }
+  return clean;
+}
+function isStrictlyInsideDir(candidateAbs, rootAbs) {
+  const rel = path3.relative(rootAbs, path3.resolve(candidateAbs));
+  return Boolean(rel && rel !== "." && rel !== ".." && !rel.startsWith(`..${path3.sep}`) && !path3.isAbsolute(rel));
+}
 var DEFAULT_SCAN_TIMEOUT_MS = 250;
 var ANTIGRAVITY_RULE_FILE_MAX_BYTES = 24e3;
 var WORKSPACE_RULE_FILES = ["AGENTS.md", "GEMINI.md", "CLAUDE.md"];
@@ -1403,9 +1976,68 @@ var MANIFEST_SKIP_SUBDIRS_LOWER = new Set(
 function shortEntryName(name, maxLen = 28) {
   return name.length > maxLen ? `${sliceSafeChars(name, maxLen - 3)}...` : name;
 }
-async function getTwoLevelTree(topRes, isHomeRoot, readSubdir) {
+var MAX_NESTED_RULE_ANCHOR_CHARS = 120;
+var MAX_NESTED_RULE_ITEMS = 4;
+var NESTED_RULE_FILE_PRIORITY = /* @__PURE__ */ new Map([
+  ["agents.md", 0],
+  ["claude.md", 1],
+  ["gemini.md", 2]
+]);
+function formatNestedRulesSummary(rulePaths) {
+  if (rulePaths.length === 0) return null;
+  const sorted = [...new Set(rulePaths)].sort((a, b) => {
+    const aBase = (a.split("/").pop() ?? a).toLowerCase();
+    const bBase = (b.split("/").pop() ?? b).toLowerCase();
+    const aPrio = NESTED_RULE_FILE_PRIORITY.get(aBase) ?? 9;
+    const bPrio = NESTED_RULE_FILE_PRIORITY.get(bBase) ?? 9;
+    if (aPrio !== bPrio) return aPrio - bPrio;
+    return a.localeCompare(b);
+  });
+  const prefix = "Rules: ";
+  const shown = [];
+  let line = prefix;
+  for (let i = 0; i < Math.min(sorted.length, MAX_NESTED_RULE_ITEMS); i++) {
+    const item = sorted[i];
+    const sep = shown.length > 0 ? ", " : "";
+    const remainingAfter = sorted.length - (i + 1);
+    const moreReserve = remainingAfter > 0 ? ` (+${remainingAfter} more)` : "";
+    const candidate = `${line}${sep}${item}`;
+    const candidateWithReserve = `${candidate}${moreReserve}`;
+    if (shown.length > 0 && (candidateWithReserve.length > MAX_NESTED_RULE_ANCHOR_CHARS || Buffer.byteLength(candidateWithReserve, "utf8") > MAX_NESTED_RULE_ANCHOR_CHARS)) {
+      break;
+    }
+    if (shown.length === 0 && (candidateWithReserve.length > MAX_NESTED_RULE_ANCHOR_CHARS || Buffer.byteLength(candidateWithReserve, "utf8") > MAX_NESTED_RULE_ANCHOR_CHARS)) {
+      const availBytes = MAX_NESTED_RULE_ANCHOR_CHARS - Buffer.byteLength(prefix, "utf8") - Buffer.byteLength(moreReserve, "utf8");
+      if (availBytes < 8) return null;
+      const truncatedItem = `${sliceUtf8Bytes(item, availBytes - 3)}...`;
+      shown.push(truncatedItem);
+      line = `${prefix}${truncatedItem}`;
+      break;
+    }
+    shown.push(item);
+    line = candidate;
+  }
+  if (shown.length === 0) return null;
+  const omitted = sorted.length - shown.length;
+  const finalLine = omitted > 0 ? `${line} (+${omitted} more)` : line;
+  return Buffer.byteLength(finalLine, "utf8") <= MAX_NESTED_RULE_ANCHOR_CHARS ? finalLine : sliceUtf8Bytes(finalLine, MAX_NESTED_RULE_ANCHOR_CHARS);
+}
+var SNAPSHOT_IGNORE_MAX_BYTES = 64 * 1024;
+var MAX_WORKSPACE_ANCHOR_BYTES = 120;
+async function readBoundedTextFile(absPath, deadlineMs, maxBytes = SNAPSHOT_IGNORE_MAX_BYTES) {
+  if (performance.now() >= deadlineMs) return null;
+  const stRes = await raceWithDeadline(fs2.stat(absPath), deadlineMs);
+  if (!stRes.ok || !stRes.value.isFile() || stRes.value.size > maxBytes) return null;
+  if (performance.now() >= deadlineMs) return null;
+  const readRes = await raceWithDeadline(fs2.readFile(absPath, "utf8"), deadlineMs);
+  return readRes.ok ? readRes.value : null;
+}
+async function getTwoLevelTree(workspaceDir, topRes, isHomeRoot, readSubdir, deadlineMs, rootIgnoreRules) {
   if (!topRes.ok) {
-    return topRes.timedOut ? "Layout (2 levels):\n  ... (scan timed out)" : null;
+    return {
+      treeSummary: topRes.timedOut ? "Layout (2 levels):\n  ... (scan timed out)" : null,
+      rulesSummary: null
+    };
   }
   const topEntries = topRes.value;
   const filteredTop = topEntries.filter(
@@ -1414,7 +2046,7 @@ async function getTwoLevelTree(topRes, isHomeRoot, readSubdir) {
       e.isDirectory(),
       e.isSymbolicLink(),
       isHomeRoot
-    )
+    ) && !(rootIgnoreRules.length > 0 && e.name !== ".gitignore" && e.name !== ".gitattributes" && !NESTED_RULE_FILE_PRIORITY.has(e.name.toLowerCase()) && isGitignored(e.name, e.isDirectory(), rootIgnoreRules))
   ).sort((a, b) => {
     if (a.isDirectory() !== b.isDirectory()) return a.isDirectory() ? -1 : 1;
     const aCollapse = a.isDirectory() && SNAPSHOT_COLLAPSE_DIRS_LOWER.has(a.name.toLowerCase());
@@ -1422,7 +2054,7 @@ async function getTwoLevelTree(topRes, isHomeRoot, readSubdir) {
     if (aCollapse !== bCollapse) return aCollapse ? 1 : -1;
     return a.name.localeCompare(b.name);
   });
-  if (filteredTop.length === 0) return null;
+  if (filteredTop.length === 0) return { treeSummary: null, rulesSummary: null };
   const lines = [];
   const maxTop = 20;
   const shownTop = filteredTop.slice(0, maxTop);
@@ -1435,8 +2067,8 @@ async function getTwoLevelTree(topRes, isHomeRoot, readSubdir) {
     if (filteredTop.length > maxTop) {
       lines.push(`  ... (+${filteredTop.length - maxTop} more top-level entries)`);
     }
-    return `Layout (1 level):
-${lines.join("\n")}`;
+    return { treeSummary: `Layout (1 level):
+${lines.join("\n")}`, rulesSummary: null };
   }
   const subResults = new Array(shownTop.length);
   let nextIdx = 0;
@@ -1454,7 +2086,8 @@ ${lines.join("\n")}`;
             collapsedCount: null,
             children: [],
             more: 0,
-            timedOut: false
+            timedOut: false,
+            nestedRules: []
           };
           continue;
         }
@@ -1466,12 +2099,26 @@ ${lines.join("\n")}`;
             collapsedCount: null,
             children: [],
             more: 0,
-            timedOut: subRes.timedOut
+            timedOut: subRes.timedOut,
+            nestedRules: []
           };
           continue;
         }
+        let effectiveRules = rootIgnoreRules;
+        if (subRes.value.some((s) => !s.isDirectory() && s.name === ".gitignore")) {
+          const subRaw = await readBoundedTextFile(
+            path3.join(workspaceDir, entry.name, ".gitignore"),
+            deadlineMs
+          );
+          if (subRaw) {
+            const subRules = parseGitignoreRules(subRaw, entry.name);
+            if (subRules.length > 0) {
+              effectiveRules = rootIgnoreRules.length > 0 ? [...rootIgnoreRules, ...subRules] : subRules;
+            }
+          }
+        }
         const valid = subRes.value.filter(
-          (s) => !isSkippedMetadataFile(s.name) && !(s.isDirectory() && isIgnoredSnapshotSubdir(s.name)) && !(s.isSymbolicLink() && isAlwaysSkippedDirName(s.name))
+          (s) => !isSkippedMetadataFile(s.name) && !(s.isDirectory() && isIgnoredSnapshotSubdir(s.name)) && !(s.isSymbolicLink() && isAlwaysSkippedDirName(s.name)) && !(effectiveRules.length > 0 && !NESTED_RULE_FILE_PRIORITY.has(s.name.toLowerCase()) && isGitignored(`${entry.name}/${s.name}`, s.isDirectory(), effectiveRules))
         ).sort((a, b) => {
           if (a.isDirectory() !== b.isDirectory()) return a.isDirectory() ? -1 : 1;
           if (a.isDirectory() && b.isDirectory()) {
@@ -1488,9 +2135,16 @@ ${lines.join("\n")}`;
             collapsedCount: valid.length,
             children: [],
             more: 0,
-            timedOut: false
+            timedOut: false,
+            nestedRules: []
           };
           continue;
+        }
+        const nestedRules = [];
+        for (const child of valid) {
+          if (child.isFile() && NESTED_RULE_FILE_PRIORITY.has(child.name.toLowerCase())) {
+            nestedRules.push(`${entry.name}/${child.name}`);
+          }
         }
         const maxSub = 6;
         const children = valid.slice(0, maxSub).map((s) => {
@@ -1503,14 +2157,17 @@ ${lines.join("\n")}`;
           collapsedCount: null,
           children,
           more: Math.max(0, valid.length - maxSub),
-          timedOut: false
+          timedOut: false,
+          nestedRules
         };
       }
     })
   );
   let timedOutDirs = 0;
+  const allNestedRules = [];
   for (const item of subResults) {
     if (item.timedOut) timedOutDirs++;
+    if (item.nestedRules.length > 0) allNestedRules.push(...item.nestedRules);
     if (!item.isDir) {
       lines.push(`  ${item.name}`);
     } else if (item.collapsedCount !== null) {
@@ -1530,8 +2187,11 @@ ${lines.join("\n")}`;
       `  ... (${timedOutDirs} dir${timedOutDirs === 1 ? "" : "s"} skipped; scan timed out)`
     );
   }
-  return `Layout (2 levels):
-${lines.join("\n")}`;
+  return {
+    treeSummary: `Layout (2 levels):
+${lines.join("\n")}`,
+    rulesSummary: formatNestedRulesSummary(allNestedRules)
+  };
 }
 var MAX_ENV_ANCHOR_CHARS = 96;
 var VERIFY_SCRIPT_PRIORITY = [
@@ -1676,9 +2336,11 @@ function formatEnvAnchor(rootKnownFiles, rootMeta, subCues = []) {
   }
   return count > 0 ? sliceSafeChars(line, MAX_ENV_ANCHOR_CHARS) : null;
 }
-async function detectManifestsInDir(dirPath, prefix, knownFiles) {
+async function detectManifestsInDir(dirPath, prefix, knownFiles, deadlineMs = Number.POSITIVE_INFINITY) {
   const hints = [];
   const meta = {};
+  let pkgJsonWorkspaces = [];
+  let pnpmWorkspaces = [];
   const hasFile = (name) => !knownFiles || knownFiles.has(name);
   await Promise.all([
     // package.json
@@ -1699,6 +2361,11 @@ async function detectManifestsInDir(dirPath, prefix, knownFiles) {
         meta.pkgTestRunner = detectPkgTestRunner(pkg);
         meta.pkgAllScripts = allScriptNames;
         meta.pkgShownScripts = new Set(scriptNames);
+        if (!prefix && pkg.workspaces) {
+          const rawWs = Array.isArray(pkg.workspaces) ? pkg.workspaces : pkg.workspaces && typeof pkg.workspaces === "object" && Array.isArray(pkg.workspaces.packages) ? pkg.workspaces.packages : [];
+          const wsList = rawWs.filter((x) => typeof x === "string" && x.trim().length > 0).map((x) => x.trim());
+          if (wsList.length > 0) pkgJsonWorkspaces = wsList;
+        }
       } catch {
       }
     })(),
@@ -1788,11 +2455,178 @@ async function detectManifestsInDir(dirPath, prefix, knownFiles) {
         hints.push(m?.[1] ? `${prefix}go.mod (${m[1]})` : `${prefix}go.mod`);
       } catch {
       }
+    })(),
+    // pnpm-workspace.yaml (root only)
+    (async () => {
+      if (prefix || !hasFile("pnpm-workspace.yaml")) return;
+      try {
+        const raw = await readBoundedTextFile(
+          path3.join(dirPath, "pnpm-workspace.yaml"),
+          deadlineMs,
+          SNAPSHOT_IGNORE_MAX_BYTES
+        );
+        if (!raw) return;
+        const found = parsePnpmWorkspacePackages(raw);
+        if (found.length > 0) pnpmWorkspaces = found;
+      } catch {
+      }
+    })(),
+    // tsconfig.json / tsconfig.base.json / jsconfig.json paths (root only)
+    (async () => {
+      if (prefix) return;
+      for (const cfgName of ["tsconfig.json", "tsconfig.base.json", "jsconfig.json"]) {
+        if (!hasFile(cfgName)) continue;
+        try {
+          const raw = await readBoundedTextFile(
+            path3.join(dirPath, cfgName),
+            deadlineMs,
+            SNAPSHOT_IGNORE_MAX_BYTES
+          );
+          if (!raw) continue;
+          const parsed = parseSnapshotJsonc(raw);
+          const co = parsed?.compilerOptions && typeof parsed.compilerOptions === "object" ? parsed.compilerOptions : null;
+          if (co?.paths && typeof co.paths === "object" && !Array.isArray(co.paths)) {
+            const allKeys = Object.keys(co.paths).map((k) => k.trim()).filter(Boolean);
+            if (allKeys.length > 0) {
+              meta.tsPathKeys = allKeys.slice(0, 6);
+              meta.tsPathTotal = allKeys.length;
+              break;
+            }
+          }
+        } catch {
+        }
+      }
     })()
   ]);
+  const combinedWorkspaces = [.../* @__PURE__ */ new Set([...pkgJsonWorkspaces, ...pnpmWorkspaces])];
+  if (combinedWorkspaces.length > 0) {
+    meta.pkgWorkspaces = combinedWorkspaces;
+  }
   return { hints, meta };
 }
-async function getProjectAndEnvSummary(workspaceDir, topRes, rootManifestPromise, isHomeRoot, deadlineMs, readSubdir) {
+function fitPathsSegment(tsPaths, tsPathTotal, maxBytes) {
+  if (tsPaths.length === 0 || maxBytes <= 0) return null;
+  const maxShow = Math.min(4, tsPaths.length);
+  for (let count = maxShow; count >= 1; count--) {
+    const shown = tsPaths.slice(0, count).join(", ");
+    const remaining = Math.max(0, tsPathTotal - count);
+    const seg = remaining > 0 ? `Paths: ${shown}, +${remaining}` : `Paths: ${shown}`;
+    if (Buffer.byteLength(seg, "utf8") <= maxBytes) {
+      return seg;
+    }
+  }
+  return null;
+}
+function fitWorkspacesSegment(wsPatterns, details, maxBytes) {
+  if (wsPatterns.length === 0 || maxBytes <= 0) return null;
+  const detailSuffix = details.length > 0 ? ` (${details.join(", ")})` : "";
+  const candidates = [];
+  if (wsPatterns.length > 2) {
+    candidates.push(`Workspaces: ${wsPatterns.slice(0, 2).join(", ")}, ...${detailSuffix}`);
+  } else {
+    candidates.push(`Workspaces: ${wsPatterns.join(", ")}${detailSuffix}`);
+  }
+  if (wsPatterns.length > 1) {
+    candidates.push(`Workspaces: ${wsPatterns[0]}, +${wsPatterns.length - 1}${detailSuffix}`);
+  }
+  if (details.length > 0) {
+    candidates.push(`Workspaces: ${wsPatterns[0]}${wsPatterns.length > 1 ? ", ..." : ""}`);
+  }
+  for (const cand of candidates) {
+    if (Buffer.byteLength(cand, "utf8") <= maxBytes) {
+      return cand;
+    }
+  }
+  return null;
+}
+async function formatWorkspacesAndPathsSummary(workspaceDir, rootMeta, readSubdir, deadlineMs) {
+  const resolvedWorkspace = path3.resolve(workspaceDir);
+  const rawWsPatterns = rootMeta.pkgWorkspaces ?? [];
+  const includes = /* @__PURE__ */ new Set();
+  const excludes = [];
+  for (const rawPat of rawWsPatterns) {
+    const negative = rawPat.startsWith("!");
+    const clean = sanitizeWorkspacePattern(negative ? rawPat.slice(1) : rawPat);
+    if (!clean) continue;
+    if (negative) excludes.push("/" + clean);
+    else includes.add(clean);
+  }
+  const exclusions = parseGitignoreRules(excludes.join("\n"), "");
+  const safeWsPatterns = [...includes].filter((p) => p.includes("*") || !isGitignored(p, true, exclusions));
+  let wsDetails = [];
+  if (safeWsPatterns.length > 0) {
+    const pkgDirs = /* @__PURE__ */ new Set();
+    for (const clean of safeWsPatterns.slice(0, 4)) {
+      if (performance.now() >= deadlineMs) break;
+      const simpleGlob = /^([^/*]+)\/\*$/.exec(clean);
+      if (simpleGlob?.[1]) {
+        const parentAbs = path3.resolve(resolvedWorkspace, simpleGlob[1]);
+        if (!isStrictlyInsideDir(parentAbs, resolvedWorkspace)) continue;
+        const dirRes = await readSubdir(simpleGlob[1]);
+        if (dirRes.ok) {
+          const subDirs = dirRes.value.filter(
+            (e) => e.isDirectory() && !e.name.startsWith(".") && e.name !== "node_modules"
+          ).sort((a, b) => a.name.localeCompare(b.name));
+          for (const d of subDirs) {
+            if (performance.now() >= deadlineMs) break;
+            const rel = `${simpleGlob[1]}/${d.name}`;
+            if (!isGitignored(rel, true, exclusions)) pkgDirs.add(rel);
+          }
+        }
+      } else if (!clean.includes("*")) {
+        const directAbs = path3.resolve(resolvedWorkspace, clean);
+        if (!isStrictlyInsideDir(directAbs, resolvedWorkspace)) continue;
+        const stat = await raceWithDeadline(fs2.lstat(directAbs), deadlineMs);
+        if (stat.ok && stat.value.isDirectory()) pkgDirs.add(clean);
+      }
+    }
+    const pkgCount = pkgDirs.size;
+    const samplePkgDirs = [...pkgDirs].slice(0, 3).map((rel) => path3.resolve(resolvedWorkspace, rel));
+    const scopes = /* @__PURE__ */ new Map();
+    if (samplePkgDirs.length > 0 && performance.now() < deadlineMs) {
+      const realWsRes = await raceWithDeadline(fs2.realpath(resolvedWorkspace), deadlineMs);
+      const realWorkspace = realWsRes.ok ? realWsRes.value : resolvedWorkspace;
+      if (performance.now() < deadlineMs) {
+        await Promise.all(
+          samplePkgDirs.map(async (dirAbs) => {
+            if (performance.now() >= deadlineMs) return;
+            const pkgJsonPath = path3.join(dirAbs, "package.json");
+            const realPkgRes = await raceWithDeadline(fs2.realpath(pkgJsonPath), deadlineMs);
+            if (!realPkgRes.ok || !isStrictlyInsideDir(realPkgRes.value, realWorkspace)) return;
+            const raw = await readBoundedTextFile(realPkgRes.value, deadlineMs, 16 * 1024);
+            if (!raw) return;
+            try {
+              const parsed = JSON.parse(raw);
+              const name = typeof parsed.name === "string" ? parsed.name.trim() : "";
+              const m = /^(@[^/]+)\//.exec(name);
+              if (m?.[1]) scopes.set(m[1], (scopes.get(m[1]) ?? 0) + 1);
+            } catch {
+            }
+          })
+        );
+      }
+    }
+    const topScope = [...scopes.entries()].sort(
+      (a, b) => b[1] - a[1] || a[0].localeCompare(b[0])
+    )[0]?.[0];
+    const details = [];
+    if (pkgCount > 0) details.push(`${pkgCount} pkg${pkgCount === 1 ? "" : "s"}`);
+    if (topScope) details.push(`${topScope}/*`);
+    wsDetails = details;
+  }
+  const tsPaths = rootMeta.tsPathKeys ?? [];
+  const tsPathTotal = rootMeta.tsPathTotal ?? tsPaths.length;
+  const wsSeg = fitWorkspacesSegment(safeWsPatterns, wsDetails, MAX_WORKSPACE_ANCHOR_BYTES);
+  if (wsSeg && tsPaths.length > 0) {
+    const sepBytes = 3;
+    const remBytes = MAX_WORKSPACE_ANCHOR_BYTES - Buffer.byteLength(wsSeg, "utf8") - sepBytes;
+    const pathsSeg = fitPathsSegment(tsPaths, tsPathTotal, remBytes);
+    return pathsSeg ? `${wsSeg} | ${pathsSeg}` : wsSeg;
+  }
+  if (wsSeg) return wsSeg;
+  return fitPathsSegment(tsPaths, tsPathTotal, MAX_WORKSPACE_ANCHOR_BYTES);
+}
+async function getProjectAndEnvSummary(workspaceDir, topRes, rootManifestPromise, isHomeRoot, deadlineMs, readSubdir, rootIgnoreRules) {
   const rootKnownFiles = topRes.ok ? new Set(topRes.value.filter((e) => !e.isDirectory()).map((e) => e.name)) : void 0;
   const rootRes = await rootManifestPromise;
   const rootHints = rootRes.ok ? [...rootRes.value.hints].sort() : [];
@@ -1801,7 +2635,7 @@ async function getProjectAndEnvSummary(workspaceDir, topRes, rootManifestPromise
   const subCues = [];
   if (!isHomeRoot && performance.now() < deadlineMs && topRes.ok) {
     const subdirs = topRes.value.filter(
-      (e) => e.isDirectory() && !shouldSkipSnapshotEntry(e.name, true, false, isHomeRoot) && !MANIFEST_SKIP_SUBDIRS_LOWER.has(e.name.toLowerCase())
+      (e) => e.isDirectory() && !shouldSkipSnapshotEntry(e.name, true, false, isHomeRoot) && !MANIFEST_SKIP_SUBDIRS_LOWER.has(e.name.toLowerCase()) && !(rootIgnoreRules.length > 0 && isGitignored(e.name, true, rootIgnoreRules))
     ).sort((a, b) => a.name.localeCompare(b.name)).slice(0, 8);
     let nextIdx = 0;
     const workerCount = Math.min(4, subdirs.length);
@@ -1849,7 +2683,8 @@ async function getProjectAndEnvSummary(workspaceDir, topRes, rootManifestPromise
   const projectSummary = allHints.length > 0 ? `Project:
 ${allHints.slice(0, 6).map((h) => `  - ${h}`).join("\n")}` : null;
   const envSummary = isHomeRoot ? null : formatEnvAnchor(rootKnownFiles, rootMeta, subCues);
-  return { projectSummary, envSummary };
+  const workspacesSummary = isHomeRoot ? null : await formatWorkspacesAndPathsSummary(workspaceDir, rootMeta, readSubdir, deadlineMs);
+  return { projectSummary, envSummary, workspacesSummary };
 }
 function fitSectionToChars(section, budget, marker) {
   if (!Number.isFinite(budget) || budget <= 0) return "";
@@ -1912,7 +2747,7 @@ async function buildWorkspaceSnapshot(workspaceDir, options = {}) {
         res.value.filter((e) => !e.isDirectory()).map((e) => e.name)
       );
       return raceWithDeadline(
-        detectManifestsInDir(workspaceDir, "", rootKnownFiles),
+        detectManifestsInDir(workspaceDir, "", rootKnownFiles, scanDeadline),
         scanDeadline
       );
     }
@@ -1921,6 +2756,13 @@ async function buildWorkspaceSnapshot(workspaceDir, options = {}) {
     isHomeOrSystemRoot(workspaceDir, scanDeadline),
     topResPromise
   ]);
+  let rootIgnoreRules = [];
+  if (!isHomeRoot && topRes.ok && topRes.value.some((e) => !e.isDirectory() && e.name === ".gitignore")) {
+    const rawIgnore = await readBoundedTextFile(path3.join(workspaceDir, ".gitignore"), scanDeadline);
+    if (rawIgnore) {
+      rootIgnoreRules = parseGitignoreRules(rawIgnore, "");
+    }
+  }
   const subdirCache = /* @__PURE__ */ new Map();
   const unreadableSubdirs = /* @__PURE__ */ new Set();
   const readTopSubdir = (dirName) => {
@@ -1950,23 +2792,31 @@ async function buildWorkspaceSnapshot(workspaceDir, options = {}) {
     subdirCache.set(dirName, promise);
     return promise;
   };
-  const [gitSummary, treeSummary, projectAndEnv] = await Promise.all([
+  const [gitSummary, treeAndRules, projectAndEnv] = await Promise.all([
     gitPromise,
-    getTwoLevelTree(topRes, isHomeRoot, readTopSubdir),
+    getTwoLevelTree(workspaceDir, topRes, isHomeRoot, readTopSubdir, scanDeadline, rootIgnoreRules),
     getProjectAndEnvSummary(
       workspaceDir,
       topRes,
       rootManifestPromise,
       isHomeRoot,
       scanDeadline,
-      readTopSubdir
+      readTopSubdir,
+      rootIgnoreRules
     )
   ]);
-  const { projectSummary, envSummary } = projectAndEnv;
+  const { treeSummary, rulesSummary } = treeAndRules;
+  const { projectSummary, envSummary, workspacesSummary } = projectAndEnv;
   const header = `[agy-fast startup snapshot] Workspace: ${workspaceDir}`;
-  const sections = [header, gitSummary, projectSummary, envSummary, treeSummary].filter(
-    (s) => Boolean(s)
-  );
+  const sections = [
+    header,
+    gitSummary,
+    projectSummary,
+    envSummary,
+    workspacesSummary,
+    rulesSummary,
+    treeSummary
+  ].filter((s) => Boolean(s));
   if (sections.length <= 1) return null;
   const full = sections.join("\n");
   if (full.length <= maxChars && Buffer.byteLength(full, "utf8") <= maxBytes) {
@@ -1980,10 +2830,12 @@ async function buildWorkspaceSnapshot(workspaceDir, options = {}) {
     return Buffer.byteLength(charCapped, "utf8") <= maxBytes ? charCapped : truncateWithByteNotice(charCapped, maxBytes);
   }
   const remainingAfterHeader = maxBytes - headerBytes;
-  const nonEmptyCount = (gitSummary ? 1 : 0) + (projectSummary ? 1 : 0) + (envSummary ? 1 : 0) + (treeSummary ? 1 : 0);
+  const nonEmptyCount = (gitSummary ? 1 : 0) + (projectSummary ? 1 : 0) + (envSummary ? 1 : 0) + (workspacesSummary ? 1 : 0) + (rulesSummary ? 1 : 0) + (treeSummary ? 1 : 0);
   const availableForBodies = remainingAfterHeader - nonEmptyCount;
   let projectPart = "";
   let envPart = "";
+  let workspacesPart = "";
+  let rulesPart = "";
   let gitPart = "";
   let treePart = "";
   let budgetLeft = availableForBodies;
@@ -2015,11 +2867,27 @@ async function buildWorkspaceSnapshot(workspaceDir, options = {}) {
     );
     budgetLeft -= Buffer.byteLength(gitPart, "utf8");
   }
+  if (rulesSummary && budgetLeft > 0) {
+    const rulesBytes = Buffer.byteLength(rulesSummary, "utf8");
+    const minTreeReserve = treeSummary ? 64 : 0;
+    if (rulesBytes + minTreeReserve <= budgetLeft) {
+      rulesPart = rulesSummary;
+      budgetLeft -= rulesBytes;
+    }
+  }
+  if (workspacesSummary && budgetLeft > 0) {
+    const wsBytes = Buffer.byteLength(workspacesSummary, "utf8");
+    const minTreeReserve = treeSummary ? 64 : 0;
+    if (wsBytes + minTreeReserve <= budgetLeft) {
+      workspacesPart = workspacesSummary;
+      budgetLeft -= wsBytes;
+    }
+  }
   if (treeSummary && budgetLeft > 0) {
     treePart = fitSectionToBytes(treeSummary, budgetLeft, suffix);
     budgetLeft -= Buffer.byteLength(treePart, "utf8");
   }
-  let assembled = [header, gitPart, projectPart, envPart, treePart].filter(Boolean).join("\n");
+  let assembled = [header, gitPart, projectPart, envPart, workspacesPart, rulesPart, treePart].filter(Boolean).join("\n");
   if (assembled.length > maxChars) {
     assembled = fitSectionToChars(assembled, maxChars, suffix);
   }
@@ -2033,6 +2901,19 @@ async function buildWorkspaceSnapshot(workspaceDir, options = {}) {
 import fs3 from "node:fs";
 import os4 from "node:os";
 import path4 from "node:path";
+function readNonEmptyId(a, b) {
+  for (const v of [a, b]) {
+    if (typeof v === "string" && v.trim()) return v.trim();
+  }
+  return null;
+}
+function isSubagentSession(payload) {
+  const convId = readNonEmptyId(payload.conversationId, payload.conversation_id);
+  if (!convId) return false;
+  const rootId = readNonEmptyId(payload.rootConversationId, payload.root_conversation_id);
+  const parentId = readNonEmptyId(payload.parentConversationId, payload.parent_conversation_id);
+  return Boolean(rootId && convId !== rootId || parentId && convId !== parentId);
+}
 function isFullAbsolutePath(dirPath) {
   return process.platform === "win32" ? /^(?:[A-Za-z]:[\\/]|\\\\[^\\])/.test(dirPath) : path4.isAbsolute(dirPath);
 }
@@ -2194,12 +3075,623 @@ async function resolveSessionWorkspaceDir(payload, scriptPluginRoot, env = proce
   return primaryWorkspace || validCwd;
 }
 
-// src/utils/updater-core.ts
+// src/utils/swarm-rules.ts
+import { execFile } from "node:child_process";
 import crypto from "node:crypto";
-import { spawn as spawn2 } from "node:child_process";
-import { promises as fs4, realpathSync } from "node:fs";
+import fsSync, { promises as fs4 } from "node:fs";
 import os5 from "node:os";
 import path5 from "node:path";
+var SWARM_RULES_START_MARKER = "<!-- agy-fast:swarm-cli:start -->";
+var SWARM_RULES_END_MARKER = "<!-- agy-fast:swarm-cli:end -->";
+var SWARM_RULES_EXCLUDE_START = "# agy-fast:swarm-cli:start";
+var SWARM_RULES_EXCLUDE_END = "# agy-fast:swarm-cli:end";
+var SWARM_RULES_STATE_FILENAME = "swarm-rules-state.json";
+var SWARM_RULES_MAX_TRACKED = 200;
+var ANTIGRAVITY_RULE_CAP_BYTES = 24e3;
+var SWARM_RULES_CONFIG_MAX_BYTES = 64 * 1024;
+var GIT_CHECK_TIMEOUT_MS = 350;
+var DISABLED_VALUES = /* @__PURE__ */ new Set(["0", "off", "false", "no"]);
+var ENABLED_VALUES = /* @__PURE__ */ new Set(["1", "on", "true", "yes"]);
+function getEnvValue(env, key, platform = process.platform) {
+  const direct = env[key];
+  if (direct !== void 0) return direct;
+  if (platform === "win32") {
+    const lower = key.toLowerCase();
+    for (const [k, v] of Object.entries(env)) {
+      if (k.toLowerCase() === lower) return v;
+    }
+  }
+  return void 0;
+}
+function hasUnsafeControlChars(p) {
+  return p.includes("\n") || p.includes("\r") || p.includes("\0");
+}
+function getPrivateHomeDir(env = process.env, platform = process.platform) {
+  if (platform === "win32") {
+    const userProfile = getEnvValue(env, "USERPROFILE", platform)?.trim();
+    if (userProfile) return userProfile;
+    const drive = getEnvValue(env, "HOMEDRIVE", platform);
+    const homePath = getEnvValue(env, "HOMEPATH", platform);
+    const driveHome = drive && homePath ? `${drive}${homePath}`.trim() : "";
+    if (driveHome) return driveHome;
+    const home = getEnvValue(env, "HOME", platform)?.trim();
+    if (home) return home;
+  } else {
+    const home = env.HOME?.trim() || env.USERPROFILE?.trim();
+    if (home) return home;
+  }
+  try {
+    const fallback = os5.homedir()?.trim();
+    return fallback || null;
+  } catch {
+    return null;
+  }
+}
+function resolveGeminiBaseDir(env = process.env, platform = process.platform) {
+  const geminiHome = getEnvValue(env, "GEMINI_HOME", platform)?.trim();
+  if (geminiHome) {
+    if (hasUnsafeControlChars(geminiHome)) return null;
+    return path5.resolve(geminiHome);
+  }
+  const home = getPrivateHomeDir(env, platform);
+  if (!home || hasUnsafeControlChars(home)) return null;
+  return path5.join(path5.resolve(home), ".gemini");
+}
+function resolveCachePaths(env = process.env, platform = process.platform) {
+  const customCache = getEnvValue(env, "AGY_FAST_CACHE_DIR", platform)?.trim();
+  if (customCache) {
+    if (hasUnsafeControlChars(customCache)) return null;
+    const cacheDir2 = path5.resolve(customCache);
+    return { cacheDir: cacheDir2, strictDirs: [cacheDir2] };
+  }
+  const geminiHome = getEnvValue(env, "GEMINI_HOME", platform)?.trim();
+  if (geminiHome) {
+    if (hasUnsafeControlChars(geminiHome)) return null;
+    const base2 = path5.resolve(geminiHome);
+    const cacheParent2 = path5.join(base2, "cache");
+    const cacheDir2 = path5.join(cacheParent2, "agy-fast");
+    return { cacheDir: cacheDir2, strictDirs: [base2, cacheParent2, cacheDir2] };
+  }
+  const home = getPrivateHomeDir(env, platform);
+  if (!home || hasUnsafeControlChars(home)) return null;
+  const base = path5.join(path5.resolve(home), ".gemini");
+  const cacheParent = path5.join(base, "cache");
+  const cacheDir = path5.join(cacheParent, "agy-fast");
+  return { cacheDir, strictDirs: [cacheParent, cacheDir] };
+}
+function parseSwarmRulesConfigValue(val) {
+  if (typeof val === "boolean") return val;
+  if (typeof val === "string") {
+    const norm = val.trim().toLowerCase();
+    if (!norm) return null;
+    if (ENABLED_VALUES.has(norm)) return true;
+    if (DISABLED_VALUES.has(norm)) return false;
+  }
+  return null;
+}
+function isOwnedByCurrentUser(st, platform) {
+  if (platform === "win32") return true;
+  if (typeof process.getuid !== "function") return true;
+  return st.uid === process.getuid();
+}
+function verifyRealDirSync(dirPath, platform) {
+  try {
+    const st = fsSync.lstatSync(dirPath);
+    if (st.isSymbolicLink() || !st.isDirectory()) return false;
+    if (!isOwnedByCurrentUser(st, platform)) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+function readSafeSwarmRulesFlag(env = process.env, platform = process.platform) {
+  const resolved = resolveCachePaths(env, platform);
+  if (!resolved) return null;
+  for (const dir of resolved.strictDirs) {
+    if (!verifyRealDirSync(dir, platform)) return null;
+  }
+  let realCacheDir;
+  try {
+    realCacheDir = fsSync.realpathSync(resolved.cacheDir);
+  } catch {
+    return null;
+  }
+  if (!verifyRealDirSync(realCacheDir, platform)) return null;
+  const configPath = path5.join(realCacheDir, "config.json");
+  let st;
+  try {
+    st = fsSync.lstatSync(configPath);
+  } catch {
+    return null;
+  }
+  if (st.isSymbolicLink() || !st.isFile() || !isOwnedByCurrentUser(st, platform) || st.size > SWARM_RULES_CONFIG_MAX_BYTES) {
+    return null;
+  }
+  let fd;
+  try {
+    const noFollow = platform !== "win32" && typeof fsSync.constants.O_NOFOLLOW === "number" ? fsSync.constants.O_NOFOLLOW : 0;
+    fd = fsSync.openSync(configPath, fsSync.constants.O_RDONLY | noFollow);
+    const fdStat = fsSync.fstatSync(fd);
+    if (!fdStat.isFile() || !isOwnedByCurrentUser(fdStat, platform) || fdStat.size > SWARM_RULES_CONFIG_MAX_BYTES) {
+      return null;
+    }
+    const buf = Buffer.alloc(fdStat.size);
+    let offset = 0;
+    while (offset < fdStat.size) {
+      const n = fsSync.readSync(fd, buf, offset, fdStat.size - offset, offset);
+      if (n <= 0) break;
+      offset += n;
+    }
+    const parsed = JSON.parse(buf.subarray(0, offset).toString("utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    return parseSwarmRulesConfigValue(parsed.swarmRules);
+  } catch {
+    return null;
+  } finally {
+    if (fd !== void 0) {
+      try {
+        fsSync.closeSync(fd);
+      } catch {
+      }
+    }
+  }
+}
+function isSwarmRulesEnabled(env = process.env, platform = process.platform) {
+  const rawEnv = getEnvValue(env, "AGY_FAST_SWARM_RULES", platform)?.trim().toLowerCase();
+  if (rawEnv) {
+    if (ENABLED_VALUES.has(rawEnv)) return true;
+    if (DISABLED_VALUES.has(rawEnv)) return false;
+  }
+  return readSafeSwarmRulesFlag(env, platform) === true;
+}
+function isExecutableBinOnPath(binName, env = process.env, platform = process.platform) {
+  const rawPath = getEnvValue(env, "PATH", platform) || "";
+  if (!rawPath) return false;
+  const sep = platform === "win32" ? ";" : ":";
+  const dirs = rawPath.split(sep).map((d) => d.trim().replace(/^"(.*)"$/, "$1")).filter(Boolean);
+  const candidates = platform === "win32" ? [`${binName}.cmd`, `${binName}.exe`, `${binName}.ps1`, binName] : [binName];
+  for (const dir of dirs) {
+    for (const file of candidates) {
+      const full = path5.join(dir, file);
+      try {
+        const st = fsSync.statSync(full);
+        if (!st.isFile()) continue;
+        if (platform !== "win32") {
+          fsSync.accessSync(full, fsSync.constants.X_OK);
+        }
+        return true;
+      } catch {
+      }
+    }
+  }
+  return false;
+}
+function resolveSwarmCliCommand(pluginDir, env = process.env, platform = process.platform) {
+  if (isExecutableBinOnPath("agy-fast-mcp", env, platform)) {
+    return "agy-fast-mcp --cli";
+  }
+  const entry = path5.join(path5.resolve(pluginDir), "dist", "mcp-server.mjs");
+  const entryPosix = entry.split(path5.sep).join("/");
+  const escaped = platform === "win32" ? entryPosix.replace(/"/g, '\\"') : entryPosix.replace(/(["\\$`])/g, "\\$1");
+  return `node "${escaped}" --cli`;
+}
+function renderWorkspaceSwarmRulesBlock(cliCmd) {
+  return [
+    SWARM_RULES_START_MARKER,
+    "## agy-fast Worker CLI (only when `mcp_agy-fast_fast_*` tools are absent)",
+    "If `mcp_agy-fast_fast_*` MCP tools are NOT mounted (e.g., Swarm workers / subagents), batch multi-op calls via `run_command` instead of serial `rg`/`find`/multi-`edit_file` turns (keep parallel `read_file` for `<=3` known-small files or known line ranges):",
+    `- \`${cliCmd} search --path <dir> --text "foo" --git "status --short"\` (per-query modifiers precede each query)`,
+    `- \`${cliCmd} outline --skeleton a.ts b.ts\` (before reading \`>800\`-line or \`>=3\` unknown files)`,
+    `- \`${cliCmd} slice a.ts:1-60 b.ts::Sym\` | \`${cliCmd} edit --best-effort --stdin\` (omit \`startLine\`/\`endLine\` on unique blocks) | \`${cliCmd} check --compact "c1" "c2"\``,
+    `If \`mcp_agy-fast_fast_*\` IS mounted, follow plugin rules instead (\`${cliCmd} --help\` for full flags).`,
+    SWARM_RULES_END_MARKER
+  ].join("\n");
+}
+function detectEol(text) {
+  if (text && text.includes("\r\n")) return "\r\n";
+  return "\n";
+}
+function findMarkedSpan(text, startMarker, endMarker) {
+  const start = text.indexOf(startMarker);
+  if (start === -1) return null;
+  const endPos = text.indexOf(endMarker, start + startMarker.length);
+  if (endPos === -1) return null;
+  return { start, end: endPos + endMarker.length };
+}
+function upsertMarkedBlock(existing, block, startMarker = SWARM_RULES_START_MARKER, endMarker = SWARM_RULES_END_MARKER) {
+  const eol = detectEol(existing);
+  const normalizedBlock = block.replace(/\r?\n/g, eol);
+  if (existing === null || existing.length === 0) {
+    const content2 = `${normalizedBlock}${eol}`;
+    return { content: content2, changed: existing !== content2 };
+  }
+  const span = findMarkedSpan(existing, startMarker, endMarker);
+  if (span) {
+    const next = `${existing.slice(0, span.start)}${normalizedBlock}${existing.slice(span.end)}`;
+    return { content: next, changed: next !== existing };
+  }
+  if (existing.trim().length === 0) {
+    const content2 = `${normalizedBlock}${eol}`;
+    return { content: content2, changed: existing !== content2 };
+  }
+  const sep = existing.endsWith(`${eol}${eol}`) ? "" : existing.endsWith(eol) ? eol : `${eol}${eol}`;
+  const content = `${existing}${sep}${normalizedBlock}${eol}`;
+  return { content, changed: content !== existing };
+}
+async function resolveGitRepoInfo(workspaceDir) {
+  let current = path5.resolve(workspaceDir);
+  for (let depth = 0; depth < 32; depth++) {
+    const dotGit = path5.join(current, ".git");
+    try {
+      const st = await fs4.lstat(dotGit);
+      let gitDir = "";
+      if (st.isDirectory()) {
+        gitDir = dotGit;
+      } else if (st.isFile()) {
+        const raw = await fs4.readFile(dotGit, "utf8");
+        const m = /^gitdir:\s*(.+)$/im.exec(raw.trim());
+        if (m?.[1]) {
+          gitDir = path5.resolve(current, m[1].trim());
+        }
+      }
+      if (gitDir) {
+        let gitCommonDir = gitDir;
+        try {
+          const commonRaw = await fs4.readFile(path5.join(gitDir, "commondir"), "utf8");
+          const trimmed = commonRaw.trim();
+          if (trimmed) {
+            gitCommonDir = path5.resolve(gitDir, trimmed);
+          }
+        } catch {
+        }
+        return { repoRoot: current, gitCommonDir };
+      }
+    } catch {
+    }
+    const parent = path5.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return null;
+}
+function isGitTrackedFile(repoRoot, relPosixPath, timeoutMs = GIT_CHECK_TIMEOUT_MS) {
+  return new Promise((resolve) => {
+    execFile(
+      "git",
+      ["-C", repoRoot, "ls-files", "--error-unmatch", "--", relPosixPath],
+      { timeout: timeoutMs, windowsHide: true },
+      (err) => {
+        if (!err) {
+          resolve("tracked");
+          return;
+        }
+        const code = err.code;
+        if (code === 1) {
+          resolve("untracked");
+          return;
+        }
+        resolve("unknown");
+      }
+    );
+  });
+}
+async function writeFileAtomically(filePath, content) {
+  const dir = path5.dirname(filePath);
+  const base = path5.basename(filePath);
+  const tmpPath = path5.join(
+    dir,
+    `.${base}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`
+  );
+  try {
+    await fs4.writeFile(tmpPath, content, { encoding: "utf8", flag: "wx" });
+    await fs4.rename(tmpPath, filePath);
+  } catch (err) {
+    await fs4.unlink(tmpPath).catch(() => {
+    });
+    throw err;
+  }
+}
+async function ensureGitInfoExcludeEntry(gitCommonDir, relPosixPath) {
+  const entry = `/${relPosixPath.replace(/^\/+/, "")}`;
+  const infoDir = path5.join(gitCommonDir, "info");
+  const excludePath = path5.join(infoDir, "exclude");
+  try {
+    const infoStat = await fs4.lstat(infoDir).catch(() => null);
+    if (infoStat) {
+      if (infoStat.isSymbolicLink() || !infoStat.isDirectory()) return null;
+    } else {
+      await fs4.mkdir(infoDir, { recursive: true });
+    }
+    let existing = null;
+    const exStat = await fs4.lstat(excludePath).catch(() => null);
+    if (exStat) {
+      if (exStat.isSymbolicLink() || !exStat.isFile()) return null;
+      existing = await fs4.readFile(excludePath, "utf8");
+    }
+    if (existing !== null) {
+      const existingLines = new Set(existing.split(/\r?\n/).map((l) => l.trim()));
+      if (existingLines.has(entry)) {
+        return { excludePath, entry, added: false };
+      }
+    }
+    let managedEntries = [];
+    if (existing !== null) {
+      const span = findMarkedSpan(existing, SWARM_RULES_EXCLUDE_START, SWARM_RULES_EXCLUDE_END);
+      if (span) {
+        const body = existing.slice(span.start + SWARM_RULES_EXCLUDE_START.length, span.end - SWARM_RULES_EXCLUDE_END.length);
+        managedEntries = body.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      }
+    }
+    if (!managedEntries.includes(entry)) {
+      managedEntries.push(entry);
+    }
+    const block = [
+      SWARM_RULES_EXCLUDE_START,
+      ...managedEntries,
+      SWARM_RULES_EXCLUDE_END
+    ].join("\n");
+    const upserted = upsertMarkedBlock(
+      existing,
+      block,
+      SWARM_RULES_EXCLUDE_START,
+      SWARM_RULES_EXCLUDE_END
+    );
+    if (upserted.changed) {
+      await writeFileAtomically(excludePath, upserted.content);
+    }
+    return { excludePath, entry, added: true };
+  } catch {
+    return null;
+  }
+}
+async function isSafeSwarmRulesWorkspace(workspaceDir, pluginDir, env = process.env, platform = process.platform) {
+  if (!workspaceDir || hasUnsafeControlChars(workspaceDir)) return false;
+  const resolved = path5.resolve(workspaceDir);
+  try {
+    const st = await fs4.stat(resolved);
+    if (!st.isDirectory()) return false;
+  } catch {
+    return false;
+  }
+  if (await isHomeOrSystemRoot(resolved, void 0, env)) return false;
+  const canonWs = canonicalizeDirSync(resolved);
+  try {
+    const canonTmp = canonicalizeDirSync(os5.tmpdir());
+    const caseInsensitive = platform === "win32" || platform === "darwin";
+    if ((caseInsensitive ? canonWs.toLowerCase() : canonWs) === (caseInsensitive ? canonTmp.toLowerCase() : canonTmp)) {
+      return false;
+    }
+  } catch {
+  }
+  if (isPluginInstallDir(resolved, pluginDir, env, {
+    allowLinkedDevCheckout: true
+  })) {
+    return false;
+  }
+  const geminiBase = resolveGeminiBaseDir(env, platform);
+  if (geminiBase) {
+    const canonGemini = canonicalizeDirSync(geminiBase);
+    if (isSameOrSubdir(canonWs, canonGemini)) {
+      return false;
+    }
+  }
+  return true;
+}
+async function ensureVerifiedCacheDir(env = process.env, platform = process.platform) {
+  const resolved = resolveCachePaths(env, platform);
+  if (!resolved) return null;
+  try {
+    await fs4.mkdir(resolved.cacheDir, { recursive: true, mode: 448 });
+    for (const dir of resolved.strictDirs) {
+      if (!verifyRealDirSync(dir, platform)) return null;
+    }
+    const realCache = fsSync.realpathSync(resolved.cacheDir);
+    if (!verifyRealDirSync(realCache, platform)) return null;
+    return realCache;
+  } catch {
+    return null;
+  }
+}
+async function recordTrackedSwarmRule(entry, env = process.env, platform = process.platform) {
+  const cacheDir = await ensureVerifiedCacheDir(env, platform);
+  if (!cacheDir) return;
+  const statePath = path5.join(cacheDir, SWARM_RULES_STATE_FILENAME);
+  let state = { version: 1, entries: [] };
+  try {
+    const st = await fs4.lstat(statePath);
+    if (st.isSymbolicLink() || !st.isFile() || !isOwnedByCurrentUser(st, platform)) {
+      return;
+    }
+    if (st.size <= SWARM_RULES_CONFIG_MAX_BYTES * 4) {
+      const parsed = JSON.parse(await fs4.readFile(statePath, "utf8"));
+      if (parsed && typeof parsed === "object" && Array.isArray(parsed.entries)) {
+        state = {
+          version: 1,
+          entries: parsed.entries.filter(
+            (e) => Boolean(e && typeof e.filePath === "string" && typeof e.workspaceDir === "string")
+          )
+        };
+      }
+    }
+  } catch {
+  }
+  const caseInsensitive = platform === "win32" || platform === "darwin";
+  const keyOf = (p) => caseInsensitive ? path5.resolve(p).toLowerCase() : path5.resolve(p);
+  const targetKey = keyOf(entry.filePath);
+  const existing = state.entries.find((e) => keyOf(e.filePath) === targetKey);
+  const merged = existing ? {
+    workspaceDir: entry.workspaceDir,
+    filePath: entry.filePath,
+    // Preserve original creation & exclude ownership flags across subsequent updates
+    createdFile: existing.createdFile,
+    ...existing.excludePath || entry.excludePath ? { excludePath: existing.excludePath || entry.excludePath } : {},
+    ...existing.excludeEntry || entry.excludeEntry ? { excludeEntry: existing.excludeEntry || entry.excludeEntry } : {},
+    updatedAt: entry.updatedAt
+  } : entry;
+  const filtered = state.entries.filter((e) => keyOf(e.filePath) !== targetKey);
+  filtered.unshift(merged);
+  state.entries = filtered.slice(0, SWARM_RULES_MAX_TRACKED);
+  await writeFileAtomically(statePath, `${JSON.stringify(state, null, 2)}
+`).catch(() => {
+  });
+}
+async function syncWorkspaceSwarmRules(options) {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  try {
+    if (!options.forceEnable && !isSwarmRulesEnabled(env, platform)) {
+      return { status: "disabled" };
+    }
+    if (!await isSafeSwarmRulesWorkspace(options.workspaceDir, options.pluginDir, env, platform)) {
+      return { status: "skipped-unsafe" };
+    }
+    const resolvedWs = path5.resolve(options.workspaceDir);
+    const geminiPath = path5.join(resolvedWs, "GEMINI.md");
+    let existingText = null;
+    const stat = await fs4.lstat(geminiPath).catch(() => null);
+    if (stat) {
+      if (stat.isSymbolicLink() || !stat.isFile()) {
+        return { status: "skipped-symlink", filePath: geminiPath };
+      }
+      if (stat.size > ANTIGRAVITY_RULE_CAP_BYTES) {
+        return { status: "skipped-size-cap", filePath: geminiPath };
+      }
+      const rawBuf = await fs4.readFile(geminiPath);
+      if (detectUtf16Bom(rawBuf) !== null || rawBuf.includes(0)) {
+        return { status: "skipped-binary", filePath: geminiPath };
+      }
+      existingText = rawBuf.toString("utf8");
+    }
+    const cliCmd = resolveSwarmCliCommand(options.pluginDir, env, platform);
+    const block = renderWorkspaceSwarmRulesBlock(cliCmd);
+    const upserted = upsertMarkedBlock(
+      existingText,
+      block,
+      SWARM_RULES_START_MARKER,
+      SWARM_RULES_END_MARKER
+    );
+    if (existingText !== null && !upserted.changed) {
+      return { status: "unchanged", filePath: geminiPath };
+    }
+    if (Buffer.byteLength(upserted.content, "utf8") > ANTIGRAVITY_RULE_CAP_BYTES) {
+      return { status: "skipped-size-cap", filePath: geminiPath };
+    }
+    const gitInfo = await resolveGitRepoInfo(resolvedWs);
+    let excludePath;
+    let excludeEntry;
+    let excludeUpdated = false;
+    if (gitInfo) {
+      const relPosix = path5.relative(gitInfo.repoRoot, geminiPath).split(path5.sep).join("/");
+      const tracked = await isGitTrackedFile(gitInfo.repoRoot, relPosix);
+      if (tracked === "tracked") {
+        return { status: "skipped-tracked", filePath: geminiPath };
+      }
+      if (existingText !== null && tracked === "unknown") {
+        return { status: "skipped-tracked", filePath: geminiPath };
+      }
+      if (existingText === null) {
+        const exRes = await ensureGitInfoExcludeEntry(gitInfo.gitCommonDir, relPosix);
+        if (exRes?.added) {
+          excludePath = exRes.excludePath;
+          excludeEntry = exRes.entry;
+          excludeUpdated = true;
+        }
+      }
+    }
+    await writeFileAtomically(geminiPath, upserted.content);
+    await recordTrackedSwarmRule(
+      {
+        workspaceDir: resolvedWs,
+        filePath: geminiPath,
+        createdFile: existingText === null,
+        ...excludePath ? { excludePath } : {},
+        ...excludeEntry ? { excludeEntry } : {},
+        updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+      },
+      env,
+      platform
+    );
+    return {
+      status: existingText === null ? "created" : "updated",
+      filePath: geminiPath,
+      excludeUpdated
+    };
+  } catch {
+    return { status: "error" };
+  }
+}
+
+// src/utils/updater-core.ts
+import crypto2 from "node:crypto";
+import { spawn as spawn2 } from "node:child_process";
+import { promises as fs5, realpathSync } from "node:fs";
+import os7 from "node:os";
+import path7 from "node:path";
+
+// src/utils/node-path.ts
+import os6 from "node:os";
+import path6 from "node:path";
+var CONTROL_CHAR_RE = /[\0\r\n]/;
+function getEnvValue2(env, key, platform) {
+  if (env[key] !== void 0) return env[key];
+  if (platform !== "win32") return void 0;
+  const upper = key.toUpperCase();
+  for (const [k, v] of Object.entries(env)) {
+    if (k.toUpperCase() === upper && v !== void 0) {
+      return v;
+    }
+  }
+  return void 0;
+}
+function getNodeHomeDir(env = process.env, platform = process.platform) {
+  if (platform === "win32") {
+    const userProfile = getEnvValue2(env, "USERPROFILE", platform)?.trim();
+    if (userProfile) return userProfile;
+    const hd = getEnvValue2(env, "HOMEDRIVE", platform);
+    const hp = getEnvValue2(env, "HOMEPATH", platform);
+    const driveHome = hd && hp ? `${hd}${hp}`.trim() : "";
+    if (driveHome) return driveHome;
+    const home = getEnvValue2(env, "HOME", platform)?.trim();
+    if (home) return home;
+    return os6.homedir();
+  }
+  return env.HOME?.trim() || env.USERPROFILE?.trim() || os6.homedir();
+}
+function expandHomePrefix(rawPath, env = process.env, platform = process.platform) {
+  const trimmed = String(rawPath || "").trim();
+  if (!trimmed) return "";
+  const home = getNodeHomeDir(env, platform);
+  if (trimmed === "~") return home;
+  if (trimmed.startsWith("~/") || platform === "win32" && trimmed.startsWith("~\\")) {
+    return path6.join(home, trimmed.slice(2));
+  }
+  return trimmed;
+}
+function parseNodePathPreference(raw, env = process.env, platform = process.platform) {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith("-") || CONTROL_CHAR_RE.test(trimmed)) {
+    return "";
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower === "auto") return "auto";
+  if (lower === "node" || lower === "bare") return "node";
+  const expanded = expandHomePrefix(trimmed, env, platform);
+  if (!expanded || CONTROL_CHAR_RE.test(expanded) || !path6.isAbsolute(expanded)) {
+    return "";
+  }
+  return path6.normalize(expanded);
+}
+
+// src/utils/rules-profile.ts
+function parseRulesProfile(raw) {
+  if (typeof raw !== "string") return null;
+  const v = raw.trim().toLowerCase();
+  if (v === "default" || v === "compact") return v;
+  return null;
+}
+
+// src/utils/updater-core.ts
 var DEFAULT_REPO_URL = "https://github.com/INK-Q/agy-fast.git";
 var DEFAULT_CHECK_INTERVAL_HOURS = 4;
 var LOCK_STALE_MS = 10 * 60 * 1e3;
@@ -2211,19 +3703,19 @@ function getHomeDir(env = process.env, platform = process.platform) {
     if (driveHome) return driveHome;
     const home = env.HOME?.trim();
     if (home) return home;
-    return os5.homedir();
+    return os7.homedir();
   }
-  return env.HOME?.trim() || env.USERPROFILE?.trim() || os5.homedir();
+  return env.HOME?.trim() || env.USERPROFILE?.trim() || os7.homedir();
 }
 function canonicalizePathForStateKey(targetPath, platform = process.platform) {
-  const resolved = path5.resolve(targetPath);
+  const resolved = path7.resolve(targetPath);
   const tail = [];
   let cur = resolved;
   let canonical = resolved;
   while (true) {
     try {
       const real = typeof realpathSync.native === "function" ? realpathSync.native(cur) : realpathSync(cur);
-      canonical = tail.length > 0 ? path5.join(real, ...tail.reverse()) : real;
+      canonical = tail.length > 0 ? path7.join(real, ...tail.reverse()) : real;
       break;
     } catch (err) {
       const code = err?.code;
@@ -2231,24 +3723,24 @@ function canonicalizePathForStateKey(targetPath, platform = process.platform) {
         canonical = resolved;
         break;
       }
-      const parent = path5.dirname(cur);
+      const parent = path7.dirname(cur);
       if (parent === cur) {
         canonical = resolved;
         break;
       }
-      tail.push(path5.basename(cur));
+      tail.push(path7.basename(cur));
       cur = parent;
     }
   }
-  const normalized = path5.resolve(canonical);
+  const normalized = path7.resolve(canonical);
   return platform === "win32" || platform === "darwin" ? normalized.toLowerCase() : normalized;
 }
 function getUpdaterPaths(env = process.env, pluginDir) {
   const custom = env.AGY_FAST_CACHE_DIR?.trim();
-  const cacheDir = custom ? path5.resolve(custom) : path5.join(getHomeDir(env), ".gemini", "cache", "agy-fast");
+  const cacheDir = custom ? path7.resolve(custom) : path7.join(getHomeDir(env), ".gemini", "cache", "agy-fast");
   let stateDir = cacheDir;
   if (!custom && pluginDir && pluginDir.trim()) {
-    const defaultGlobalPluginDir = path5.join(
+    const defaultGlobalPluginDir = path7.join(
       getHomeDir(env),
       ".gemini",
       "config",
@@ -2258,15 +3750,15 @@ function getUpdaterPaths(env = process.env, pluginDir) {
     const canonPlugin = canonicalizePathForStateKey(pluginDir);
     const canonDefault = canonicalizePathForStateKey(defaultGlobalPluginDir);
     if (canonPlugin !== canonDefault) {
-      const installKey = crypto.createHash("sha256").update(canonPlugin).digest("hex").slice(0, 16);
-      stateDir = path5.join(cacheDir, "installs", installKey);
+      const installKey = crypto2.createHash("sha256").update(canonPlugin).digest("hex").slice(0, 16);
+      stateDir = path7.join(cacheDir, "installs", installKey);
     }
   }
   return {
     cacheDir,
-    stateFile: path5.join(stateDir, "update-state.json"),
-    configFile: path5.join(cacheDir, "config.json"),
-    lockFile: path5.join(stateDir, "update.lock")
+    stateFile: path7.join(stateDir, "update-state.json"),
+    configFile: path7.join(cacheDir, "config.json"),
+    lockFile: path7.join(stateDir, "update.lock")
   };
 }
 function parseSemver(raw) {
@@ -2289,7 +3781,10 @@ function compareSemver(a, b) {
 }
 var MAX_CHECKSUMS_BYTES = 64 * 1024;
 function parseAutoUpdateMode(raw) {
-  if (!raw) return null;
+  if (typeof raw === "boolean") {
+    return raw ? "auto" : "off";
+  }
+  if (typeof raw !== "string") return null;
   const norm = raw.trim().toLowerCase();
   if (norm === "auto" || norm === "on" || norm === "1" || norm === "true") {
     return "auto";
@@ -2303,7 +3798,7 @@ function parseAutoUpdateMode(raw) {
   return null;
 }
 function parseUpdateChannel(raw) {
-  if (!raw) return null;
+  if (typeof raw !== "string") return null;
   const norm = raw.trim().toLowerCase();
   if (norm === "release" || norm === "stable") return "release";
   if (norm === "main" || norm === "nightly" || norm === "edge") return "main";
@@ -2311,8 +3806,8 @@ function parseUpdateChannel(raw) {
 }
 async function readJsonFile(filePath) {
   try {
-    const raw = await fs4.readFile(filePath, "utf8");
-    const parsed = JSON.parse(raw);
+    const raw = await fs5.readFile(filePath, "utf8");
+    const parsed = JSON.parse(raw.replace(/^\uFEFF/, ""));
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
       return parsed;
     }
@@ -2321,21 +3816,24 @@ async function readJsonFile(filePath) {
   return null;
 }
 var tmpWriteSeq = 0;
-async function writeJsonAtomically(filePath, data) {
-  await fs4.mkdir(path5.dirname(filePath), { recursive: true });
+async function writeTextAtomically(filePath, content) {
+  await fs5.mkdir(path7.dirname(filePath), { recursive: true });
   const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${++tmpWriteSeq}`;
-  await fs4.writeFile(tmpPath, `${JSON.stringify(data, null, 2)}
-`, "utf8");
+  await fs5.writeFile(tmpPath, content, "utf8");
   try {
-    await fs4.rename(tmpPath, filePath);
+    await fs5.rename(tmpPath, filePath);
   } catch {
     try {
-      await fs4.copyFile(tmpPath, filePath);
+      await fs5.copyFile(tmpPath, filePath);
     } finally {
-      await fs4.rm(tmpPath, { force: true }).catch(() => {
+      await fs5.rm(tmpPath, { force: true }).catch(() => {
       });
     }
   }
+}
+async function writeJsonAtomically(filePath, data) {
+  await writeTextAtomically(filePath, `${JSON.stringify(data, null, 2)}
+`);
 }
 async function readUpdaterConfig(env = process.env) {
   const paths = getUpdaterPaths(env);
@@ -2370,7 +3868,7 @@ async function resolveUpdaterSettings(env = process.env) {
   const cfgMode = parseAutoUpdateMode(cfg.autoUpdate);
   const mode = envMode ?? cfgMode ?? "notify";
   const envHours = Number.parseFloat(env.AGY_FAST_UPDATE_INTERVAL_HOURS ?? "");
-  const rawHours = Number.isFinite(envHours) && envHours >= 0.01 ? envHours : typeof cfg.checkIntervalHours === "number" && cfg.checkIntervalHours >= 0.01 ? cfg.checkIntervalHours : DEFAULT_CHECK_INTERVAL_HOURS;
+  const rawHours = Number.isFinite(envHours) && envHours >= 0.01 ? envHours : typeof cfg.checkIntervalHours === "number" && Number.isFinite(cfg.checkIntervalHours) && cfg.checkIntervalHours >= 0.01 ? cfg.checkIntervalHours : DEFAULT_CHECK_INTERVAL_HOURS;
   const checkIntervalHours = Math.max(0.01, Math.min(24 * 30, rawHours));
   const envChan = parseUpdateChannel(env.AGY_FAST_UPDATE_CHANNEL);
   const cfgChan = parseUpdateChannel(cfg.channel);
@@ -2381,7 +3879,14 @@ async function resolveUpdaterSettings(env = process.env) {
   const envToolProfile = parseToolProfile(env.AGY_FAST_PROFILE);
   const cfgToolProfile = parseToolProfile(cfg.toolProfile);
   const toolProfile = envToolProfile ?? cfgToolProfile ?? "full";
-  const repoUrl = env.AGY_FAST_REPO?.trim() || cfg.repoUrl?.trim() || DEFAULT_REPO_URL;
+  const envRulesProfile = parseRulesProfile(env.AGY_FAST_RULES_PROFILE);
+  const cfgRulesProfile = parseRulesProfile(cfg.rulesProfile);
+  const rulesProfile = envRulesProfile ?? cfgRulesProfile ?? "default";
+  const envNodePath = parseNodePathPreference(env.AGY_FAST_NODE_PATH, env);
+  const cfgNodePath = parseNodePathPreference(cfg.nodePath, env);
+  const nodePath = envNodePath || cfgNodePath || "auto";
+  const cfgRepoUrl = typeof cfg.repoUrl === "string" ? cfg.repoUrl.trim() : "";
+  const repoUrl = env.AGY_FAST_REPO?.trim() || cfgRepoUrl || DEFAULT_REPO_URL;
   return {
     mode,
     checkIntervalHours,
@@ -2389,12 +3894,14 @@ async function resolveUpdaterSettings(env = process.env) {
     channel,
     repoUrl,
     toolLoading,
-    toolProfile
+    toolProfile,
+    rulesProfile,
+    nodePath
   };
 }
 async function readInstalledVersion(pluginDir) {
   const manifest = await readJsonFile(
-    path5.join(pluginDir, "plugin.json")
+    path7.join(pluginDir, "plugin.json")
   );
   if (manifest && typeof manifest.version === "string" && manifest.version.trim()) {
     return manifest.version.trim();
@@ -2421,7 +3928,7 @@ async function consumeSnapshotUpdateNotice(pluginDir, currentVersion, env = proc
     );
     return `[agy-fast] Auto-updated v${state.lastAppliedFrom} -> v${currentVersion} (rules/hooks active now; reload Desktop/IDE window if MCP was already running).`;
   }
-  const installerPath = path5.join(pluginDir, "scripts", "install.mjs");
+  const installerPath = path7.join(pluginDir, "scripts", "install.mjs");
   const isManualInstall = state.availableInstallKind === "symlink" || state.availableInstallKind === "dev-source" || state.availableInstallKind === "git-dirty";
   if (state.availableVersion && compareSemver(state.availableVersion, currentVersion) > 0) {
     if (state.skippedVersion === state.availableVersion || state.notifiedAvailableVersion === state.availableVersion) {
@@ -2460,7 +3967,7 @@ async function consumeSnapshotUpdateNotice(pluginDir, currentVersion, env = proc
   return null;
 }
 function spawnBackgroundUpdateCheck(pluginDir, env = process.env) {
-  const updaterPath = path5.join(pluginDir, "dist", "updater.mjs");
+  const updaterPath = path7.join(pluginDir, "dist", "updater.mjs");
   try {
     const child = spawn2(
       process.execPath,
@@ -2582,8 +4089,8 @@ async function main() {
       writeAndExit("{}\n");
       return;
     }
-    const pluginDir = path6.resolve(
-      path6.dirname(fileURLToPath(import.meta.url)),
+    const pluginDir = path8.resolve(
+      path8.dirname(fileURLToPath(import.meta.url)),
       ".."
     );
     const workspaceDir = await resolveSessionWorkspaceDir(
@@ -2607,11 +4114,19 @@ async function main() {
       writeAndExit("{}\n");
       return;
     }
+    if (!isSubagentSession(payload)) {
+      await syncWorkspaceSwarmRules({
+        workspaceDir,
+        pluginDir,
+        env: process.env
+      }).catch(() => {
+      });
+    }
     const ruleLimitNotice = formatRuleLimitNotice(oversizedRuleFiles);
     let updateNotice = null;
     try {
-      const settings = await resolveUpdaterSettings();
-      if (settings.mode !== "off") {
+      const settings = isSubagentSession(payload) ? null : await resolveUpdaterSettings();
+      if (settings && settings.mode !== "off") {
         const [currentVersion, state] = await Promise.all([
           readInstalledVersion(pluginDir),
           readUpdateState(process.env, pluginDir)
@@ -2622,8 +4137,8 @@ async function main() {
           process.env
         );
         if (shouldTriggerBackgroundCheck(state, Date.now(), settings.checkIntervalMs)) {
-          const updaterPath = path6.join(pluginDir, "dist", "updater.mjs");
-          const hasUpdater = await fs5.access(updaterPath).then(() => true).catch(() => false);
+          const updaterPath = path8.join(pluginDir, "dist", "updater.mjs");
+          const hasUpdater = await fs6.access(updaterPath).then(() => true).catch(() => false);
           if (hasUpdater) {
             await writeUpdateState(
               {
