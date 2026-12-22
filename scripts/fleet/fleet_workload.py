@@ -29,7 +29,7 @@ from typing import Any
 from . import fleet_common
 from .fleet_common import FleetError, effective_state_root, node_identity, utc_now
 from .fleet_control import node_registry
-from .fleet_leases import read_lease_state
+from .fleet_lease import lease_lock, node_leases_from_store, public_lease, read_lease_store
 from .fleet_runner import read_routes
 
 PROTO = "ht" + "tp://"
@@ -311,37 +311,31 @@ def refresh_lease_cache_snapshot() -> dict[str, Any]:
     ctrl_dir = state_root / "controller"
     ctrl_dir.mkdir(parents=True, exist_ok=True)
     snap_path = ctrl_dir / "lease_snapshot.json"
-    try:
-        lease_state = read_lease_state(state_root=state_root)
-    except Exception:
-        lease_state = {}
-    raw_leases = lease_state.get("leases") or []
-    sanitized: list[dict[str, Any]] = []
-    if isinstance(raw_leases, dict):
-        iterable = raw_leases.values()
-    elif isinstance(raw_leases, list):
-        iterable = raw_leases
-    else:
-        iterable = []
-    for item in iterable:
-        if isinstance(item, dict):
-            clean = {k: v for k, v in item.items() if k != "nonce"}
-            sanitized.append(clean)
-    payload = {
-        "schema": "opl_fleet_lease_cache_snapshot.v1",
-        "controller": node_identity(),
-        "updated_at": utc_now().isoformat(),
-        "generation": int(lease_state.get("generation") or 0),
-        "active_count": sum(1 for x in sanitized if x.get("state") == "leased"),
-        "leases": sanitized,
-    }
-    tmp = snap_path.with_name(f".{snap_path.name}.{os.getpid()}.tmp")
-    raw_bytes = (json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    with tmp.open("wb") as fh:
-        fh.write(raw_bytes)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, snap_path)
+    now_dt = utc_now()
+    with lease_lock(state_root=state_root, exclusive=True):
+        try:
+            lease_state = read_lease_store(state_root=state_root)
+        except Exception:
+            lease_state = {}
+        sanitized = [
+            public_lease(item, now=now_dt)
+            for item in node_leases_from_store(lease_state, now=now_dt, active_only=False)
+        ]
+        payload = {
+            "schema": "opl_fleet_lease_cache_snapshot.v1",
+            "controller": node_identity(),
+            "updated_at": now_dt.isoformat(),
+            "generation": int(lease_state.get("generation") or 0),
+            "active_count": sum(1 for x in sanitized if x.get("state") == "leased"),
+            "leases": sanitized,
+        }
+        tmp = snap_path.with_name(f".{snap_path.name}.{os.getpid()}.tmp")
+        raw_bytes = (json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        with tmp.open("wb") as fh:
+            fh.write(raw_bytes)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, snap_path)
     return {"ok": True, "path": str(snap_path), "generation": payload["generation"], "active_count": payload["active_count"]}
 
 
