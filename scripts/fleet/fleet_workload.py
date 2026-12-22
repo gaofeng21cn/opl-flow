@@ -49,6 +49,14 @@ function Write-PortProxyAudit([string]$Action, [string]$Ip, [string]$Detail) {
     Add-Content -LiteralPath $auditFile -Value $rec -Encoding UTF8
 }
 
+$wslSvc = Get-Service -Name 'WslService' -ErrorAction SilentlyContinue
+if ($wslSvc -and $wslSvc.Status -eq 'Running') {
+    $kaTask = Get-ScheduledTask -TaskName 'OPL-WSL-Ubuntu-Keepalive' -ErrorAction SilentlyContinue
+    if ($kaTask -and $kaTask.State -ne 'Running') {
+        Start-ScheduledTask -TaskName 'OPL-WSL-Ubuntu-Keepalive' -ErrorAction SilentlyContinue
+    }
+}
+
 $rawIp = (& wsl.exe -d Ubuntu -- hostname -I 2>$null) -join ' '
 $wslIp = ($rawIp -split '\s+' | Where-Object { $_ -match '^(172|10|192\.168)\.' } | Select-Object -First 1)
 if (-not $wslIp) {
@@ -57,12 +65,18 @@ if (-not $wslIp) {
 }
 
 $showOut = (& netsh interface portproxy show v4tov4 2>$null) -join "`n"
-$requiredPorts = @(18930, 18940)
+$requiredPorts = [System.Collections.Generic.List[int]]::new()
+foreach ($bp in @(18930, 18940)) { [void]$requiredPorts.Add($bp) }
+if ($showOut -match '(?m)^\s*\S+\s+8095\s+\S+\s+8095\s*$' -or (Get-ScheduledTask -TaskName 'ZJCS-VLM-Rescue-8095' -ErrorAction SilentlyContinue)) {
+    [void]$requiredPorts.Add(8095)
+}
+$portsAlt = ($requiredPorts -join '|')
+$portsCsv = ($requiredPorts -join ',')
 $needsUpdate = $false
 $shadowEntries = @()
 
 foreach ($line in ($showOut -split "`r?`n")) {
-    if ($line -match '^\s*(\S+)\s+(18930|18940)\s+(\S+)\s+(\d+)\s*$') {
+    if ($line -match "^\s*(\S+)\s+($portsAlt)\s+(\S+)\s+(\d+)\s*$") {
         $listenAddr = $Matches[1]
         $listenPort = [int]$Matches[2]
         if ($listenAddr -ne '0.0.0.0') {
@@ -80,7 +94,7 @@ foreach ($p in $requiredPorts) {
 }
 
 if (-not $needsUpdate) {
-    Write-PortProxyAudit 'NO_OP' $wslIp 'connectaddress matches current WSL2 IP on 18930,18940 (0 RST)'
+    Write-PortProxyAudit 'NO_OP' $wslIp "connectaddress matches current WSL2 IP on $portsCsv (0 RST)"
     exit 0
 }
 
@@ -622,6 +636,7 @@ $ppAudit = if (Test-Path 'C:\\ProgramData\\OPL\\network\\portproxy-sync.jsonl') 
 $chkPath = 'C:\\ProgramData\\OPL\\idle-sleep\\check-idle-sleep.ps1'
 $chkSrc = if (Test-Path $chkPath) {{ Get-Content -LiteralPath $chkPath -Raw }} else {{ '' }}
 $vhdxTask = Get-ScheduledTask -TaskName 'OPL-WSL-VHDX-Idle-Compact' -ErrorAction SilentlyContinue
+$kaTask = Get-ScheduledTask -TaskName 'OPL-WSL-Ubuntu-Keepalive' -ErrorAction SilentlyContinue
 $vhdxState = if (Test-Path 'C:\\ProgramData\\OPL\\vhdx-compact\\state.json') {{ Get-Content 'C:\\ProgramData\\OPL\\vhdx-compact\\state.json' -Raw | ConvertFrom-Json }} else {{ $null }}
 $aspmLines = @(& powercfg /qh SCHEME_CURRENT SUB_PCIEXPRESS ASPM 2>$null | Where-Object {{ $_ -match '0x[0-9a-fA-F]+' }})
 @{{
@@ -629,7 +644,9 @@ $aspmLines = @(& powercfg /qh SCHEME_CURRENT SUB_PCIEXPRESS ASPM 2>$null | Where
     node_id = '{nid}'
     host = $env:COMPUTERNAME
     idempotent_portproxy_installed = [bool]($ppSrc -match 'NO_OP' -and $ppSrc -notmatch '(?m)^\\s*netsh interface portproxy delete v4tov4 listenport=18930')
+    portproxy_keepalive_self_heal_intact = [bool]($ppSrc -match 'OPL-WSL-Ubuntu-Keepalive')
     portproxy_audit_tail = $ppAudit
+    wsl_ubuntu_keepalive_task_state = if ($kaTask) {{ [string]$kaTask.State }} else {{ 'NotPresent' }}
     s4_wslservice_stop_intact = [bool]($chkSrc -match "Stop-Service -Name 'WslService'")
     s4_job_aware_active_lease_intact = [bool]($chkSrc -match 'ActiveLeaseFile' -and $chkSrc -match 'Get-LocalDaemonHealth 18930')
     zombie_vhdx_compact_task_state = if ($vhdxTask) {{ [string]$vhdxTask.State }} else {{ 'NotPresent' }}

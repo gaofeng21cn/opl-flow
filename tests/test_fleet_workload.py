@@ -270,3 +270,18 @@ class FleetWorkloadTests(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_idempotent_portproxy_template_has_keepalive_self_heal_and_8095_preservation(self) -> None:
+        if str(REPO_ROOT / "scripts") not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT / "scripts"))
+        from fleet.fleet_workload import IDEMPOTENT_PORTPROXY_PS1
+
+        self.assertIn("Get-Service -Name 'WslService'", IDEMPOTENT_PORTPROXY_PS1)
+        self.assertIn("$wslSvc.Status -eq 'Running'", IDEMPOTENT_PORTPROXY_PS1)
+        self.assertIn("Start-ScheduledTask -TaskName 'OPL-WSL-Ubuntu-Keepalive'", IDEMPOTENT_PORTPROXY_PS1)
+        self.assertIn("NO_OP", IDEMPOTENT_PORTPROXY_PS1)
+        self.assertNotIn("netsh interface portproxy delete v4tov4 listenport=18930", IDEMPOTENT_PORTPROXY_PS1)
+        self.assertIn("ZJCS-VLM-Rescue-8095", IDEMPOTENT_PORTPROXY_PS1)
+        self.assertIn("8095", IDEMPOTENT_PORTPROXY_PS1)
+        self.assertIn("($portsAlt)", IDEMPOTENT_PORTPROXY_PS1)
+        self.assertIn("$portsCsv", IDEMPOTENT_PORTPROXY_PS1)
