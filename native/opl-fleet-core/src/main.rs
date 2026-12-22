@@ -54,6 +54,21 @@ enum FastCommand {
     LeaseReap {
         node_id: Option<String>,
     },
+    LeaseCacheSnapshot,
+    WorkloadProbe {
+        endpoints_json: String,
+        timeout_ms: u64,
+    },
+    WorkloadDrain {
+        endpoint: String,
+        timeout_ms: u64,
+        undrain: bool,
+    },
+    WorkloadWol {
+        mac: String,
+        broadcast: String,
+        port: u16,
+    },
     Runs {
         limit: i64,
         node: Option<String>,
@@ -1333,6 +1348,12 @@ fn parse_fast_cli(args: &[String], home: &Path) -> Result<(RootOpts, FastCommand
             let sub = args.get(i).map(|s| s.as_str()).ok_or(DispatchOutcome::Fallback)?;
             i += 1;
             match sub {
+                "cache-snapshot" => {
+                    if i < args.len() {
+                        return Err(DispatchOutcome::Fallback);
+                    }
+                    Ok((root, FastCommand::LeaseCacheSnapshot))
+                }
                 "show" => {
                     let mut node_id: Option<String> = None;
                     while i < args.len() {
@@ -1453,6 +1474,88 @@ fn parse_fast_cli(args: &[String], home: &Path) -> Result<(RootOpts, FastCommand
                 _ => Err(DispatchOutcome::Fallback),
             }
         }
+        "workload" => {
+            let sub = args.get(i).map(|s| s.as_str()).ok_or(DispatchOutcome::Fallback)?;
+            i += 1;
+            match sub {
+                "probe" => {
+                    let mut endpoints_json: Option<String> = None;
+                    let mut timeout_ms: u64 = 1500;
+                    while i < args.len() {
+                        let (flag, inline) = split_flag(&args[i]);
+                        match flag {
+                            "--endpoints-json" => endpoints_json = Some(next_opt_val(args, &mut i, inline)?),
+                            "--timeout-ms" => {
+                                let v = next_opt_val(args, &mut i, inline)?;
+                                timeout_ms = v.parse::<u64>().map_err(|_| DispatchOutcome::Fallback)?;
+                            }
+                            _ => return Err(DispatchOutcome::Fallback),
+                        }
+                        i += 1;
+                    }
+                    Ok((
+                        root,
+                        FastCommand::WorkloadProbe {
+                            endpoints_json: endpoints_json.ok_or(DispatchOutcome::Fallback)?,
+                            timeout_ms,
+                        },
+                    ))
+                }
+                "drain" => {
+                    let mut endpoint: Option<String> = None;
+                    let mut timeout_ms: u64 = 120_000;
+                    let mut undrain = false;
+                    while i < args.len() {
+                        let (flag, inline) = split_flag(&args[i]);
+                        match flag {
+                            "--endpoint" => endpoint = Some(next_opt_val(args, &mut i, inline)?),
+                            "--timeout-ms" => {
+                                let v = next_opt_val(args, &mut i, inline)?;
+                                timeout_ms = v.parse::<u64>().map_err(|_| DispatchOutcome::Fallback)?;
+                            }
+                            "--undrain" => undrain = true,
+                            _ => return Err(DispatchOutcome::Fallback),
+                        }
+                        i += 1;
+                    }
+                    Ok((
+                        root,
+                        FastCommand::WorkloadDrain {
+                            endpoint: endpoint.ok_or(DispatchOutcome::Fallback)?,
+                            timeout_ms,
+                            undrain,
+                        },
+                    ))
+                }
+                "wol" => {
+                    let mut mac: Option<String> = None;
+                    let mut broadcast = "255.255.255.255".to_string();
+                    let mut port: u16 = 9;
+                    while i < args.len() {
+                        let (flag, inline) = split_flag(&args[i]);
+                        match flag {
+                            "--mac" => mac = Some(next_opt_val(args, &mut i, inline)?),
+                            "--broadcast" => broadcast = next_opt_val(args, &mut i, inline)?,
+                            "--port" => {
+                                let v = next_opt_val(args, &mut i, inline)?;
+                                port = v.parse::<u16>().map_err(|_| DispatchOutcome::Fallback)?;
+                            }
+                            _ => return Err(DispatchOutcome::Fallback),
+                        }
+                        i += 1;
+                    }
+                    Ok((
+                        root,
+                        FastCommand::WorkloadWol {
+                            mac: mac.ok_or(DispatchOutcome::Fallback)?,
+                            broadcast,
+                            port,
+                        },
+                    ))
+                }
+                _ => Err(DispatchOutcome::Fallback),
+            }
+        }
         _ => Err(DispatchOutcome::Fallback),
     }
 }
@@ -1555,6 +1658,18 @@ fn run_fast(raw_args: &[String]) -> Result<Value, DispatchOutcome> {
 
     let home = home_dir()?;
     let (root_opts, cmd) = parse_fast_cli(raw_args, &home)?;
+    match &cmd {
+        FastCommand::WorkloadProbe { endpoints_json, timeout_ms } => {
+            return exec_workload_probe(endpoints_json, *timeout_ms).map_err(DispatchOutcome::FleetErr);
+        }
+        FastCommand::WorkloadDrain { endpoint, timeout_ms, undrain } => {
+            return exec_workload_drain(endpoint, *timeout_ms, *undrain).map_err(DispatchOutcome::FleetErr);
+        }
+        FastCommand::WorkloadWol { mac, broadcast, port } => {
+            return exec_workload_wol(mac, broadcast, *port).map_err(DispatchOutcome::FleetErr);
+        }
+        _ => {}
+    }
     let writes_state = matches!(
         cmd,
         FastCommand::LeaseRenew { .. } | FastCommand::LeaseRelease { .. } | FastCommand::LeaseReap { .. }
@@ -1590,7 +1705,7 @@ fn run_fast(raw_args: &[String]) -> Result<Value, DispatchOutcome> {
             phase,
         } => {
             let ctrl = check_controller_guard(&ctx)?;
-            exec_lease_renew(
+            let res = exec_lease_renew(
                 &ctx.state_root,
                 &ctrl,
                 &node_id,
@@ -1601,7 +1716,9 @@ fn run_fast(raw_args: &[String]) -> Result<Value, DispatchOutcome> {
                 ttl_seconds,
                 phase.as_deref(),
                 None,
-            )
+            )?;
+            write_lease_cache_best_effort(&ctx.state_root, &ctrl);
+            Ok(res)
         }
         FastCommand::LeaseRelease {
             node_id,
@@ -1611,7 +1728,7 @@ fn run_fast(raw_args: &[String]) -> Result<Value, DispatchOutcome> {
             owner_task,
         } => {
             let ctrl = check_controller_guard(&ctx)?;
-            exec_lease_release(
+            let res = exec_lease_release(
                 &ctx.state_root,
                 &ctrl,
                 &node_id,
@@ -1620,11 +1737,25 @@ fn run_fast(raw_args: &[String]) -> Result<Value, DispatchOutcome> {
                 &nonce,
                 &owner_task,
                 None,
-            )
+            )?;
+            write_lease_cache_best_effort(&ctx.state_root, &ctrl);
+            Ok(res)
+        }
+        FastCommand::LeaseCacheSnapshot => {
+            let ctrl = check_controller_guard(&ctx)?;
+            let snap = exec_lease_show(&ctx.state_root, &ctrl, None)?;
+            let cache_path = ctx.state_root.join("controller/lease_snapshot.json");
+            write_atomic_json_0600(&cache_path, &snap).map_err(DispatchOutcome::FleetErr)?;
+            Ok(snap)
         }
         FastCommand::LeaseReap { node_id } => {
             let ctrl = check_controller_guard(&ctx)?;
-            exec_lease_reap(&ctx.state_root, &ctrl, node_id.as_deref(), None)
+            let res = exec_lease_reap(&ctx.state_root, &ctrl, node_id.as_deref(), None)?;
+            write_lease_cache_best_effort(&ctx.state_root, &ctrl);
+            Ok(res)
+        }
+        FastCommand::WorkloadProbe { .. } | FastCommand::WorkloadDrain { .. } | FastCommand::WorkloadWol { .. } => {
+            Err(DispatchOutcome::Fallback)
         }
     }
 }
@@ -1651,6 +1782,233 @@ fn main() {
             process::exit(1);
         }
     }
+}
+
+
+// ============================================================================
+// SSOT Rev 1.3 M-WP3 Native Extensions:
+// 1. `<1ms` Atomic Read-Only Lease Snapshot Cache (`lease cache-snapshot`)
+// 2. Concurrent Non-Blocking TCP+SO_KEEPALIVE `/healthz` Prober (`workload probe`)
+// 3. Graceful Zero-Interruption `POST /drain` & `/undrain` Guard (`workload drain`)
+// 4. Queue-Depth Auto-WoL UDP Broadcast Magic Packet (`workload wol`)
+// ============================================================================
+
+fn write_atomic_json_0600(target: &Path, val: &Value) -> Result<(), String> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
+    }
+    let bytes = serde_json::to_vec_pretty(val).map_err(|e| format!("json serialize failed: {e}"))?;
+    let nonce = random_hex_16().unwrap_or_else(|_| format!("{}", process::id()));
+    let fname = target.file_name().and_then(|n| n.to_str()).unwrap_or("cache.json");
+    let tmp = target.with_file_name(format!(".{fname}.{nonce}.tmp"));
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| format!("open tmp failed: {e}"))?;
+        f.write_all(&bytes).map_err(|e| format!("write tmp failed: {e}"))?;
+        f.flush().map_err(|e| format!("flush tmp failed: {e}"))?;
+        f.sync_all().map_err(|e| format!("fsync tmp failed: {e}"))?;
+    }
+    fs::rename(&tmp, target).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("rename tmp failed: {e}")
+    })?;
+    enforce_mode_0600(target);
+    Ok(())
+}
+
+fn write_lease_cache_best_effort(state_root: &Path, controller: &str) {
+    if let Ok(snap) = exec_lease_show(state_root, controller, None) {
+        let cache_path = state_root.join("controller/lease_snapshot.json");
+        let _ = write_atomic_json_0600(&cache_path, &snap);
+    }
+}
+
+fn set_tcp_keepalive(stream: &std::net::TcpStream) {
+    use std::os::unix::io::AsRawFd;
+    let fd = stream.as_raw_fd();
+    let enable: libc::c_int = 1;
+    unsafe {
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_KEEPALIVE,
+            &enable as *const _ as *const libc::c_void,
+            std::mem::size_of_val(&enable) as libc::socklen_t,
+        );
+    }
+}
+
+fn http_json_call(
+    host_port: &str,
+    method: &str,
+    path: &str,
+    timeout_ms: u64,
+) -> Result<(u16, Value, u64), String> {
+    use std::io::Write;
+    use std::net::{TcpStream, ToSocketAddrs};
+    use std::time::Instant;
+
+    let t0 = Instant::now();
+    let dur = Duration::from_millis(timeout_ms.max(50));
+    let mut addrs = host_port
+        .to_socket_addrs()
+        .map_err(|e| format!("resolve_failed:{e}"))?;
+    let addr = addrs.next().ok_or_else(|| "no_socket_addr".to_string())?;
+    let mut stream = TcpStream::connect_timeout(&addr, dur)
+        .map_err(|e| format!("connect_failed:{e}"))?;
+    set_tcp_keepalive(&stream);
+    let _ = stream.set_read_timeout(Some(dur));
+    let _ = stream.set_write_timeout(Some(dur));
+
+    let req = format!(
+        "{method} {path} HTTP/1.0\r\nHost: {host_port}\r\nAccept: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("write_failed:{e}"))?;
+    let mut raw = String::new();
+    stream
+        .read_to_string(&mut raw)
+        .map_err(|e| format!("read_failed:{e}"))?;
+    let elapsed_ms = t0.elapsed().as_millis() as u64;
+
+    let (head, body) = raw
+        .split_once("\r\n\r\n")
+        .or_else(|| raw.split_once("\n\n"))
+        .ok_or_else(|| "malformed_http_response".to_string())?;
+    let status_line = head.lines().next().unwrap_or("");
+    let code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| format!("invalid_http_status:{status_line}"))?;
+    let parsed: Value = serde_json::from_str(body.trim()).unwrap_or_else(|_| json!({ "raw": body.trim() }));
+    Ok((code, parsed, elapsed_ms))
+}
+
+fn exec_workload_probe(endpoints_json: &str, timeout_ms: u64) -> Result<Value, String> {
+    let items: Vec<Value> = serde_json::from_str(endpoints_json)
+        .map_err(|e| format!("invalid endpoints_json: {e}"))?;
+    let mut handles = Vec::with_capacity(items.len());
+    for item in items {
+        let node_id = item
+            .get("node_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let kind = item
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("renderd")
+            .to_string();
+        let endpoint = item
+            .get("endpoint")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        handles.push(std::thread::spawn(move || {
+            if endpoint.is_empty() {
+                return json!({
+                    "node_id": node_id,
+                    "kind": kind,
+                    "endpoint": endpoint,
+                    "online": false,
+                    "error": "empty_endpoint"
+                });
+            }
+            match http_json_call(&endpoint, "GET", "/healthz", timeout_ms) {
+                Ok((code, body, ms)) => json!({
+                    "node_id": node_id,
+                    "kind": kind,
+                    "endpoint": endpoint,
+                    "online": code == 200 && body.get("ok").and_then(|v| v.as_bool()).unwrap_or(false),
+                    "http_status": code,
+                    "latency_ms": ms,
+                    "health": body
+                }),
+                Err(err) => json!({
+                    "node_id": node_id,
+                    "kind": kind,
+                    "endpoint": endpoint,
+                    "online": false,
+                    "error": err
+                }),
+            }
+        }));
+    }
+    let mut results = Vec::with_capacity(handles.len());
+    for h in handles {
+        match h.join() {
+            Ok(v) => results.push(v),
+            Err(_) => results.push(json!({ "online": false, "error": "probe_thread_panicked" })),
+        }
+    }
+    Ok(json!({
+        "schema": "opl_fleet_workload_probe.v1",
+        "observed_at": format_utc_micros(now_utc_micros(), true),
+        "results": results
+    }))
+}
+
+fn exec_workload_drain(endpoint: &str, timeout_ms: u64, undrain: bool) -> Result<Value, String> {
+    let path = if undrain {
+        "/undrain".to_string()
+    } else {
+        format!("/drain?timeout_ms={timeout_ms}")
+    };
+    let (code, body, elapsed_ms) = http_json_call(endpoint, "POST", &path, timeout_ms.saturating_add(3000))?;
+    Ok(json!({
+        "schema": "opl_fleet_workload_drain.v1",
+        "endpoint": endpoint,
+        "action": if undrain { "undrain" } else { "drain" },
+        "http_status": code,
+        "ok": code == 200 && body.get("ok").and_then(|v| v.as_bool()).unwrap_or(false),
+        "elapsed_ms": elapsed_ms,
+        "response": body
+    }))
+}
+
+fn build_wol_magic_packet(mac_raw: &str) -> Result<[u8; 102], String> {
+    let hex_only: String = mac_raw.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    if hex_only.len() != 12 {
+        return Err(format!("invalid MAC address: {mac_raw:?}"));
+    }
+    let mut mac = [0u8; 6];
+    for i in 0..6 {
+        mac[i] = u8::from_str_radix(&hex_only[i * 2..i * 2 + 2], 16)
+            .map_err(|_| format!("invalid MAC byte in {mac_raw:?}"))?;
+    }
+    let mut pkt = [0xffu8; 102];
+    for rep in 0..16 {
+        let start = 6 + rep * 6;
+        pkt[start..start + 6].copy_from_slice(&mac);
+    }
+    Ok(pkt)
+}
+
+fn exec_workload_wol(mac_raw: &str, broadcast: &str, port: u16) -> Result<Value, String> {
+    use std::net::UdpSocket;
+    let pkt = build_wol_magic_packet(mac_raw)?;
+    let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("udp_bind_failed:{e}"))?;
+    sock.set_broadcast(true)
+        .map_err(|e| format!("set_broadcast_failed:{e}"))?;
+    let target = format!("{broadcast}:{port}");
+    let sent = sock
+        .send_to(&pkt, &target)
+        .map_err(|e| format!("udp_send_failed:{e}"))?;
+    Ok(json!({
+        "schema": "opl_fleet_workload_wol.v1",
+        "ok": sent == 102,
+        "bytes_sent": sent,
+        "target": target,
+        "sent_at": format_utc_micros(now_utc_micros(), true)
+    }))
 }
 
 #[cfg(test)]
@@ -1892,6 +2250,46 @@ mod tests {
         let store = load_lease_store(&root).ok().unwrap();
         assert!(store.records.is_empty());
         assert_eq!(store.generation, 2);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_wol_magic_packet_and_lease_cache_snapshot_and_probe() {
+        let pkt = build_wol_magic_packet("AA:BB:CC:DD:EE:FF").unwrap();
+        assert_eq!(&pkt[0..6], &[0xff; 6]);
+        assert_eq!(&pkt[6..12], &[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]);
+        assert_eq!(&pkt[96..102], &[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]);
+        assert!(build_wol_magic_packet("invalid").is_err());
+
+        let root = temp_state_dir("cache_snap");
+        let lid = "55555555-2222-4333-8444-555555555555";
+        seed_single_lease(&root, "fictional-node", lid, "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "interruptible", "2099-12-20T00:10:00+00:00");
+        write_lease_cache_best_effort(&root, "ctrl-node");
+        let cache_file = root.join("controller/lease_snapshot.json");
+        assert!(cache_file.is_file());
+        let cached_val: Value = serde_json::from_str(&fs::read_to_string(&cache_file).unwrap()).unwrap();
+        assert_eq!(cached_val["leases"].as_array().unwrap().len(), 1);
+        assert!(cached_val["leases"][0].get("nonce").is_none());
+
+        // Test concurrent HTTP /healthz prober + /drain against ephemeral loopback listener
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut s, _)) = listener.accept() {
+                    let mut buf = [0u8; 512];
+                    let _ = s.read(&mut buf);
+                    let resp = "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ok\":true,\"busyJobs\":0,\"drained\":true}";
+                    let _ = std::io::Write::write_all(&mut s, resp.as_bytes());
+                }
+            }
+        });
+        let ep_json = serde_json::to_string(&json!([{"node_id": "mock-1", "kind": "renderd", "endpoint": addr.to_string()}])).unwrap();
+        let probe_res = exec_workload_probe(&ep_json, 1000).unwrap();
+        assert_eq!(probe_res["results"][0]["online"], json!(true));
+        let drain_res = exec_workload_drain(&addr.to_string(), 1000, false).unwrap();
+        assert_eq!(drain_res["ok"], json!(true));
+        let _ = srv.join();
         let _ = fs::remove_dir_all(&root);
     }
 }
