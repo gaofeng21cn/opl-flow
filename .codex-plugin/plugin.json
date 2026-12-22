@@ -1,6 +1,6 @@
 {
   "name": "opl-flow",
-  "version": "0.4.2",
+  "version": "0.5.0",
   "description": "OPL Flow establishes the Codex experience baseline and coordinates durable work across tasks, repositories, and machines.",
   "author": {
     "name": "Gaofeng"
