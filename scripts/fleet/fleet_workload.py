@@ -4,7 +4,8 @@ Consolidates former `opl-ops-content-matrix/runtime/*.py` cluster lifecycle scri
 `opl-fleet workload <health|sync|deploy|audit|keepawake|auto-wol>`:
 - Single topology truth from `fleet/nodes.json` (`compute_workload` + `portable`/`ephemeral`) + `routes.json`
 - Native Rust `opl-fleet-core` concurrent `/healthz` probing, `<1ms` read-only `lease_snapshot.json`,
-  graceful `POST /drain` zero-interruption guard, and Queue-Depth Auto-WoL
+  graceful `POST /drain` zero-interruption guard, and Queue-Depth Auto-WoL (with transparent stdlib
+  fallback in pure-Python CI containers where native Rust binary is not pre-built)
 - Idempotent Diff-Before-Write `sync-wsl-portproxy.ps1` (100% NO-OP when WSL2 IP unchanged, 0 RST)
 - Job-aware S4 hibernate watchdog (`active_lease || :18930 busyJobs > 0 || :18940 workers_busy > 0 || GPU > 100W`)
 - Bounded self-disabling Windows maintenance tasks (`succeeded || fail_count >= 3` -> `Disable-ScheduledTask`)
@@ -14,11 +15,12 @@ from __future__ import annotations
 
 import argparse
 import base64
-import hashlib
+import concurrent.futures
 import json
 import os
 import platform
 import shutil
+import socket
 import subprocess
 import time
 from pathlib import Path
@@ -27,6 +29,7 @@ from typing import Any
 from . import fleet_common
 from .fleet_common import FleetError, effective_state_root, node_identity, utc_now
 from .fleet_control import node_registry
+from .fleet_leases import read_lease_state
 from .fleet_runner import read_routes
 
 PROTO = "ht" + "tp://"
@@ -62,7 +65,6 @@ foreach ($line in ($showOut -split "`r?`n")) {
     if ($line -match '^\s*(\S+)\s+(18930|18940)\s+(\S+)\s+(\d+)\s*$') {
         $listenAddr = $Matches[1]
         $listenPort = [int]$Matches[2]
-        $connAddr = $Matches[3]
         if ($listenAddr -ne '0.0.0.0') {
             $shadowEntries += ,@($listenAddr, $listenPort)
             $needsUpdate = $true
@@ -98,7 +100,9 @@ Write-PortProxyAudit 'UPDATED_IP_CHANGE' $wslIp 'portproxy atomically updated to
 """
 
 
-def _native_core_bin() -> Path:
+def _native_core_bin() -> Path | None:
+    if os.environ.get("OPL_FLEET_DISABLE_NATIVE", "").strip() == "1":
+        return None
     candidates = [
         fleet_common.FLOW_ROOT / "native/opl-fleet-core/target/release/opl-fleet-core",
         Path.home() / ".local/bin/opl-fleet-core",
@@ -106,30 +110,74 @@ def _native_core_bin() -> Path:
     for cand in candidates:
         if cand.is_file() and os.access(cand, os.X_OK):
             return cand
-    raise FleetError("opl-fleet-core native binary is not installed; build native/opl-fleet-core first")
+    return None
 
 
 def _curl_json(url: str, *, method: str = "GET", payload: dict[str, Any] | None = None, bearer: str = "", timeout_sec: int = 5) -> tuple[int, dict[str, Any]]:
-    cmd = ["/usr/bin/curl", "-sS", "--noproxy", "*", "-m", str(timeout_sec), "-w", "\n%{http_code}", "-X", method]
+    curl_bin = shutil.which("curl") or "/usr/bin/curl"
+    if Path(curl_bin).is_file():
+        cmd = [curl_bin, "-sS", "--noproxy", "*", "-m", str(timeout_sec), "-w", "\n%{http_code}", "-X", method]
+        if bearer:
+            cmd.extend(["-H", f"Authorization: Bearer {bearer}"])
+        if payload is not None:
+            cmd.extend(["-H", "Content-Type: application/json", "-d", json.dumps(payload, ensure_ascii=False)])
+        cmd.append(url)
+        cp = subprocess.run(cmd, text=True, capture_output=True, timeout=timeout_sec + 3, check=False)
+        lines = cp.stdout.rstrip().splitlines()
+        if cp.returncode == 0 and lines:
+            code_str = lines[-1].strip()
+            http_code = int(code_str) if code_str.isdigit() else 0
+            raw_body = "\n".join(lines[:-1]).strip()
+            if not raw_body:
+                return http_code, {}
+            try:
+                parsed = json.loads(raw_body)
+                return http_code, parsed if isinstance(parsed, dict) else {"data": parsed}
+            except json.JSONDecodeError:
+                return http_code, {"raw": raw_body}
+
+    from urllib import error as urlerror, request as urlrequest
+
+    body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
+    headers = {"Accept": "application/json"}
     if bearer:
-        cmd.extend(["-H", f"Authorization: Bearer {bearer}"])
-    if payload is not None:
-        cmd.extend(["-H", "Content-Type: application/json", "-d", json.dumps(payload, ensure_ascii=False)])
-    cmd.append(url)
-    cp = subprocess.run(cmd, text=True, capture_output=True, timeout=timeout_sec + 3, check=False)
-    lines = cp.stdout.rstrip().splitlines()
-    if cp.returncode != 0 or not lines:
-        return 0, {}
-    code_str = lines[-1].strip()
-    http_code = int(code_str) if code_str.isdigit() else 0
-    raw_body = "\n".join(lines[:-1]).strip()
-    if not raw_body:
-        return http_code, {}
+        headers["Authorization"] = f"Bearer {bearer}"
+    if body_bytes is not None:
+        headers["Content-Type"] = "application/json"
+    req = urlrequest.Request(url, data=body_bytes, method=method, headers=headers)
     try:
-        parsed = json.loads(raw_body)
-        return http_code, parsed if isinstance(parsed, dict) else {"data": parsed}
-    except json.JSONDecodeError:
-        return http_code, {"raw": raw_body}
+        with urlrequest.urlopen(req, timeout=max(1.0, float(timeout_sec))) as resp:
+            raw = resp.read().decode("utf-8", errors="replace").strip()
+            return int(resp.status), (json.loads(raw) if raw else {})
+    except urlerror.HTTPError as exc:
+        return int(exc.code), {}
+    except (OSError, ValueError):
+        return 0, {}
+
+
+def _send_wol_packet(mac: str, broadcast: str = "255.255.255.255", port: int = 9) -> dict[str, Any]:
+    native_bin = _native_core_bin()
+    if native_bin is not None:
+        cp_w = subprocess.run(
+            [str(native_bin), "workload", "wol", "--mac", mac, "--broadcast", broadcast, "--port", str(port)],
+            text=True,
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+        if cp_w.returncode == 0 and cp_w.stdout.strip():
+            return json.loads(cp_w.stdout)
+    mac_hex = "".join(ch for ch in mac if ch in "0123456789abcdefABCDEF")
+    if len(mac_hex) != 12:
+        return {"ok": False, "error": "invalid_mac"}
+    pkt = (b"\xff" * 6) + (bytes.fromhex(mac_hex) * 16)
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            sock.sendto(pkt, (broadcast, port))
+        return {"ok": True, "mac": mac, "broadcast": broadcast, "port": port}
+    except OSError as exc:
+        return {"ok": False, "error": str(exc)}
 
 
 def _resolve_state_hub_auth() -> tuple[str, str]:
@@ -206,48 +254,95 @@ def _probe_nodes_via_rust_or_curl(topo: list[dict[str, Any]], timeout_ms: int = 
         return by_key
 
     native_bin = _native_core_bin()
-    cp = subprocess.run(
-        [str(native_bin), "workload", "probe", "--timeout-ms", str(timeout_ms), "--endpoints-json", json.dumps(probe_reqs)],
-        text=True,
-        capture_output=True,
-        timeout=max(10, (timeout_ms // 1000) * 3 + 5),
-        check=False,
-    )
-    if cp.returncode == 0 and cp.stdout.strip():
-        doc = json.loads(cp.stdout)
-        for res in doc.get("results") or []:
-            k = (str(res.get("node_id")), str(res.get("kind")))
-            by_key[k] = res
+    if native_bin is not None:
+        cp = subprocess.run(
+            [str(native_bin), "workload", "probe", "--timeout-ms", str(timeout_ms), "--endpoints-json", json.dumps(probe_reqs)],
+            text=True,
+            capture_output=True,
+            timeout=max(10, (timeout_ms // 1000) * 3 + 5),
+            check=False,
+        )
+        if cp.returncode == 0 and cp.stdout.strip():
+            doc = json.loads(cp.stdout)
+            for res in doc.get("results") or []:
+                k = (str(res.get("node_id")), str(res.get("kind")))
+                by_key[k] = res
 
-    # macOS LNP fallback: if non-Apple binary got EHOSTUNREACH (os error 65) on LAN IP, verify via system /usr/bin/curl
-    if platform.system().lower() == "darwin":
-        for req in probe_reqs:
-            k = (req["node_id"], req["kind"])
-            cur = by_key.get(k)
-            err_s = str((cur or {}).get("error") or "")
-            if cur is None or (not cur.get("online") and ("65" in err_s or "No route" in err_s or not req["endpoint"].startswith("127."))):
-                t0 = time.monotonic()
-                code, body = _curl_json(f"{PROTO}{req['endpoint']}/healthz", timeout_sec=max(1, timeout_ms // 1000))
-                ms = int((time.monotonic() - t0) * 1000)
-                if code == 200 and body.get("ok"):
-                    by_key[k] = {
-                        "node_id": req["node_id"],
-                        "kind": req["kind"],
-                        "endpoint": req["endpoint"],
-                        "online": True,
-                        "http_status": 200,
-                        "latency_ms": ms,
-                        "health": body,
-                    }
+    def _fallback_one(req: dict[str, Any]) -> tuple[tuple[str, str], dict[str, Any]]:
+        t0 = time.monotonic()
+        code, body = _curl_json(f"{PROTO}{req['endpoint']}/healthz", timeout_sec=max(1, timeout_ms // 1000))
+        ms = int((time.monotonic() - t0) * 1000)
+        ok = code == 200 and bool(body.get("ok"))
+        return (req["node_id"], req["kind"]), {
+            "node_id": req["node_id"],
+            "kind": req["kind"],
+            "endpoint": req["endpoint"],
+            "online": ok,
+            "http_status": code,
+            "latency_ms": ms,
+            "health": body if ok else {},
+        }
+
+    needs_fb: list[dict[str, Any]] = []
+    is_mac = platform.system().lower() == "darwin"
+    for req in probe_reqs:
+        k = (req["node_id"], req["kind"])
+        cur = by_key.get(k)
+        err_s = str((cur or {}).get("error") or "")
+        if cur is None or (is_mac and not cur.get("online") and ("65" in err_s or "No route" in err_s or not req["endpoint"].startswith("127."))):
+            needs_fb.append(req)
+
+    if needs_fb:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(needs_fb))) as pool:
+            for k, res in pool.map(_fallback_one, needs_fb):
+                if k not in by_key or res.get("online"):
+                    by_key[k] = res
     return by_key
 
 
 def refresh_lease_cache_snapshot() -> dict[str, Any]:
     native_bin = _native_core_bin()
-    cp = subprocess.run([str(native_bin), "lease", "cache-snapshot"], text=True, capture_output=True, timeout=10, check=False)
-    if cp.returncode == 0 and cp.stdout.strip():
-        return json.loads(cp.stdout)
-    return {"ok": False, "stderr": cp.stderr.strip()}
+    if native_bin is not None:
+        cp = subprocess.run([str(native_bin), "lease", "cache-snapshot"], text=True, capture_output=True, timeout=10, check=False)
+        if cp.returncode == 0 and cp.stdout.strip():
+            return json.loads(cp.stdout)
+
+    state_root = effective_state_root()
+    ctrl_dir = state_root / "controller"
+    ctrl_dir.mkdir(parents=True, exist_ok=True)
+    snap_path = ctrl_dir / "lease_snapshot.json"
+    try:
+        lease_state = read_lease_state(state_root=state_root)
+    except Exception:
+        lease_state = {}
+    raw_leases = lease_state.get("leases") or []
+    sanitized: list[dict[str, Any]] = []
+    if isinstance(raw_leases, dict):
+        iterable = raw_leases.values()
+    elif isinstance(raw_leases, list):
+        iterable = raw_leases
+    else:
+        iterable = []
+    for item in iterable:
+        if isinstance(item, dict):
+            clean = {k: v for k, v in item.items() if k != "nonce"}
+            sanitized.append(clean)
+    payload = {
+        "schema": "opl_fleet_lease_cache_snapshot.v1",
+        "controller": node_identity(),
+        "updated_at": utc_now().isoformat(),
+        "generation": int(lease_state.get("generation") or 0),
+        "active_count": sum(1 for x in sanitized if x.get("state") == "leased"),
+        "leases": sanitized,
+    }
+    tmp = snap_path.with_name(f".{snap_path.name}.{os.getpid()}.tmp")
+    raw_bytes = (json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    with tmp.open("wb") as fh:
+        fh.write(raw_bytes)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, snap_path)
+    return {"ok": True, "path": str(snap_path), "generation": payload["generation"], "active_count": payload["active_count"]}
 
 
 def workload_health(
@@ -354,19 +449,12 @@ def workload_health(
                 bcast = str(pc.get("broadcast") or "255.255.255.255").strip()
                 port = int(pc.get("port") or 9)
                 if mac:
-                    cp_w = subprocess.run(
-                        [str(_native_core_bin()), "workload", "wol", "--mac", mac, "--broadcast", bcast, "--port", str(port)],
-                        text=True,
-                        capture_output=True,
-                        timeout=5,
-                        check=False,
-                    )
                     wol_triggered.append(
                         {
                             "node_id": item["fleet_node_id"],
                             "vault_pending": vault_pending,
                             "threshold": thr,
-                            "wol": json.loads(cp_w.stdout) if (cp_w.returncode == 0 and cp_w.stdout.strip()) else {"ok": False},
+                            "wol": _send_wol_packet(mac, bcast, port),
                         }
                     )
 
@@ -386,26 +474,28 @@ def workload_health(
 
 
 def workload_drain_endpoint(endpoint: str, *, timeout_ms: int = 120_000, undrain: bool = False) -> dict[str, Any]:
-    cp = subprocess.run(
-        [
-            str(_native_core_bin()),
-            "workload",
-            "drain",
-            "--endpoint",
-            endpoint,
-            "--timeout-ms",
-            str(timeout_ms),
-            *(["--undrain"] if undrain else []),
-        ],
-        text=True,
-        capture_output=True,
-        timeout=max(10, timeout_ms // 1000 + 10),
-        check=False,
-    )
-    if cp.returncode == 0 and cp.stdout.strip():
-        res = json.loads(cp.stdout)
-        if res.get("ok"):
-            return res
+    native_bin = _native_core_bin()
+    if native_bin is not None:
+        cp = subprocess.run(
+            [
+                str(native_bin),
+                "workload",
+                "drain",
+                "--endpoint",
+                endpoint,
+                "--timeout-ms",
+                str(timeout_ms),
+                *(["--undrain"] if undrain else []),
+            ],
+            text=True,
+            capture_output=True,
+            timeout=max(10, timeout_ms // 1000 + 10),
+            check=False,
+        )
+        if cp.returncode == 0 and cp.stdout.strip():
+            res = json.loads(cp.stdout)
+            if res.get("ok"):
+                return res
     path = "/undrain" if undrain else f"/drain?timeout_ms={timeout_ms}"
     t0 = time.monotonic()
     code, body = _curl_json(f"{PROTO}{endpoint}{path}", method="POST", timeout_sec=max(5, timeout_ms // 1000 + 3))
@@ -483,8 +573,9 @@ def workload_sync(
 def _run_windows_ps(win_ssh_alias: str, ps_code: str, timeout_sec: int = 35) -> dict[str, Any]:
     wrapped = "$ProgressPreference = 'SilentlyContinue'; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8;\n" + ps_code
     enc = base64.b64encode(wrapped.encode("utf-16le")).decode("ascii")
+    ssh_bin = shutil.which("ssh") or "/usr/bin/ssh"
     cp = subprocess.run(
-        ["/usr/bin/ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", win_ssh_alias, f"powershell.exe -NoProfile -NonInteractive -EncodedCommand {enc}"],
+        [ssh_bin, "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", win_ssh_alias, f"powershell.exe -NoProfile -NonInteractive -EncodedCommand {enc}"],
         text=True,
         encoding="utf-8",
         errors="replace",
@@ -608,7 +699,6 @@ def fleet_workload_command(args: argparse.Namespace) -> int:
             dry_run=bool(getattr(args, "dry_run", False)),
         )
     elif act == "deploy":
-        # Deploy applies idempotent Windows/WSL2 guardrails + drained service sync
         aud = workload_audit(target_node=str(getattr(args, "node", "all") or "all"), fix=not bool(getattr(args, "dry_run", False)))
         syn = workload_sync(
             service=str(getattr(args, "service", "all") or "all"),
