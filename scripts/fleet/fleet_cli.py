@@ -765,12 +765,14 @@ queue_app = _typer("priority queueing and backpressure planning")
 power_app = _typer("inspect or trigger on-demand node power transitions")
 runner_app = _typer()
 lease_app = _typer()
+workload_app = _typer("deploy, sync, probe health, audit guardrails, or drive keepawake across compute workloads")
 
 dispatch_app.add_typer(dispatch_group_app, name="group")
 for _name, _sub in (
     ("flagship", flagship_app), ("workflow", workflow_app), ("repos", repos_app),
     ("workspace", workspace_app), ("data-job", data_job_app), ("dispatch", dispatch_app),
     ("attempt", attempt_app), ("queue", queue_app), ("power", power_app), ("runner", runner_app), ("lease", lease_app),
+    ("workload", workload_app),
 ):
     cli_app.add_typer(_sub, name=_name)
 
@@ -1321,6 +1323,64 @@ def _cmd_lease_reap(ctx: typer.Context, node_id: Annotated[str | None, typer.Arg
     return _ns(ctx, "lease", lease_action="reap")
 
 
+
+WorkloadServiceChoice = Literal["all", "renderd", "voxcpm", "wsl2-baseline"]
+
+
+@workload_app.command("health", help="concurrently probe all workload daemons, refresh lease cache, and optionally report heartbeats to :18950")
+def _cmd_workload_health(
+    ctx: typer.Context,
+    node: str = "all",
+    push_hub: Annotated[bool, typer.Option("--push-hub")] = False,
+    no_auto_wol: Annotated[bool, typer.Option("--no-auto-wol")] = False,
+    hub_url: str | None = None,
+    json_output: Annotated[bool, typer.Option("--json")] = True,
+) -> argparse.Namespace:
+    return _ns(ctx, "workload", workload_action="health")
+
+
+@workload_app.command("sync", help="verify SHA-256 parity and atomically sync drifted nodes after graceful POST /drain")
+def _cmd_workload_sync(
+    ctx: typer.Context,
+    service: Annotated[WorkloadServiceChoice, typer.Argument()] = "all",
+    node: str = "all",
+    drain_timeout_ms: int = 120000,
+    dry_run: Annotated[bool, typer.Option("--dry-run")] = False,
+    json_output: Annotated[bool, typer.Option("--json")] = True,
+) -> argparse.Namespace:
+    return _ns(ctx, "workload", workload_action="sync")
+
+
+@workload_app.command("deploy", help="deploy workload daemons and Windows/WSL2 S4 + idempotent PortProxy guardrails")
+def _cmd_workload_deploy(
+    ctx: typer.Context,
+    service: Annotated[WorkloadServiceChoice, typer.Argument()] = "all",
+    node: str = "all",
+    dry_run: Annotated[bool, typer.Option("--dry-run")] = False,
+    json_output: Annotated[bool, typer.Option("--json")] = True,
+) -> argparse.Namespace:
+    return _ns(ctx, "workload", workload_action="deploy")
+
+
+@workload_app.command("audit", help="audit Windows/WSL2 idempotent PortProxy, ASPM=0, S4 watchdog, and bounded task self-disable")
+def _cmd_workload_audit(
+    ctx: typer.Context,
+    node: str = "all",
+    fix: Annotated[bool, typer.Option("--fix")] = False,
+    json_output: Annotated[bool, typer.Option("--json")] = True,
+) -> argparse.Namespace:
+    return _ns(ctx, "workload", workload_action="audit")
+
+
+@workload_app.command("keepawake", help="evaluate active-job-driven keepawake state from local leases and :18930/:18940 busyJobs")
+def _cmd_workload_keepawake(
+    ctx: typer.Context,
+    idle_release_seconds: int = 900,
+    json_output: Annotated[bool, typer.Option("--json")] = True,
+) -> argparse.Namespace:
+    return _ns(ctx, "workload", workload_action="keepawake")
+
+
 @cli_app.command("record", hidden=True)
 def _cmd_record(ctx: typer.Context, state_root: ReqPath, payload_b64: ReqStr) -> argparse.Namespace:
     return _ns(ctx, "record")
@@ -1678,6 +1738,9 @@ def _main_in_context(args: argparse.Namespace) -> int:
         if args.runner_action == "renew":
             return fleet_runner_renew(args)
         return fleet_runner_status(args)
+    if args.action == "workload":
+        from . import fleet_workload
+        return fleet_workload.fleet_workload_command(args)
     if args.action == "lease":
         if args.lease_action == "show":
             return fleet_lease_show(args)
