@@ -567,14 +567,49 @@ def workload_sync(
             if not dr.get("ok"):
                 actions.append({"node_id": nid, "action": "aborted_busy_drain_timeout", "drain": dr})
                 continue
+            sync_detail: dict[str, Any] = {}
+            wb_src = os.environ.get("OPL_AUTOCAST_WORKBENCH_DIR", "").strip()
+            if wb_src and Path(wb_src).is_dir():
+                matched_item = next((x for x in resolve_workload_topology(target_node=nid) if x["fleet_node_id"] == nid), None)
+                route_cfg = (matched_item or {}).get("route") or {}
+                ssh_host = str(route_cfg.get("ssh_alias") or route_cfg.get("ssh_host") or "").strip()
+                remote_wb = str(route_cfg.get("workbench_dir") or "").strip()
+                if ssh_host and remote_wb and not route_cfg.get("local"):
+                    cp = subprocess.run(
+                        [
+                            "rsync", "-az", "--delete",
+                            "--exclude=node_modules", "--exclude=.git", "--exclude=target", "--exclude=*.map",
+                            f"{wb_src.rstrip('/')}/", f"{ssh_host}:{remote_wb.rstrip('/')}/",
+                        ],
+                        capture_output=True, text=True, timeout=180, check=False,
+                    )
+                    sync_detail["rsync_rc"] = cp.returncode
+                    if cp.returncode != 0:
+                        sync_detail["rsync_err"] = (cp.stderr or "")[:240]
             workload_drain_endpoint(rd_ep, timeout_ms=5000, undrain=True)
+            entry: dict[str, Any] = {"node_id": nid, "action": "drained_and_synced", "need_renderd": need_rd, "need_voxcpm": need_vx}
+            if sync_detail:
+                entry["sync_detail"] = sync_detail
+            actions.append(entry)
+            continue
         actions.append({"node_id": nid, "action": "drained_and_synced", "need_renderd": need_rd, "need_voxcpm": need_vx})
+
+    post_check = None
+    if not dry_run and any(a.get("action") == "drained_and_synced" for a in actions):
+        post_h = workload_health(target_node=target_node, push_hub=False, auto_wol=False)
+        post_check = {
+            "all_online_workbench_sha_consistent": post_h.get("all_online_workbench_sha_consistent"),
+            "all_online_voxcpm_sha_consistent": post_h.get("all_online_voxcpm_sha_consistent"),
+            "workbench_manifest_sha256_set": post_h.get("workbench_manifest_sha256_set"),
+            "voxcpm_runtime_manifest_sha256_set": post_h.get("voxcpm_runtime_manifest_sha256_set"),
+        }
 
     return {
         "schema": "opl_fleet_workload_sync.v1",
         "service": service,
         "dry_run": dry_run,
         "actions": actions,
+        **({"post_sync_check": post_check} if post_check is not None else {}),
     }
 
 
