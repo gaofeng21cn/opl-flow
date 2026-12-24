@@ -30,10 +30,10 @@ sub-guide.
 | `prototype` | Build a disposable logic or UI experiment to answer a concrete question. | `references/prototype/guide.md` |
 | `browser-evidence` | Record and verify a real browser interaction artifact. | `references/browser-evidence/guide.md` |
 
-Within `delivery`, load `legacy-change.md`, `pre-push.md`, or
-`production-change.md` only when that exact boundary is present. Within
+Within `delivery`, load `legacy-change.md`, `pre-push.md`,
+`production-change.md`, or `evidence-bound-closeout.md` (`scripts/fresh_artifact_closeout.py`) only when that exact boundary is present. Within
 `architecture`, load only the requested map, improvement, simplification,
-grilling, or named lens reference.
+grilling, `external-learning-landing.md`, or named lens reference.
 
 For an OPL Agent App or generated Agent, use the Framework-owned
 [Agent App standard](https://github.com/gaofeng21cn/one-person-lab/blob/main/docs/policies/agent-native-app-policy.md)

@@ -54,7 +54,7 @@ Do not create a second task database, copy a conversation between nodes, or
 turn the global Supervisor into a resident execution loop.
 
 Public product code lives in `gaofeng21cn/opl-flow`. Independent
-non-development workflows live in `gaofeng21cn/opl-skills`. Each owner keeps
+non-development workflows live in their respective domain owner repositories (`opl-persona`, `med-scholar-skills`, `opl-fleet-bridge`). Each owner keeps
 private configuration in its own `opl-instance-<owner>`; private repository
 topology is not a public registry.
 

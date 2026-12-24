@@ -40,7 +40,7 @@ Flow 是可选组件。缺少 Flow 不阻断 Codex、OPL Base、App、其他 Pac
 | 接入远端机器并跨设备接力工作 | `$opl-flow fleet` |
 
 插件提供三个路由 Skill，按任务需要加载详细指南；普通小改由模型直接完成。
-独立非开发工作流由 [OPL Skills](https://github.com/gaofeng21cn/opl-skills)
+独立非开发工作流由 各自所属的领域 Owner 包（如 `opl-persona`、`med-scholar-skills`、`opl-fleet-bridge`）
 维护。第三方能力使用各自的安装与更新渠道。
 
 ## 协同模型
