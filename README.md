@@ -61,7 +61,7 @@ experience and offers repair while Flow remains usable.
 The Plugin exposes three router Skills. Each loads its focused references only
 when needed; ordinary small changes remain model-native. Independent
 non-development workflows live in
-[OPL Skills](https://github.com/gaofeng21cn/opl-skills). Third-party capabilities
+their respective domain owner packages (such as `opl-persona`, `med-scholar-skills`, and `opl-fleet-bridge`). Third-party capabilities
 use their own installation and update channels.
 
 ## Coordination model
