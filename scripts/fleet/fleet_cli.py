@@ -1333,6 +1333,7 @@ def _cmd_workload_health(
     node: str = "all",
     push_hub: Annotated[bool, typer.Option("--push-hub")] = False,
     no_auto_wol: Annotated[bool, typer.Option("--no-auto-wol")] = False,
+    auto_sync: Annotated[bool, typer.Option("--auto-sync")] = False,
     hub_url: str | None = None,
     json_output: Annotated[bool, typer.Option("--json")] = True,
 ) -> argparse.Namespace:
