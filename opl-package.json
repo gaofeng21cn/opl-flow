@@ -2,7 +2,7 @@
   "schema_version": "opl.package.v2",
   "identity": {
     "id": "opl-flow",
-    "version": "0.7.0",
+    "version": "0.8.0",
     "intent": "extension",
     "name": {
       "zh-CN": "OPL Flow",
