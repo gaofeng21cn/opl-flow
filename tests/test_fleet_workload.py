@@ -285,3 +285,156 @@ class FleetWorkloadTests(unittest.TestCase):
         self.assertIn("8095", IDEMPOTENT_PORTPROXY_PS1)
         self.assertIn("($portsAlt)", IDEMPOTENT_PORTPROXY_PS1)
         self.assertIn("$portsCsv", IDEMPOTENT_PORTPROXY_PS1)
+
+    def test_authoritative_ref_alignment_state_machine_and_optional_caps(self) -> None:
+        if str(REPO_ROOT / "scripts") not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT / "scripts"))
+        from unittest import mock
+        from fleet import fleet_workload as fw
+
+        # 1) Route SSH target & tailscale fallback
+        self.assertEqual(
+            fw._resolve_ssh_target({"lan_ssh": "worker-lan", "ssh": "worker-ts"}),
+            "worker-lan",
+        )
+        self.assertEqual(
+            fw._resolve_ssh_target({"ssh": "worker-ts", "tailscale_host": "100.64.0.9"}),
+            "worker-ts",
+        )
+
+        # 2) Authoritative ref prefers local controller over arbitrary set order
+        topo = [
+            {"fleet_node_id": "ctrl-node", "autocast_node_id": "ws-ctrl", "is_local": True},
+            {"fleet_node_id": "worker-a", "autocast_node_id": "ws-a", "is_local": False},
+        ]
+        nodes_rep = [
+            {
+                "fleet_node_id": "worker-a",
+                "renderd": {
+                    "online": True,
+                    "health": {"version": "0.5.0", "workbench_manifest_sha256": "aaaa", "sub_engines": {"stage_engine": "2.5.0"}},
+                },
+            },
+            {
+                "fleet_node_id": "ctrl-node",
+                "renderd": {
+                    "online": True,
+                    "health": {"version": "0.7.0", "workbench_manifest_sha256": "bbbb", "paper_theatre_sha256": "cccc", "sub_engines": {"stage_engine": "2.7.0"}},
+                },
+            },
+        ]
+        ref = fw._resolve_authoritative_render_ref(nodes_rep, topo)
+        self.assertEqual(ref["renderd_version"], "0.7.0")
+        self.assertEqual(ref["workbench_manifest_sha256"], "bbbb")
+        self.assertTrue(ref["source"].startswith("local_controller:"))
+
+        # 3) Missing python_manim is optional and keeps node dispatch_eligible=True
+        st_opt, el_opt, reasons_opt, opt_miss = fw._evaluate_node_alignment(
+            item=topo[1],
+            rd_probe={
+                "online": True,
+                "health": {
+                    "version": "0.7.0",
+                    "workbench_manifest_sha256": "bbbb",
+                    "paper_theatre_sha256": "cccc",
+                    "sub_engines": {"stage_engine": "2.7.0"},
+                    "engines": {
+                        "papercut_theatre": {"available": True, "semver": "2.7.0"},
+                        "manim_mechanism": {"available": False, "missing_capabilities": ["python_manim"]},
+                    },
+                },
+            },
+            db_status="online",
+            ref=ref,
+        )
+        self.assertEqual(st_opt, "aligned")
+        self.assertTrue(el_opt)
+        self.assertEqual(reasons_opt, [])
+        self.assertEqual(opt_miss, {"manim_mechanism": ["python_manim"]})
+
+        # 4) Lagging renderd version & missing npm cap trigger drifting + dispatch_eligible=False
+        st_drift, el_drift, reasons_drift, _ = fw._evaluate_node_alignment(
+            item=topo[1],
+            rd_probe={
+                "online": True,
+                "health": {
+                    "version": "0.5.0",
+                    "workbench_manifest_sha256": "bbbb",
+                    "paper_theatre_sha256": "cccc",
+                    "sub_engines": {"stage_engine": "2.7.0"},
+                    "engines": {
+                        "three_npr_3d": {"available": False, "missing_capabilities": ["ws"]},
+                    },
+                },
+            },
+            db_status="online",
+            ref=ref,
+        )
+        self.assertEqual(st_drift, "drifting")
+        self.assertFalse(el_drift)
+        self.assertIn("renderd_version:0.5.0<0.7.0", reasons_drift)
+        self.assertIn("missing_npm_capability:three_npr_3d:ws", reasons_drift)
+
+        # 5) Atomic snapshot write & syncing -> aligned transition
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, {"OPL_FLEET_STATE_ROOT": td}):
+                snap_p = fw._write_workload_alignment_snapshot(
+                    [{"fleet_node_id": "worker-a", "autocast_node_id": "ws-a", "alignment_status": "aligned", "dispatch_eligible": True, "drift_reasons": [], "optional_missing_engines": {}, "renderd": {"health": {"version": "0.7.0"}}, "slots": {"stage_plugins": {"papercut_theatre": "2.7.0"}}}],
+                    ref,
+                )
+                doc1 = json.loads(snap_p.read_text(encoding="utf-8"))
+                self.assertEqual(doc1["schema"], "opl_fleet_workload_alignment_snapshot.v1")
+                self.assertTrue(doc1["nodes"]["worker-a"]["dispatch_eligible"])
+
+                fw._mark_node_syncing_in_snapshot("worker-a", "ws-a", syncing=True)
+                doc2 = json.loads(snap_p.read_text(encoding="utf-8"))
+                self.assertEqual(doc2["nodes"]["worker-a"]["alignment_status"], "syncing")
+                self.assertFalse(doc2["nodes"]["worker-a"]["dispatch_eligible"])
+
+        # 6) Rollout ordering: manifest worker_sub_engines.json strictly LAST & skipped on failure
+        with tempfile.TemporaryDirectory() as td:
+            wb = Path(td) / "wb"
+            (wb / "scripts").mkdir(parents=True)
+            (wb / "templates/animation/paper_theatre/src").mkdir(parents=True)
+            (wb.parent / "engines").mkdir(parents=True)
+            (wb / "package.json").write_text("{}", encoding="utf-8")
+            (wb / "templates/animation/paper_theatre/package.json").write_text("{}", encoding="utf-8")
+            (wb / "worker_sub_engines.json").write_text('{"sub_engines":{"stage_engine":"2.7.0"}}', encoding="utf-8")
+
+            cmds_fail: list[list[str]] = []
+
+            def _fake_fail(cmd, **_kw):
+                cmds_fail.append(list(cmd))
+                if cmd[0] == "ssh":
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                return subprocess.CompletedProcess(cmd, 23, "", "rsync fail")
+
+            with mock.patch.object(fw.subprocess, "run", side_effect=_fake_fail):
+                with self.assertRaises(RuntimeError):
+                    fw._rollout_render_node(
+                        ssh_target="worker-lan",
+                        is_local=False,
+                        local_wb=wb,
+                        remote_wb="/srv/wb",
+                        drift_reasons=["workbench_manifest_sha_mismatch"],
+                        expected_renderd_version="0.7.0",
+                    )
+            self.assertFalse(any("worker_sub_engines.json" in " ".join(c) for c in cmds_fail))
+
+            cmds_ok: list[list[str]] = []
+
+            def _fake_ok(cmd, **_kw):
+                cmds_ok.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with mock.patch.object(fw.subprocess, "run", side_effect=_fake_ok):
+                fw._rollout_render_node(
+                    ssh_target="worker-lan",
+                    is_local=False,
+                    local_wb=wb,
+                    remote_wb="/srv/wb",
+                    drift_reasons=["workbench_manifest_sha_mismatch"],
+                    expected_renderd_version="0.7.0",
+                )
+            self.assertIn("worker_sub_engines.json", " ".join(cmds_ok[-1]))
+            self.assertFalse(any("worker_sub_engines.json" in " ".join(c) for c in cmds_ok[:-1]))
