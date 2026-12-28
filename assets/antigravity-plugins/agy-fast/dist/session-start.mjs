@@ -1420,6 +1420,9 @@ var WORKSPACE_RULE_DIRS = [
   ".agents/rules",
   ".gemini/rules"
 ];
+function compareCodeUnits(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
 async function detectOversizedWorkspaceRuleFiles(workspaceDir, options = {}) {
   const limitBytes = typeof options.limitBytes === "number" && Number.isFinite(options.limitBytes) && options.limitBytes > 0 ? Math.trunc(options.limitBytes) : ANTIGRAVITY_RULE_FILE_MAX_BYTES;
   const scanTimeoutMs = typeof options.scanTimeoutMs === "number" && Number.isFinite(options.scanTimeoutMs) ? Math.max(1, Math.trunc(options.scanTimeoutMs)) : DEFAULT_SCAN_TIMEOUT_MS;
@@ -1435,7 +1438,7 @@ async function detectOversizedWorkspaceRuleFiles(workspaceDir, options = {}) {
         deadlineMs
       );
       if (!res.ok) return [];
-      return res.value.filter((e) => e.isFile() && /\.md$/i.test(e.name)).sort((a, b) => a.name.localeCompare(b.name)).slice(0, 16).map((e) => `${relDir.replace(/\\/g, "/")}/${e.name}`);
+      return res.value.filter((e) => e.isFile() && /\.md$/i.test(e.name)).sort((a, b) => compareCodeUnits(a.name, b.name)).slice(0, 16).map((e) => `${relDir.replace(/\\/g, "/")}/${e.name}`);
     })
   );
   for (const list of dirResults) {
@@ -1458,7 +1461,7 @@ async function detectOversizedWorkspaceRuleFiles(workspaceDir, options = {}) {
       };
     })
   );
-  return statResults.filter((item) => item !== null).sort((a, b) => b.bytes - a.bytes || a.relPath.localeCompare(b.relPath));
+  return statResults.filter((item) => item !== null).sort((a, b) => b.bytes - a.bytes || compareCodeUnits(a.relPath, b.relPath));
 }
 function formatRuleLimitNotice(oversized, limitBytes = ANTIGRAVITY_RULE_FILE_MAX_BYTES) {
   if (oversized.length === 0) return null;
@@ -1991,7 +1994,7 @@ function formatNestedRulesSummary(rulePaths) {
     const aPrio = NESTED_RULE_FILE_PRIORITY.get(aBase) ?? 9;
     const bPrio = NESTED_RULE_FILE_PRIORITY.get(bBase) ?? 9;
     if (aPrio !== bPrio) return aPrio - bPrio;
-    return a.localeCompare(b);
+    return a < b ? -1 : a > b ? 1 : 0;
   });
   const prefix = "Rules: ";
   const shown = [];
@@ -2052,7 +2055,7 @@ async function getTwoLevelTree(workspaceDir, topRes, isHomeRoot, readSubdir, dea
     const aCollapse = a.isDirectory() && SNAPSHOT_COLLAPSE_DIRS_LOWER.has(a.name.toLowerCase());
     const bCollapse = b.isDirectory() && SNAPSHOT_COLLAPSE_DIRS_LOWER.has(b.name.toLowerCase());
     if (aCollapse !== bCollapse) return aCollapse ? 1 : -1;
-    return a.name.localeCompare(b.name);
+    return compareCodeUnits(a.name, b.name);
   });
   if (filteredTop.length === 0) return { treeSummary: null, rulesSummary: null };
   const lines = [];
@@ -2126,7 +2129,7 @@ ${lines.join("\n")}`, rulesSummary: null };
             const bPrio = SNAPSHOT_PRIORITY_SUBDIRS.has(b.name);
             if (aPrio !== bPrio) return aPrio ? -1 : 1;
           }
-          return a.name.localeCompare(b.name);
+          return compareCodeUnits(a.name, b.name);
         });
         if (SNAPSHOT_COLLAPSE_DIRS_LOWER.has(entry.name.toLowerCase())) {
           subResults[idx] = {
@@ -2566,7 +2569,7 @@ async function formatWorkspacesAndPathsSummary(workspaceDir, rootMeta, readSubdi
         if (dirRes.ok) {
           const subDirs = dirRes.value.filter(
             (e) => e.isDirectory() && !e.name.startsWith(".") && e.name !== "node_modules"
-          ).sort((a, b) => a.name.localeCompare(b.name));
+          ).sort((a, b) => compareCodeUnits(a.name, b.name));
           for (const d of subDirs) {
             if (performance.now() >= deadlineMs) break;
             const rel = `${simpleGlob[1]}/${d.name}`;
@@ -2607,7 +2610,7 @@ async function formatWorkspacesAndPathsSummary(workspaceDir, rootMeta, readSubdi
       }
     }
     const topScope = [...scopes.entries()].sort(
-      (a, b) => b[1] - a[1] || a[0].localeCompare(b[0])
+      (a, b) => b[1] - a[1] || compareCodeUnits(a[0], b[0])
     )[0]?.[0];
     const details = [];
     if (pkgCount > 0) details.push(`${pkgCount} pkg${pkgCount === 1 ? "" : "s"}`);
@@ -2636,7 +2639,7 @@ async function getProjectAndEnvSummary(workspaceDir, topRes, rootManifestPromise
   if (!isHomeRoot && performance.now() < deadlineMs && topRes.ok) {
     const subdirs = topRes.value.filter(
       (e) => e.isDirectory() && !shouldSkipSnapshotEntry(e.name, true, false, isHomeRoot) && !MANIFEST_SKIP_SUBDIRS_LOWER.has(e.name.toLowerCase()) && !(rootIgnoreRules.length > 0 && isGitignored(e.name, true, rootIgnoreRules))
-    ).sort((a, b) => a.name.localeCompare(b.name)).slice(0, 8);
+    ).sort((a, b) => compareCodeUnits(a.name, b.name)).slice(0, 8);
     let nextIdx = 0;
     const workerCount = Math.min(4, subdirs.length);
     await Promise.all(
@@ -2678,7 +2681,7 @@ async function getProjectAndEnvSummary(workspaceDir, topRes, rootManifestPromise
     );
   }
   subHints.sort();
-  subCues.sort((a, b) => a.name.localeCompare(b.name));
+  subCues.sort((a, b) => compareCodeUnits(a.name, b.name));
   const allHints = [...rootHints, ...subHints];
   const projectSummary = allHints.length > 0 ? `Project:
 ${allHints.slice(0, 6).map((h) => `  - ${h}`).join("\n")}` : null;
@@ -3090,6 +3093,28 @@ var SWARM_RULES_MAX_TRACKED = 200;
 var ANTIGRAVITY_RULE_CAP_BYTES = 24e3;
 var SWARM_RULES_CONFIG_MAX_BYTES = 64 * 1024;
 var GIT_CHECK_TIMEOUT_MS = 350;
+var HARDENED_GIT_BASE_ARGS2 = [
+  "--no-optional-locks",
+  "-c",
+  "core.fsmonitor=false",
+  "-c",
+  "core.quotePath=false",
+  "-c",
+  "diff.external=",
+  "-c",
+  "gpg.program=false",
+  "-c",
+  "gpg.openpgp.program=false",
+  "-c",
+  "gpg.ssh.program=false",
+  "-c",
+  "gpg.x509.program=false"
+];
+var PLUGIN_ROOT_MANIFESTS = [
+  "plugin.json",
+  path5.join(".antigravity-plugin", "plugin.json"),
+  path5.join(".gemini-plugin", "plugin.json")
+];
 var DISABLED_VALUES = /* @__PURE__ */ new Set(["0", "off", "false", "no"]);
 var ENABLED_VALUES = /* @__PURE__ */ new Set(["1", "on", "true", "yes"]);
 function getEnvValue(env, key, platform = process.platform) {
@@ -3184,9 +3209,15 @@ function verifyRealDirSync(dirPath, platform) {
     return false;
   }
 }
-function readSafeSwarmRulesFlag(env = process.env, platform = process.platform) {
-  const resolved = resolveCachePaths(env, platform);
-  if (!resolved) return null;
+function resolveDefaultGeminiCachePaths(env = process.env, platform = process.platform) {
+  const home = getPrivateHomeDir(env, platform);
+  if (!home || hasUnsafeControlChars(home)) return null;
+  const base = path5.join(path5.resolve(home), ".gemini");
+  const cacheParent = path5.join(base, "cache");
+  const cacheDir = path5.join(cacheParent, "agy-fast");
+  return { cacheDir, strictDirs: [cacheParent, cacheDir] };
+}
+function readSafeSwarmRulesFlagFromPaths(resolved, platform) {
   for (const dir of resolved.strictDirs) {
     if (!verifyRealDirSync(dir, platform)) return null;
   }
@@ -3236,13 +3267,29 @@ function readSafeSwarmRulesFlag(env = process.env, platform = process.platform) 
     }
   }
 }
+function readSafeSwarmRulesFlag(env = process.env, platform = process.platform) {
+  const resolved = resolveCachePaths(env, platform);
+  if (!resolved) return null;
+  const primary = readSafeSwarmRulesFlagFromPaths(resolved, platform);
+  if (primary !== null) return primary;
+  const customCache = getEnvValue(env, "AGY_FAST_CACHE_DIR", platform)?.trim();
+  const geminiHome = getEnvValue(env, "GEMINI_HOME", platform)?.trim();
+  if (!customCache && geminiHome) {
+    const fallback = resolveDefaultGeminiCachePaths(env, platform);
+    if (fallback && path5.resolve(fallback.cacheDir) !== path5.resolve(resolved.cacheDir)) {
+      return readSafeSwarmRulesFlagFromPaths(fallback, platform);
+    }
+  }
+  return null;
+}
 function isSwarmRulesEnabled(env = process.env, platform = process.platform) {
   const rawEnv = getEnvValue(env, "AGY_FAST_SWARM_RULES", platform)?.trim().toLowerCase();
   if (rawEnv) {
     if (ENABLED_VALUES.has(rawEnv)) return true;
     if (DISABLED_VALUES.has(rawEnv)) return false;
   }
-  return readSafeSwarmRulesFlag(env, platform) === true;
+  const cfgVal = readSafeSwarmRulesFlag(env, platform);
+  return cfgVal !== null ? cfgVal : true;
 }
 function isExecutableBinOnPath(binName, env = process.env, platform = process.platform) {
   const rawPath = getEnvValue(env, "PATH", platform) || "";
@@ -3358,8 +3405,24 @@ function isGitTrackedFile(repoRoot, relPosixPath, timeoutMs = GIT_CHECK_TIMEOUT_
   return new Promise((resolve) => {
     execFile(
       "git",
-      ["-C", repoRoot, "ls-files", "--error-unmatch", "--", relPosixPath],
-      { timeout: timeoutMs, windowsHide: true },
+      [
+        ...HARDENED_GIT_BASE_ARGS2,
+        "-C",
+        repoRoot,
+        "ls-files",
+        "--error-unmatch",
+        "--",
+        relPosixPath
+      ],
+      {
+        timeout: timeoutMs,
+        windowsHide: true,
+        env: {
+          ...process.env,
+          GIT_TERMINAL_PROMPT: "0",
+          GCM_INTERACTIVE: "never"
+        }
+      },
       (err) => {
         if (!err) {
           resolve("tracked");
@@ -3392,7 +3455,8 @@ async function writeFileAtomically(filePath, content) {
   }
 }
 async function ensureGitInfoExcludeEntry(gitCommonDir, relPosixPath) {
-  const entry = `/${relPosixPath.replace(/^\/+/, "")}`;
+  const escapedRel = relPosixPath.replace(/^\/+/, "").replace(/([*?[\]\\])/g, "\\$1");
+  const entry = `/${escapedRel}`;
   const infoDir = path5.join(gitCommonDir, "info");
   const excludePath = path5.join(infoDir, "exclude");
   try {
@@ -3464,9 +3528,15 @@ async function isSafeSwarmRulesWorkspace(workspaceDir, pluginDir, env = process.
   } catch {
   }
   if (isPluginInstallDir(resolved, pluginDir, env, {
-    allowLinkedDevCheckout: true
+    allowLinkedDevCheckout: false
   })) {
     return false;
+  }
+  for (const relManifest of PLUGIN_ROOT_MANIFESTS) {
+    const manifestStat = await fs4.lstat(path5.join(resolved, relManifest)).catch(() => null);
+    if (manifestStat && manifestStat.isFile()) {
+      return false;
+    }
   }
   const geminiBase = resolveGeminiBaseDir(env, platform);
   if (geminiBase) {
@@ -3546,7 +3616,9 @@ async function syncWorkspaceSwarmRules(options) {
       return { status: "skipped-unsafe" };
     }
     const resolvedWs = path5.resolve(options.workspaceDir);
+    const realWs = await fs4.realpath(resolvedWs).catch(() => resolvedWs);
     const geminiPath = path5.join(resolvedWs, "GEMINI.md");
+    const realGeminiPath = path5.join(realWs, "GEMINI.md");
     let existingText = null;
     const stat = await fs4.lstat(geminiPath).catch(() => null);
     if (stat) {
@@ -3576,22 +3648,22 @@ async function syncWorkspaceSwarmRules(options) {
     if (Buffer.byteLength(upserted.content, "utf8") > ANTIGRAVITY_RULE_CAP_BYTES) {
       return { status: "skipped-size-cap", filePath: geminiPath };
     }
-    const gitInfo = await resolveGitRepoInfo(resolvedWs);
+    const gitInfo = await resolveGitRepoInfo(realWs);
     let excludePath;
     let excludeEntry;
     let excludeUpdated = false;
     if (gitInfo) {
-      const relPosix = path5.relative(gitInfo.repoRoot, geminiPath).split(path5.sep).join("/");
+      const relPosix = path5.relative(gitInfo.repoRoot, realGeminiPath).split(path5.sep).join("/");
       const tracked = await isGitTrackedFile(gitInfo.repoRoot, relPosix);
-      if (tracked === "tracked") {
-        return { status: "skipped-tracked", filePath: geminiPath };
-      }
-      if (existingText !== null && tracked === "unknown") {
+      if (tracked !== "untracked") {
         return { status: "skipped-tracked", filePath: geminiPath };
       }
       if (existingText === null) {
         const exRes = await ensureGitInfoExcludeEntry(gitInfo.gitCommonDir, relPosix);
-        if (exRes?.added) {
+        if (!exRes) {
+          return { status: "error", filePath: geminiPath };
+        }
+        if (exRes.added) {
           excludePath = exRes.excludePath;
           excludeEntry = exRes.entry;
           excludeUpdated = true;
@@ -3695,6 +3767,18 @@ function parseRulesProfile(raw) {
 var DEFAULT_REPO_URL = "https://github.com/INK-Q/agy-fast.git";
 var DEFAULT_CHECK_INTERVAL_HOURS = 4;
 var LOCK_STALE_MS = 10 * 60 * 1e3;
+var EAGER_MCP_TOOLS = [
+  "batch_search",
+  "apply_edits",
+  "read_slices",
+  "quick_outline",
+  "run_checks"
+];
+var TOOL_PROFILES = {
+  full: ["batch_search", "apply_edits", "read_slices", "quick_outline", "run_checks"],
+  readonly: ["batch_search", "quick_outline", "read_slices"],
+  minimal: ["batch_search", "apply_edits", "run_checks"]
+};
 function getHomeDir(env = process.env, platform = process.platform) {
   if (platform === "win32") {
     const userProfile = env.USERPROFILE?.trim();
@@ -3862,6 +3946,29 @@ function parseToolProfile(raw) {
   if (v === "full" || v === "readonly" || v === "minimal") return v;
   return null;
 }
+var VALID_MCP_TOOL_SET = new Set(EAGER_MCP_TOOLS);
+function parseConfiguredTools(raw) {
+  let parts;
+  if (Array.isArray(raw)) {
+    if (raw.length === 0) return null;
+    parts = [];
+    for (const entry of raw) {
+      if (typeof entry !== "string") return null;
+      const trimmed = entry.trim();
+      if (!trimmed || !VALID_MCP_TOOL_SET.has(trimmed)) return null;
+      parts.push(trimmed);
+    }
+  } else if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    parts = trimmed.split(",").map((s) => s.trim());
+    if (parts.some((p) => !p || !VALID_MCP_TOOL_SET.has(p))) return null;
+  } else {
+    return null;
+  }
+  const unique = [...new Set(parts)];
+  return unique.length > 0 ? unique : null;
+}
 async function resolveUpdaterSettings(env = process.env) {
   const cfg = await readUpdaterConfig(env);
   const envMode = parseAutoUpdateMode(env.AGY_FAST_AUTO_UPDATE);
@@ -3875,10 +3982,23 @@ async function resolveUpdaterSettings(env = process.env) {
   const channel = envChan ?? cfgChan ?? "release";
   const envToolLoading = parseToolLoadingMode(env.AGY_FAST_TOOL_LOADING);
   const cfgToolLoading = parseToolLoadingMode(cfg.toolLoading);
+  const hasExplicitToolLoading = Boolean(envToolLoading ?? cfgToolLoading);
   const toolLoading = envToolLoading ?? cfgToolLoading ?? "eager";
   const envToolProfile = parseToolProfile(env.AGY_FAST_PROFILE);
+  const cfgTools = parseConfiguredTools(cfg.tools);
   const cfgToolProfile = parseToolProfile(cfg.toolProfile);
-  const toolProfile = envToolProfile ?? cfgToolProfile ?? "full";
+  const tools = envToolProfile ? null : cfgTools;
+  const inferredPresetProfile = (() => {
+    if (!tools) return null;
+    const key = [...new Set(tools)].sort().join(",");
+    for (const [presetName, presetTools] of Object.entries(TOOL_PROFILES)) {
+      if ([...presetTools].sort().join(",") === key) {
+        return presetName;
+      }
+    }
+    return null;
+  })();
+  const toolProfile = envToolProfile ?? inferredPresetProfile ?? cfgToolProfile ?? "full";
   const envRulesProfile = parseRulesProfile(env.AGY_FAST_RULES_PROFILE);
   const cfgRulesProfile = parseRulesProfile(cfg.rulesProfile);
   const rulesProfile = envRulesProfile ?? cfgRulesProfile ?? "default";
@@ -3894,7 +4014,9 @@ async function resolveUpdaterSettings(env = process.env) {
     channel,
     repoUrl,
     toolLoading,
+    hasExplicitToolLoading,
     toolProfile,
+    tools,
     rulesProfile,
     nodePath
   };
