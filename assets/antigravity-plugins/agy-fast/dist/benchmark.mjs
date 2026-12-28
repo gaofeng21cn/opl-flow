@@ -27,7 +27,7 @@ function splitSymbolShorthandSpec(raw) {
     if (hashBeforeSep >= 0 && hashBeforeSep > lastSlashBeforeSep) {
       const between = trimmed.slice(hashBeforeSep + 1, sepIdx).trim();
       const baseBeforeHash = trimmed.slice(lastSlashBeforeSep + 1, hashBeforeSep);
-      const betweenStartsLikeIdent = /^[A-Za-z_$]/.test(between);
+      const betweenStartsLikeIdent = /^(?:[A-Za-z_$]|[-+]\[(?:[A-Za-z_:]|$))/.test(between);
       const betweenHasDot = between.includes(".");
       const baseHasDot = baseBeforeHash.includes(".");
       if (betweenStartsLikeIdent && (!betweenHasDot || baseHasDot)) {
@@ -2129,7 +2129,8 @@ function analyzeTranscriptSessions(sessions) {
           const callArgs = getCallArgs(call);
           if (name === "edit_file") {
             editFileCalls += 1;
-            totalLogicalOps += 1;
+            const editsArr = Array.isArray(callArgs?.Edits) ? callArgs.Edits : null;
+            totalLogicalOps += editsArr && editsArr.length > 0 ? editsArr.length : 1;
             const p = getTargetPath(callArgs);
             if (p) {
               const cnt = (editedFilesThisTurn.get(p) ?? 0) + 1;
@@ -2889,7 +2890,7 @@ function evaluateBenchmarkDiagnostics(m, options) {
     diagnostics.push({
       code: "redundant-edit-file",
       severity: "warn",
-      message: `Redundant same-turn edit_file calls: ${m.redundantSameTurnEditFileCalls}/${m.editFileCalls} (${pct(rate)}); batch multi-hunk/multi-file edits into apply_edits (or --cli edit in Swarm workers).`
+      message: `Redundant same-turn edit_file calls: ${m.redundantSameTurnEditFileCalls}/${m.editFileCalls} (${pct(rate)}); batch same-file hunks into edit_file(Edits) or multi-file edits into apply_edits (or --cli edit in Swarm workers).`
     });
   }
   const rcTotal = m.agyFastToolCalls.run_checks ?? 0;

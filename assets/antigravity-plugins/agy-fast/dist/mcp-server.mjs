@@ -6399,9 +6399,36 @@ var GENERIC_TOKENS = /* @__PURE__ */ new Set([
   "helper",
   "helpers"
 ]);
+var CASE_INSENSITIVE_FS = process.platform === "win32" || process.platform === "darwin";
+function normPathKey(p) {
+  return CASE_INSENSITIVE_FS ? p.toLowerCase() : p;
+}
+function compareCodeUnits(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+function relativeNormalized(rootDir, candidatePath) {
+  if (!CASE_INSENSITIVE_FS) return path6.relative(rootDir, candidatePath);
+  return path6.relative(rootDir.toLowerCase(), candidatePath.toLowerCase());
+}
+function relativePreservingTargetCase(rootDir, candidatePath) {
+  if (!CASE_INSENSITIVE_FS) return path6.relative(rootDir, candidatePath);
+  const relNorm = path6.relative(rootDir.toLowerCase(), candidatePath.toLowerCase());
+  if (relNorm === "" || relNorm === ".." || relNorm.startsWith(`..${path6.sep}`) || path6.isAbsolute(relNorm)) {
+    return relNorm;
+  }
+  const rootPrefix = rootDir.endsWith(path6.sep) ? rootDir : `${rootDir}${path6.sep}`;
+  if (candidatePath.toLowerCase().startsWith(rootPrefix.toLowerCase())) {
+    return candidatePath.slice(rootPrefix.length);
+  }
+  return path6.relative(rootDir, candidatePath);
+}
 function isWithinResolvedDir(rootDir, candidatePath) {
-  const rel = path6.relative(rootDir, candidatePath);
-  return rel !== "" && !rel.startsWith("..") && !path6.isAbsolute(rel);
+  const rel = relativeNormalized(rootDir, candidatePath);
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${path6.sep}`) && !path6.isAbsolute(rel);
+}
+function isSameOrWithinResolvedDir(rootDir, candidatePath) {
+  const rel = relativeNormalized(rootDir, candidatePath);
+  return rel === "" || rel !== ".." && !rel.startsWith(`..${path6.sep}`) && !path6.isAbsolute(rel);
 }
 function stripExt(name) {
   const idx = name.lastIndexOf(".");
@@ -6561,14 +6588,16 @@ async function resolveSafeSymlinkCandidate(absEntryPath, realCwd, allowDirs) {
 async function resolveNearestAncestorRealpath(startDir, resolvedCwd) {
   let cur = startDir;
   let exact = true;
-  while (cur === resolvedCwd || isWithinResolvedDir(resolvedCwd, cur)) {
+  while (isSameOrWithinResolvedDir(resolvedCwd, cur)) {
     try {
       const rp = await fs6.realpath(cur);
+      const st = await fs6.stat(rp);
+      if (!st.isDirectory()) return null;
       return { exactExists: exact, realPath: rp };
     } catch (err) {
       if (!isEnoentError(err)) return null;
       exact = false;
-      if (cur === resolvedCwd) return null;
+      if (path6.relative(resolvedCwd, cur) === "") return null;
       const next = path6.dirname(cur);
       if (next === cur) return null;
       cur = next;
@@ -6585,10 +6614,11 @@ async function suggestSimilarPaths(absTargetPath, baseCwd, options = {}) {
   if (!isWithinResolvedDir(resolvedCwd, resolvedTarget)) {
     return [];
   }
-  const relPosix = toPosixPath(path6.relative(resolvedCwd, resolvedTarget));
+  const relPosix = toPosixPath(relativePreservingTargetCase(resolvedCwd, resolvedTarget));
   if (!relPosix || isGitInternalRel(relPosix)) {
     return [];
   }
+  const relPosixKey = normPathKey(relPosix);
   const targetBase = path6.basename(resolvedTarget);
   if (!targetBase || targetBase === "." || targetBase === "..") {
     return [];
@@ -6602,7 +6632,7 @@ async function suggestSimilarPaths(absTargetPath, baseCwd, options = {}) {
   }
   const parentDir = path6.dirname(resolvedTarget);
   const ancestorInfo = await resolveNearestAncestorRealpath(parentDir, resolvedCwd);
-  if (ancestorInfo && ancestorInfo.realPath !== realCwd && !isWithinResolvedDir(realCwd, ancestorInfo.realPath)) {
+  if (!ancestorInfo || !isSameOrWithinResolvedDir(realCwd, ancestorInfo.realPath)) {
     return [];
   }
   const tier1Candidates = [];
@@ -6610,13 +6640,15 @@ async function suggestSimilarPaths(absTargetPath, baseCwd, options = {}) {
     try {
       const realParent = ancestorInfo.realPath;
       const entries = await fs6.readdir(realParent, { withFileTypes: true });
-      const parentRel = toPosixPath(path6.relative(resolvedCwd, parentDir));
+      const rawParentRel = toPosixPath(relativePreservingTargetCase(resolvedCwd, parentDir));
+      const realParentRel = isSameOrWithinResolvedDir(realCwd, realParent) ? toPosixPath(relativePreservingTargetCase(realCwd, realParent)) : rawParentRel;
+      const parentRel = normPathKey(rawParentRel) === normPathKey(realParentRel) ? realParentRel : rawParentRel;
       const symlinkChecks = [];
       for (const ent of entries) {
         if (ent.name.toLowerCase() === ".git") continue;
         if (!includeHidden && ent.name.startsWith(".") && ent.name !== ".agents") continue;
         const relCand = parentRel ? `${parentRel}/${ent.name}` : ent.name;
-        if (relCand === relPosix || isGitInternalRel(relCand)) continue;
+        if (normPathKey(relCand) === relPosixKey || isGitInternalRel(relCand)) continue;
         if (ent.isSymbolicLink()) {
           const score2 = scoreBasenameSimilarity(targetBase, ent.name);
           if (score2 >= 0) {
@@ -6650,7 +6682,7 @@ async function suggestSimilarPaths(absTargetPath, baseCwd, options = {}) {
   }
   if (tier1Candidates.length > 0) {
     tier1Candidates.sort(
-      (a, b) => b.score - a.score || a.path.length - b.path.length || a.path.localeCompare(b.path)
+      (a, b) => b.score - a.score || a.path.length - b.path.length || compareCodeUnits(a.path, b.path)
     );
     if (tier1Candidates[0].score >= 1650) {
       return tier1Candidates.slice(0, maxSuggestions).map((c) => c.path);
@@ -6664,37 +6696,47 @@ async function suggestSimilarPaths(absTargetPath, baseCwd, options = {}) {
   });
   const merged = /* @__PURE__ */ new Map();
   for (const item of tier1Candidates) {
-    merged.set(item.path, item.score);
+    const key = normPathKey(item.path);
+    const prev = merged.get(key);
+    if (!prev || item.score > prev.score) {
+      merged.set(key, { path: item.path, score: item.score });
+    }
   }
   const seenDirs = allowDirs ? /* @__PURE__ */ new Set() : null;
   for (const fileRel of index.files) {
-    if (fileRel === relPosix || isGitInternalRel(fileRel)) continue;
+    const fileKey = normPathKey(fileRel);
+    if (fileKey === relPosixKey || isGitInternalRel(fileRel)) continue;
     const score = scoreFullPathCandidate(relPosix, targetBase, fileRel);
     if (score >= 0) {
-      const prev = merged.get(fileRel);
-      if (prev === void 0 || score > prev) {
-        merged.set(fileRel, score);
+      const prev = merged.get(fileKey);
+      if (!prev || score > prev.score) {
+        merged.set(fileKey, { path: fileRel, score });
+      } else if (prev.path !== fileRel && prev.path.toLowerCase() === fileRel.toLowerCase()) {
+        merged.set(fileKey, { path: fileRel, score: prev.score });
       }
     }
     if (seenDirs) {
       let cur = fileRel;
       while (cur.includes("/")) {
         cur = cur.slice(0, cur.lastIndexOf("/"));
-        if (seenDirs.has(cur)) break;
-        seenDirs.add(cur);
-        if (cur === relPosix || isGitInternalRel(cur)) continue;
+        const curKey = normPathKey(cur);
+        if (seenDirs.has(curKey)) break;
+        seenDirs.add(curKey);
+        if (curKey === relPosixKey || isGitInternalRel(cur)) continue;
         const dirScore = scoreFullPathCandidate(relPosix, targetBase, cur);
         if (dirScore >= 0) {
-          const prev = merged.get(cur);
-          if (prev === void 0 || dirScore > prev) {
-            merged.set(cur, dirScore);
+          const prev = merged.get(curKey);
+          if (!prev || dirScore > prev.score) {
+            merged.set(curKey, { path: cur, score: dirScore });
+          } else if (prev.path !== cur && prev.path.toLowerCase() === cur.toLowerCase()) {
+            merged.set(curKey, { path: cur, score: prev.score });
           }
         }
       }
     }
   }
   if (merged.size === 0) return [];
-  return [...merged.entries()].sort((a, b) => b[1] - a[1] || a[0].length - b[0].length || a[0].localeCompare(b[0])).slice(0, maxSuggestions).map(([p]) => p);
+  return [...merged.values()].sort((a, b) => b.score - a.score || a.path.length - b.path.length || compareCodeUnits(a.path, b.path)).slice(0, maxSuggestions).map((item) => item.path);
 }
 function isEnoentError(err) {
   return Boolean(err) && typeof err === "object" && err.code === "ENOENT";
@@ -9052,9 +9094,10 @@ async function runApplyEdits(input) {
       errors.push(`${relPath}: cannot specify both 'create' and 'hunks' on the same entry`);
       continue;
     }
-    const existing = mergedByPath.get(writeTargetPath);
+    const mergeKey = process.platform === "win32" || process.platform === "darwin" ? writeTargetPath.toLowerCase() : writeTargetPath;
+    const existing = mergedByPath.get(mergeKey);
     if (!existing) {
-      mergedByPath.set(writeTargetPath, {
+      mergedByPath.set(mergeKey, {
         absPath,
         writeTargetPath,
         relPath,
@@ -10751,6 +10794,29 @@ function stripLeadingCLikeAttributes(code) {
       pos = k;
       continue;
     }
+    if (code.startsWith("__attribute__", pos) && (pos + 13 >= len || !isIdentPartCode(code.charCodeAt(pos + 13)))) {
+      let nextPos = pos + 13;
+      while (nextPos < len && isSpaceCode(code.charCodeAt(nextPos))) nextPos++;
+      if (nextPos < len && code[nextPos] === "(") {
+        let pDepth = 0;
+        let closed = false;
+        for (let m = nextPos; m < len; m++) {
+          if (code[m] === "(") pDepth++;
+          else if (code[m] === ")") {
+            pDepth--;
+            if (pDepth === 0) {
+              pos = m + 1;
+              closed = true;
+              break;
+            }
+          }
+        }
+        if (!closed) {
+          return { rest: "", offset: len };
+        }
+        continue;
+      }
+    }
     break;
   }
   return { rest: code.slice(pos), offset: pos };
@@ -10844,7 +10910,7 @@ function isCallableNameBeforeParen(code, parenIdx) {
   }
   return !CLIKE_MODIFIERS.has(word);
 }
-function matchCLikeCallableHeader(code, inTypeScope, currentTypeName) {
+function matchCLikeCallableHeader(code, inTypeScope, currentTypeName, allowBareReturnType = false) {
   const trimmed = code.trimStart();
   if (!trimmed || trimmed.startsWith("}") || trimmed.startsWith(";") || trimmed.startsWith(":")) {
     return null;
@@ -10925,8 +10991,9 @@ function matchCLikeCallableHeader(code, inTypeScope, currentTypeName) {
   const isDestructor = rawName.startsWith("~") || rawName.includes("::~");
   const isQualifiedCtor = !isDestructor && parts.length >= 2 && parts[parts.length - 1] === parts[parts.length - 2];
   const isInClassCtor = !isDestructor && inTypeScope && currentTypeName !== null && rawName === currentTypeName;
-  if (rem.length === 0) {
-    if (!isDestructor && !isQualifiedCtor && !isInClassCtor) {
+  const isBareOrPtrOnly = rem.length === 0 || allowBareReturnType && /^[*&\s]+$/.test(rem);
+  if (isBareOrPtrOnly) {
+    if (!isDestructor && !isQualifiedCtor && !isInClassCtor && !allowBareReturnType) {
       return null;
     }
   } else {
@@ -11088,16 +11155,86 @@ function findCLikeKwFuncEnd(lines, startIdx, afterNameColInScanCode, firstLineSc
   }
   return { endLine: lastSigLine, hasBrace: false };
 }
+var CLIKE_RETURN_LINE_EXCLUDED_LEAD = new Set(
+  "return goto break continue else case default do try catch throw delete typedef using namespace friend static_assert".split(
+    " "
+  )
+);
+function skipBalancedAngles(s, start) {
+  if (s[start] !== "<") return start;
+  let depth = 0;
+  for (let i = start; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === "<") depth++;
+    else if (ch === ">") {
+      depth--;
+      if (depth === 0) return i + 1;
+    } else if (ch === ";" || ch === "{") {
+      return null;
+    }
+  }
+  return null;
+}
+function isCppTypeDefinitionLine(code, matchEnd, lines, lineIdx) {
+  let after = code.slice(matchEnd).trim();
+  if (after.startsWith("<")) {
+    const closed = skipBalancedAngles(after, 0);
+    if (closed === null) return false;
+    after = after.slice(closed).trim();
+  }
+  if (after.length > 0) {
+    if (after.startsWith("{") || after.startsWith(":") || after.startsWith("[[") || /^(?:final|alignas|__attribute__|requires)\b/.test(after)) {
+      return true;
+    }
+    return false;
+  }
+  const peekState = createCLikeScanState();
+  const limit = Math.min(lines.length, lineIdx + 5);
+  for (let j = lineIdx + 1; j < limit; j++) {
+    const peek = scanCLikeLine(lines[j], peekState);
+    if (peek.isPreprocessor) continue;
+    const t = peek.code.trim();
+    if (!t) continue;
+    return t.startsWith("{") || t.startsWith(":") || /^requires\b/.test(t);
+  }
+  return false;
+}
+function isStandaloneCppReturnTypeLine(code) {
+  const trimmed = code.trim();
+  if (!trimmed || trimmed.length > 256) return false;
+  if (/[;{}()=?]/.test(trimmed) || trimmed.endsWith(":")) return false;
+  let angleDepth = 0;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (ch === "<") angleDepth++;
+    else if (ch === ">") {
+      if (angleDepth === 0) return false;
+      angleDepth--;
+    } else if (ch === "," && angleDepth === 0) {
+      return false;
+    }
+  }
+  if (angleDepth !== 0) return false;
+  const cleaned = trimmed.replace(/^extern\s+"C"\s*/, "").trim();
+  if (!cleaned || !/[A-Za-z_]/.test(cleaned)) return false;
+  if (!/^[A-Za-z0-9_:*&<>[\],\s]+$/.test(cleaned)) return false;
+  const leadWord = /^([A-Za-z_]\w*)/.exec(cleaned)?.[1];
+  if (leadWord && CLIKE_RETURN_LINE_EXCLUDED_LEAD.has(leadWord)) return false;
+  return true;
+}
 function extractCLikeSymbols(lines, dialect = "c-cpp") {
   const symbols = [];
   const state = createCLikeScanState();
   const namespaceRe = /^\s*(?:inline\s+)?namespace\s+([A-Za-z_][\w:.]*)\s*(\{|;|$)/;
   const typedefBlockRe = /^\s*typedef\s+(struct|enum|union)(?:\s+([A-Za-z_]\w*))?\s*\{/;
-  const typeRe = /^\s*(?:(?:public|private|protected|internal|file|fileprivate|static|final|abstract|sealed|data|open|export|partial|readonly|unsafe|ref|actor)\s+)*(?:(record)\s+(?:class\s+|struct\s+)?([A-Za-z_]\w*)|(enum)\s+(?:class\s+|struct\s+)?([A-Za-z_]\w*)|(class|interface|struct|protocol)\s+([A-Za-z_]\w*))/;
-  const bareForwardDeclRe = /^\s*(?:class|struct)\s+[A-Za-z_]\w*\s*;/;
+  const typeRe = /^\s*(?:(?:public|private|protected|internal|file|fileprivate|static|final|abstract|sealed|data|open|export|partial|readonly|unsafe|ref|actor)\s+)*(?:(record)\s+(?:class\s+|struct\s+)?([A-Za-z_]\w*)|(enum)\s+(?:class\s+|struct\s+)?([A-Za-z_]\w*)|(class|interface|struct|union|protocol)\s+([A-Za-z_]\w*))/;
+  const bareForwardDeclRe = /^\s*(?:class|struct|union)\s+[A-Za-z_]\w*\s*;/;
   const activeContainers = [];
   let bodyEndLine = -1;
   let pendingTemplateStartLine = null;
+  let pendingAttrStartLine = null;
+  let pendingReturnStartLine = null;
+  let pendingReturnLastLine = -1;
   let templateAngleDepth = 0;
   for (let i = 0; i < lines.length; i++) {
     const ln = i + 1;
@@ -11133,6 +11270,9 @@ function extractCLikeSymbols(lines, dialect = "c-cpp") {
     for (let pass = 0; pass < 4; pass++) {
       const attr = stripLeadingCLikeAttributes(code);
       if (attr.offset > 0) {
+        if (dialect === "c-cpp" && pendingAttrStartLine === null) {
+          pendingAttrStartLine = pendingTemplateStartLine ?? ln;
+        }
         code = attr.rest;
         codeOffset += attr.offset;
         if (!code.trim()) {
@@ -11164,7 +11304,10 @@ function extractCLikeSymbols(lines, dialect = "c-cpp") {
       break;
     }
     if (consumedPrefixOnly || !code.trim()) continue;
-    const symStartLine = pendingTemplateStartLine ?? ln;
+    if (pendingReturnStartLine !== null && ln - pendingReturnLastLine > 2) {
+      pendingReturnStartLine = null;
+    }
+    const symStartLine = pendingTemplateStartLine ?? pendingAttrStartLine ?? ln;
     const curDepth = Math.min(2, activeContainers.length);
     const inTypeScope = activeContainers.some((c) => c.kind === "type");
     const currentTypeName = [...activeContainers].reverse().find((c) => c.kind === "type")?.name ?? null;
@@ -11172,6 +11315,8 @@ function extractCLikeSymbols(lines, dialect = "c-cpp") {
     const nm = namespaceRe.exec(code);
     if (nm && nm[1]) {
       pendingTemplateStartLine = null;
+      pendingAttrStartLine = null;
+      pendingReturnStartLine = null;
       const normalizedNs = nm[1];
       if (nm[2] === ";") {
         symbols.push({
@@ -11203,6 +11348,8 @@ function extractCLikeSymbols(lines, dialect = "c-cpp") {
     const tdm = typedefBlockRe.exec(code);
     if (tdm && tdm[1]) {
       pendingTemplateStartLine = null;
+      pendingAttrStartLine = null;
+      pendingReturnStartLine = null;
       const blk = findCLikeBlockEnd(lines, i);
       const aliasMatch = /\}\s*([A-Za-z_]\w*)\s*;/.exec(blk.closeLineCode);
       const tdName = aliasMatch?.[1] || tdm[2];
@@ -11219,13 +11366,17 @@ function extractCLikeSymbols(lines, dialect = "c-cpp") {
     }
     if (bareForwardDeclRe.test(code)) {
       pendingTemplateStartLine = null;
+      pendingAttrStartLine = null;
+      pendingReturnStartLine = null;
       continue;
     }
     const tm = typeRe.exec(code);
     const typeKind = tm?.[1] || tm?.[3] || tm?.[5];
     const typeName = tm?.[2] || tm?.[4] || tm?.[6];
-    if (typeKind && typeName) {
+    if (typeKind && typeName && (dialect !== "c-cpp" || isCppTypeDefinitionLine(code, tm[0].length, lines, i))) {
       pendingTemplateStartLine = null;
+      pendingAttrStartLine = null;
+      pendingReturnStartLine = null;
       const blk = findCLikeBlockEnd(lines, i);
       symbols.push({
         kind: typeKind,
@@ -11246,6 +11397,8 @@ function extractCLikeSymbols(lines, dialect = "c-cpp") {
     const kwFunc = matchCLikeKwFuncHeader(code);
     if (kwFunc) {
       pendingTemplateStartLine = null;
+      pendingAttrStartLine = null;
+      pendingReturnStartLine = null;
       const blk = findCLikeKwFuncEnd(
         lines,
         i,
@@ -11265,7 +11418,8 @@ function extractCLikeSymbols(lines, dialect = "c-cpp") {
       }
       continue;
     }
-    const cm = matchCLikeCallableHeader(code, inTypeScope, currentTypeName);
+    const allowBareReturn = dialect === "c-cpp" && pendingReturnStartLine !== null;
+    const cm = matchCLikeCallableHeader(code, inTypeScope, currentTypeName, allowBareReturn);
     if (cm) {
       const allowCxxInitList = dialect === "c-cpp" && cm.isConstructor;
       const endLine = findCLikeCallableBodyEnd(
@@ -11276,12 +11430,15 @@ function extractCLikeSymbols(lines, dialect = "c-cpp") {
         allowCxxInitList
       );
       if (endLine !== null) {
+        const fnStartLine = pendingReturnStartLine ?? symStartLine;
         pendingTemplateStartLine = null;
+        pendingAttrStartLine = null;
+        pendingReturnStartLine = null;
         const isMethod = inTypeScope || cm.name.includes("::");
         symbols.push({
           kind: isMethod ? "method" : "function",
           name: cm.name,
-          startLine: symStartLine,
+          startLine: fnStartLine,
           endLine,
           depth: curDepth
         });
@@ -11289,7 +11446,16 @@ function extractCLikeSymbols(lines, dialect = "c-cpp") {
         continue;
       }
     }
+    if (dialect === "c-cpp" && isStandaloneCppReturnTypeLine(code)) {
+      if (pendingReturnStartLine === null) {
+        pendingReturnStartLine = symStartLine;
+      }
+      pendingReturnLastLine = ln;
+      continue;
+    }
     pendingTemplateStartLine = null;
+    pendingAttrStartLine = null;
+    pendingReturnStartLine = null;
   }
   return symbols;
 }
@@ -12922,6 +13088,443 @@ function extractRustSymbols(lines) {
       endLine: findBraceBlockEnd(lines, i, "rust"),
       depth: indent > 0 ? 1 : 0
     });
+  }
+  return symbols;
+}
+
+// src/tools/outliners/objc-lua-make.ts
+function skipBalancedGroup(s, start, openCh, closeCh) {
+  let i = start;
+  let d = 0;
+  while (i < s.length) {
+    const ch = s[i];
+    if (ch === '"' || ch === "'") {
+      i++;
+      while (i < s.length) {
+        if (s[i] === "\\") i += 2;
+        else if (s[i++] === ch) break;
+      }
+      continue;
+    }
+    if (ch === openCh) d++;
+    else if (ch === closeCh && --d === 0) return i + 1;
+    i++;
+  }
+  return i;
+}
+function parseObjCSelector(header) {
+  const s = header.trim();
+  const sign = s[0];
+  if (sign !== "-" && sign !== "+") return null;
+  let i = 1;
+  const skip = () => {
+    while (i < s.length && /\s/.test(s[i])) i++;
+    if (s[i] === "(") {
+      i = skipBalancedGroup(s, i, "(", ")");
+      while (i < s.length && /\s/.test(s[i])) i++;
+    }
+  };
+  const ident = () => {
+    const st = i;
+    if (i < s.length && /[A-Za-z_]/.test(s[i])) {
+      while (i < s.length && /\w/.test(s[i])) i++;
+      return s.slice(st, i);
+    }
+    return null;
+  };
+  skip();
+  const parts = [];
+  while (i < s.length) {
+    while (i < s.length && /\s/.test(s[i])) i++;
+    if (i >= s.length || s[i] === ",") break;
+    if (s[i] === "(") {
+      i = skipBalancedGroup(s, i, "(", ")");
+      continue;
+    }
+    if (s[i] === "[") {
+      i = skipBalancedGroup(s, i, "[", "]");
+      continue;
+    }
+    const id = ident();
+    while (i < s.length && /\s/.test(s[i])) i++;
+    if (s[i] === ":") {
+      parts.push(id ? `${id}:` : ":");
+      i++;
+      skip();
+      ident();
+    } else if (id) {
+      if (parts.length === 0) {
+        parts.push(id);
+        break;
+      }
+      if (s[i] === "(") {
+        i = skipBalancedGroup(s, i, "(", ")");
+      }
+    } else {
+      i++;
+    }
+  }
+  return parts.length > 0 ? `${sign}[${parts.join("")}]` : null;
+}
+function stripObjCHeaderLine(line, state) {
+  let out = "";
+  let semiIdx = -1;
+  let braceIdx = -1;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    const next = line[i + 1];
+    if (state.inBlockComment) {
+      if (ch === "*" && next === "/") {
+        state.inBlockComment = false;
+        out += " ";
+        i++;
+      }
+      continue;
+    }
+    if (ch === "/" && next === "/") break;
+    if (ch === "/" && next === "*") {
+      state.inBlockComment = true;
+      out += " ";
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      out += ch;
+      i++;
+      while (i < line.length) {
+        const c = line[i];
+        out += c;
+        if (c === "\\") {
+          if (i + 1 < line.length) out += line[++i];
+        } else if (c === ch) {
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (ch === ";" && semiIdx < 0 && braceIdx < 0) semiIdx = out.length;
+    if (ch === "{" && braceIdx < 0 && semiIdx < 0) braceIdx = out.length;
+    out += ch;
+  }
+  return { clean: out, semiIdx, braceIdx };
+}
+function updateParenDepth(clean, parenDepth) {
+  let depth = parenDepth;
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean[i];
+    if (ch === '"' || ch === "'") {
+      i++;
+      while (i < clean.length) {
+        if (clean[i] === "\\") i += 2;
+        else if (clean[i++] === ch) break;
+      }
+      i--;
+      continue;
+    }
+    if (ch === "(") depth++;
+    else if (ch === ")" && depth > 0) depth--;
+  }
+  return depth;
+}
+function collectObjCMethodHeader(lines, startIdx, declOnly) {
+  const parts = [];
+  const lim = Math.min(lines.length, startIdx + 40);
+  const cmtState = { inBlockComment: false };
+  let headerEndLine = startIdx + 1;
+  let parenDepth = 0;
+  let sawBrace = false;
+  for (let i = startIdx; i < lim; i++) {
+    if (i > startIdx && !cmtState.inBlockComment && parenDepth === 0) {
+      const rawTrim = lines[i].trimStart();
+      if (/^@end\b/.test(rawTrim) || /^[-+]\s*(?:\(|[A-Za-z_])/.test(rawTrim)) {
+        break;
+      }
+    }
+    const { clean, semiIdx, braceIdx } = stripObjCHeaderLine(lines[i], cmtState);
+    if (semiIdx >= 0 && (braceIdx < 0 || semiIdx < braceIdx)) {
+      if (!declOnly) return null;
+      parts.push(clean.slice(0, semiIdx));
+      headerEndLine = i + 1;
+      break;
+    }
+    if (braceIdx >= 0) {
+      if (declOnly) return null;
+      parts.push(clean.slice(0, braceIdx));
+      headerEndLine = i + 1;
+      sawBrace = true;
+      break;
+    }
+    parts.push(clean);
+    parenDepth = updateParenDepth(clean, parenDepth);
+    if (clean.trim()) headerEndLine = i + 1;
+  }
+  const selector = parseObjCSelector(parts.join(" "));
+  return selector ? { selector, headerEndLine, sawBrace } : null;
+}
+function extractObjCSymbols(lines) {
+  const syms = [];
+  const spans = [];
+  const st = { inBlockComment: false, templateExprStack: [], inBacktick: false };
+  const containerRe = /^\s*@(interface|implementation|protocol)\s+([A-Za-z_]\w*)(?:\s*<[^>;{}]*>)?(?:\s*\(\s*([A-Za-z_]\w*)?\s*\))?/;
+  let active = null;
+  let preprocCont = false;
+  for (let i = 0; i < lines.length; i++) {
+    const ln = i + 1;
+    const line = lines[i];
+    if (preprocCont || !st.inBlockComment && line.trimStart().startsWith("#")) {
+      preprocCont = line.trimEnd().endsWith("\\");
+      continue;
+    }
+    const lineCmtState = { inBlockComment: st.inBlockComment };
+    const { clean } = stripObjCHeaderLine(line, lineCmtState);
+    const scan = scanBracesOnLine(line, st, "c");
+    const trimmed = clean.trim();
+    if (!trimmed) continue;
+    if (active && /^@end\b/.test(trimmed)) {
+      active.entry.endLine = ln;
+      spans.push([active.entry.startLine, ln]);
+      active = null;
+      continue;
+    }
+    if (!active) {
+      const m = containerRe.exec(trimmed);
+      if (m && m[1] && m[2]) {
+        const after = trimmed.slice(m[0].length).trim();
+        if (m[1] === "protocol" && (after.startsWith(";") || after.startsWith(","))) continue;
+        const entry = {
+          kind: m[1],
+          name: m[3] !== void 0 ? `${m[2]}(${m[3]})` : m[2],
+          startLine: ln,
+          endLine: ln,
+          depth: 0
+        };
+        syms.push(entry);
+        active = {
+          entry,
+          declOnly: m[1] !== "implementation",
+          braces: Math.max(0, scan.open - scan.close),
+          skipTo: -1
+        };
+      }
+      continue;
+    }
+    if (ln <= active.skipTo) continue;
+    if (active.braces === 0 && /^[-+]\s*(?:\(|[A-Za-z_])/.test(trimmed)) {
+      const hdr = collectObjCMethodHeader(lines, i, active.declOnly);
+      if (hdr) {
+        const endLine = active.declOnly || !hdr.sawBrace ? hdr.headerEndLine : findBraceBlockEnd(lines, i, "c");
+        syms.push({ kind: "method", name: hdr.selector, startLine: ln, endLine, depth: 1 });
+        active.skipTo = endLine;
+        continue;
+      }
+    }
+    active.braces = Math.max(0, active.braces + scan.open - scan.close);
+  }
+  if (active) {
+    active.entry.endLine = lines.length;
+    spans.push([active.entry.startLine, lines.length]);
+  }
+  let cLines = lines;
+  if (spans.length > 0) {
+    cLines = lines.slice();
+    for (const [s, e] of spans) for (let k = s - 1; k < e && k < cLines.length; k++) cLines[k] = "";
+  }
+  return [...syms, ...extractCLikeSymbols(cLines, "c-cpp")].sort(
+    (a, b) => a.startLine - b.startLine || a.depth - b.depth
+  );
+}
+function luaLongOpen(line, pos) {
+  if (line[pos] !== "[") return null;
+  let k = pos + 1;
+  const maxK = Math.min(line.length, pos + 17);
+  while (k < maxK && line[k] === "=") k++;
+  return line[k] === "[" ? [`]${"=".repeat(k - pos - 1)}]`, k + 1] : null;
+}
+function extractLuaSymbols(lines) {
+  const symbols = [];
+  let longClose = null;
+  const stack = [];
+  let fnDepth = 0;
+  const fnRe = /^(?:local\s+)?function\s+([A-Za-z_]\w*(?:[.:][A-Za-z_]\w*)*)\s*\(/;
+  const assignRe = /^(?:local\s+)?([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*=\s*function\s*\(/;
+  for (let i = 0; i < lines.length; i++) {
+    const ln = i + 1;
+    const line = lines[i];
+    let code = "";
+    for (let p = 0; p < line.length; ) {
+      if (longClose !== null) {
+        const idx = line.indexOf(longClose, p);
+        if (idx < 0) break;
+        p = idx + longClose.length;
+        longClose = null;
+        code += " ";
+        continue;
+      }
+      const ch = line[p];
+      if (ch === "-" && line[p + 1] === "-") {
+        const lb = luaLongOpen(line, p + 2);
+        if (!lb) break;
+        [longClose, p] = lb;
+      } else if (ch === '"' || ch === "'") {
+        p++;
+        while (p < line.length) {
+          if (line[p] === "\\") p += 2;
+          else if (line[p++] === ch) break;
+        }
+        code += '""';
+      } else {
+        const lb = luaLongOpen(line, p);
+        if (lb) {
+          [longClose, p] = lb;
+          code += '""';
+        } else {
+          code += ch;
+          p++;
+        }
+      }
+    }
+    const trimmed = code.trim();
+    if (!trimmed) continue;
+    let named = null;
+    const name = fnRe.exec(trimmed)?.[1] ?? assignRe.exec(trimmed)?.[1];
+    if (name) {
+      named = {
+        kind: name.includes(":") ? "method" : "function",
+        name,
+        startLine: ln,
+        endLine: ln,
+        depth: Math.min(2, fnDepth)
+      };
+      symbols.push(named);
+    }
+    let prev = "";
+    let attached = false;
+    for (let t = 0; t < code.length; ) {
+      if (!/[A-Za-z_]/.test(code[t])) {
+        if (!/\s/.test(code[t])) prev = code[t];
+        t++;
+        continue;
+      }
+      const st = t;
+      while (t < code.length && /\w/.test(code[t])) t++;
+      const w = code.slice(st, t);
+      if (prev !== "." && prev !== ":") {
+        if (w === "function") {
+          stack.push(named && !attached ? (attached = true, { kind: "fn", sym: named }) : { kind: "fn" });
+          fnDepth++;
+        } else if (w === "if") stack.push({ kind: "blk" });
+        else if (w === "for" || w === "while") {
+          stack.push({ kind: "blk", awaitDo: true });
+        } else if (w === "do") {
+          const top = stack[stack.length - 1];
+          if (top?.kind === "blk" && top.awaitDo) top.awaitDo = false;
+          else stack.push({ kind: "blk" });
+        } else if (w === "repeat") stack.push({ kind: "rep" });
+        else if (w === "until") {
+          for (let s = stack.length - 1; s >= 0; s--) {
+            if (stack[s].kind === "rep") {
+              stack.splice(s, 1);
+              break;
+            }
+          }
+        } else if (w === "end") {
+          const top = stack.pop();
+          if (top?.kind === "fn") {
+            fnDepth = Math.max(0, fnDepth - 1);
+            if (top.sym) top.sym.endLine = ln;
+          }
+        }
+      }
+      prev = w;
+    }
+  }
+  for (const f of stack) if (f.sym) f.sym.endLine = lines.length;
+  return symbols;
+}
+var MAKE_SPECIAL_RE = /^\.(?:PHONY|SUFFIXES|DEFAULT|PRECIOUS|INTERMEDIATE|SECONDARY|SECONDEXPANSION|DELETE_ON_ERROR|IGNORE|LOW_RESOLUTION_TIME|SILENT|EXPORT_ALL_VARIABLES|NOTPARALLEL|ONESHELL|POSIX|NOEXPORT|MAKE)$/;
+function hasBalancedMakeDelims(s) {
+  let p = 0;
+  let b = 0;
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === "(") p++;
+    else if (s[i] === ")" && --p < 0) return false;
+    else if (s[i] === "{") b++;
+    else if (s[i] === "}" && --b < 0) return false;
+  }
+  return p === 0 && b === 0;
+}
+function extractMakefileSymbols(lines) {
+  const symbols = [];
+  const defineRe = /^\s*(?:export\s+|override\s+)*define\s+([A-Za-z0-9_.-]+)/;
+  const assignRe = /^\s*(?:export\s+|override\s+|private\s+)*[A-Za-z0-9_.-]+\s*(?:\+|::?:?|\?|!)?=/;
+  const lhsRe = /^[A-Za-z0-9_./$(){}%-]+(?:[ \t]+[A-Za-z0-9_./$(){}%-]+)*$/;
+  const skipBlankOrHash = (idx) => {
+    while (idx < lines.length && (!lines[idx].trim() || lines[idx].trimStart().startsWith("#"))) idx++;
+    return idx;
+  };
+  for (let i = 0; i < lines.length; ) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#") || line.startsWith("	")) {
+      i++;
+      continue;
+    }
+    const dm = defineRe.exec(line);
+    if (dm && dm[1]) {
+      let j = i + 1;
+      while (j < lines.length && !/^\s*endef\b/.test(lines[j])) j++;
+      symbols.push({ kind: "macro", name: dm[1], startLine: i + 1, endLine: j < lines.length ? j + 1 : i + 1, depth: 0 });
+      i = j < lines.length ? j + 1 : i + 1;
+      continue;
+    }
+    if (/^(?:vpath|-?s?include)\s/.test(trimmed)) {
+      while (i < lines.length && lines[i].trimEnd().endsWith("\\")) i++;
+      i++;
+      continue;
+    }
+    if (assignRe.test(line)) {
+      while (i < lines.length && lines[i].trimEnd().endsWith("\\")) i++;
+      i++;
+      continue;
+    }
+    const colon = line.indexOf(":");
+    if (colon > 0 && !line.startsWith(" ")) {
+      const isDoubleColon = line[colon + 1] === ":";
+      const afterSepIdx = colon + (isDoubleColon ? 2 : 1);
+      if (line[afterSepIdx] !== "=" && line[afterSepIdx] !== ":") {
+        const lhs = line.slice(0, colon).trimEnd();
+        const rhs = line.slice(afterSepIdx);
+        if (lhs && lhsRe.test(lhs) && hasBalancedMakeDelims(lhs) && !assignRe.test(rhs)) {
+          const name = lhs.replace(/[ \t]+/g, " ");
+          let j = i;
+          while (j < lines.length && lines[j].trimEnd().endsWith("\\")) j++;
+          if (MAKE_SPECIAL_RE.test(name.split(" ")[0])) {
+            i = j + 1;
+            continue;
+          }
+          const startLine = i + 1;
+          let endLine = Math.min(lines.length, ++j);
+          while (j < lines.length) {
+            if (lines[j].startsWith("	")) {
+              while (j + 1 < lines.length && lines[j].trimEnd().endsWith("\\")) j++;
+              endLine = Math.min(lines.length, ++j);
+              continue;
+            }
+            const next = skipBlankOrHash(j);
+            if (next > j && next < lines.length && lines[next].startsWith("	")) {
+              j = next;
+              continue;
+            }
+            break;
+          }
+          symbols.push({ kind: "target", name, startLine, endLine, depth: 0 });
+          i = j;
+          continue;
+        }
+      }
+    }
+    i++;
   }
   return symbols;
 }
@@ -17156,6 +17759,9 @@ function extractSymbolsFromLines(filePath, lines) {
   if (base === "dockerfile" || base.startsWith("dockerfile.") || base === "containerfile" || base.startsWith("containerfile.") || ext === ".dockerfile" || ext === ".containerfile") {
     return extractDockerfileSymbols(lines);
   }
+  if (base === "makefile" || base === "gnumakefile" || base.startsWith("makefile.") || ext === ".mk" || ext === ".mak") {
+    return extractMakefileSymbols(lines);
+  }
   switch (ext) {
     case ".ts":
     case ".tsx":
@@ -17198,11 +17804,20 @@ function extractSymbolsFromLines(filePath, lines) {
     case ".cc":
     case ".cpp":
     case ".cxx":
-    case ".h":
     case ".hh":
     case ".hpp":
     case ".hxx":
       return extractCLikeSymbols(lines, cLikeDialectForExt(ext));
+    case ".h":
+      if (lines.some((l) => /^\s*@(?:interface|protocol|implementation)\b/.test(l))) {
+        return extractObjCSymbols(lines);
+      }
+      return extractCLikeSymbols(lines, "c-cpp");
+    case ".m":
+    case ".mm":
+      return extractObjCSymbols(lines);
+    case ".lua":
+      return extractLuaSymbols(lines);
     case ".sh":
     case ".bash":
     case ".zsh":
@@ -17739,9 +18354,14 @@ var FILE_TYPE_GLOBS = {
   kotlin: ["*.kt", "*.kts"],
   c: ["*.c", "*.h"],
   cpp: ["*.cc", "*.cpp", "*.cxx", "*.hpp", "*.hh", "*.hxx", "*.h"],
+  objc: ["*.m", "*.mm", "*.h"],
+  objcpp: ["*.mm", "*.h"],
   cs: ["*.cs"],
   csharp: ["*.cs"],
   swift: ["*.swift"],
+  lua: ["*.lua"],
+  make: ["Makefile", "makefile", "GNUmakefile", "Makefile.*", "*.mk", "*.mak"],
+  makefile: ["Makefile", "makefile", "GNUmakefile", "Makefile.*", "*.mk", "*.mak"],
   rb: ["*.rb"],
   ruby: ["*.rb"],
   php: ["*.php"],
@@ -20325,7 +20945,7 @@ function splitSymbolShorthandSpec(raw) {
     if (hashBeforeSep >= 0 && hashBeforeSep > lastSlashBeforeSep) {
       const between = trimmed.slice(hashBeforeSep + 1, sepIdx).trim();
       const baseBeforeHash = trimmed.slice(lastSlashBeforeSep + 1, hashBeforeSep);
-      const betweenStartsLikeIdent = /^[A-Za-z_$]/.test(between);
+      const betweenStartsLikeIdent = /^(?:[A-Za-z_$]|[-+]\[(?:[A-Za-z_:]|$))/.test(between);
       const betweenHasDot = between.includes(".");
       const baseHasDot = baseBeforeHash.includes(".");
       if (betweenStartsLikeIdent && (!betweenHasDot || baseHasDot)) {
@@ -21111,6 +21731,8 @@ ERROR: ${err instanceof Error ? err.message : String(err)}${hint}`
   const CONTAINER_SYMBOL_KINDS = /* @__PURE__ */ new Set([
     "class",
     "interface",
+    "implementation",
+    "protocol",
     "struct",
     "impl",
     "trait",
@@ -21143,16 +21765,20 @@ ERROR: ${err instanceof Error ? err.message : String(err)}${hint}`
               containerStack.pop();
             }
             const immediateParent = containerStack.length > 0 ? containerStack[containerStack.length - 1].name : "";
+            const baseImmediateParent = immediateParent.replace(/\([^()]*\)$/, "").trim();
             const fullChain = containerStack.map((c) => c.name).join(".");
             const alreadyPrefixed = immediateParent.length > 0 && (sym.name.startsWith(`${immediateParent}.`) || sym.name.startsWith(`${immediateParent}::`));
             const qualifiedName = alreadyPrefixed ? sym.name : fullChain ? `${fullChain}.${sym.name}` : sym.name;
             const immediateName = alreadyPrefixed ? sym.name : immediateParent ? `${immediateParent}.${sym.name}` : sym.name;
+            const baseImmediateName = alreadyPrefixed ? sym.name : baseImmediateParent ? `${baseImmediateParent}.${sym.name}` : sym.name;
             qualified.push({
               sym,
               qualifiedName,
               immediateName,
+              baseImmediateName,
               qualifiedNorm: normalizeQualifiedSep(qualifiedName),
               immediateNorm: normalizeQualifiedSep(immediateName),
+              baseImmediateNorm: normalizeQualifiedSep(baseImmediateName),
               rawNorm: normalizeQualifiedSep(sym.name)
             });
             if (CONTAINER_SYMBOL_KINDS.has(sym.kind)) {
@@ -21174,11 +21800,11 @@ ERROR: ${err instanceof Error ? err.message : String(err)}${hint}`
             const qLower = q.toLowerCase();
             const qNormLower = qNorm.toLowerCase();
             let hits = qualified.filter(
-              (item) => item.qualifiedName === q || item.immediateName === q || item.sym.name === q || item.qualifiedNorm === qNorm || item.immediateNorm === qNorm || item.rawNorm === qNorm
+              (item) => item.qualifiedName === q || item.immediateName === q || item.baseImmediateName === q || item.sym.name === q || item.qualifiedNorm === qNorm || item.immediateNorm === qNorm || item.baseImmediateNorm === qNorm || item.rawNorm === qNorm
             );
             if (hits.length === 0) {
               hits = qualified.filter(
-                (item) => item.qualifiedName.toLowerCase() === qLower || item.immediateName.toLowerCase() === qLower || item.sym.name.toLowerCase() === qLower || item.qualifiedNorm.toLowerCase() === qNormLower || item.immediateNorm.toLowerCase() === qNormLower || item.rawNorm.toLowerCase() === qNormLower
+                (item) => item.qualifiedName.toLowerCase() === qLower || item.immediateName.toLowerCase() === qLower || item.baseImmediateName.toLowerCase() === qLower || item.sym.name.toLowerCase() === qLower || item.qualifiedNorm.toLowerCase() === qNormLower || item.immediateNorm.toLowerCase() === qNormLower || item.baseImmediateNorm.toLowerCase() === qNormLower || item.rawNorm.toLowerCase() === qNormLower
               );
             }
             if (hits.length === 0) {
@@ -24984,7 +25610,7 @@ function readSavedEditsFormatSync(env = process.env) {
 }
 
 // src/mcp-server-core.ts
-var SERVER_VERSION = "0.4.0";
+var SERVER_VERSION = "0.4.1";
 var DEFAULT_PLUGIN_ROOT = path17.resolve(
   path17.dirname(fileURLToPath2(import.meta.url)),
   ".."
@@ -25447,7 +26073,7 @@ function createAgyFastServer(options = {}) {
     server.registerTool(
       applySchemaCompat({
         name: "read_slices",
-        description: "Batch outlines (TS/JS/HTML/Vue/Svelte/CSS/Py/GDScript/Go/Rust/Java/MD/JSON/YAML; prefer 5-8 medium/large, max 40), symbol bodies, + tiny <=120-line slices. For >150 known lines total, prefer parallel read_file(StartLine, EndLine) if available (agy: 46KB/call, no remote check). Absolute cwd if no roots/list (Desktop 2.0 Hub). symbols: 'path::sym1,Cls.m'; lineRanges: 'path:start-end,s2-e2'; slices: 1-based [start,end]. maxChars 8500; 8800B cap.",
+        description: "Batch outlines (TS/JS/HTML/Vue/Svelte/Astro/CSS/Py/GDScript/Go/Rust/C/C++/ObjC/C#/Java/Kt/Swift/Lua/Sh/Make/Docker/SQL/Proto/GQL/TF/MD/JSON/YAML; prefer 5-8 medium/large, max 40), symbol bodies, + tiny <=120-line slices. For >150 known lines total, prefer parallel read_file(StartLine, EndLine) if available (agy: 46KB/call, no remote check). Absolute cwd if no roots/list (Desktop 2.0 Hub). symbols: 'path::sym1,Cls.m'; lineRanges: 'path:start-end,s2-e2'; slices: 1-based [start,end]. maxChars 8500; 8800B cap.",
         inputSchema: {
           type: "object",
           properties: {
@@ -25503,7 +26129,7 @@ function createAgyFastServer(options = {}) {
     server.registerTool(
       applySchemaCompat({
         name: "quick_outline",
-        description: "Fast symbol/section outlines or signatures-only skeleton (mode='skeleton') for large files (TS/JS/HTML/Vue/Svelte/CSS/Py/GDScript/Go/Rust/Java/MD/JSON/YAML; prefer 5-8 medium/large, more for small/skeleton, max 40) before ranged read_file. Absolute cwd if no roots/list (Desktop 2.0 Hub). maxChars default 8500; 8800B UTF-8 max.",
+        description: "Fast symbol/section outlines or signatures-only skeleton (mode='skeleton') for large files (TS/JS/HTML/Vue/Svelte/Astro/CSS/Py/GDScript/Go/Rust/C/C++/ObjC/C#/Java/Kt/Swift/Lua/Sh/Make/Docker/SQL/Proto/GQL/TF/MD/JSON/YAML; prefer 5-8 medium/large, more for small/skeleton, max 40) before ranged read_file. Absolute cwd if no roots/list (Desktop 2.0 Hub). maxChars default 8500; 8800B UTF-8 max.",
         inputSchema: {
           type: "object",
           properties: {

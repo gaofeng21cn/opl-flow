@@ -934,7 +934,7 @@ function renderCompactPluginRules() {
     'Call `mcp_agy-fast_fast_*` directly with brief `toolSummary` when eager (or `call_mcp_tool` with `ServerName: "agy-fast_fast"` when lazy; never read `mcp/agy-fast_fast/*.json`). Pass abs `cwd`; avoid 2 parallel calls to the same tool:',
     '- **`batch_search`**: Pack `>=2` text/regex/symbol/related/glob/fuzzy/read-only git queries. Use `files_with_matches`/`count` for broad scans, `type: "symbol"` (`enclosing: true` for defs), `type: "related"` for importers/tests.',
     '- **`quick_outline` + `read_file`**: Known-small `<=800`-line files (cap `<=3`, no `glob` fan-out) -> parallel whole `read_file`. Unknown/`>800`-line/`>=3` files -> `quick_outline(mode: "skeleton")` or `batch_search` first, then ranged `read_file` (`<=200` pinpoint, `400-800` contiguous; no re-reads). `read_slices` only for `symbols` or `<=120`-line slices.',
-    "- **`apply_edits`**: Pack `>=2` files, `>=2` hunks, or edit + `<=45s` `verify`. **Omit `startLine`/`endLine` on unique targets** (bounds only for duplicates). `bestEffort: true` for `>=3` files; skip in Plan Mode; 1 small edit -> `edit_file`. On nested corruption (`boolean`/`null`/empty `edits`), **do NOT retry**\u2014fall back to `edit_file`/`write_file`.",
+    "- **`apply_edits`**: Pack `>=2` files or edit + `<=45s` `verify`. **Omit `startLine`/`endLine` on unique targets** (bounds only for duplicates). `bestEffort: true` for `>=3` files; skip in Plan Mode; 1-file edits/multi-hunk w/o `verify` -> `edit_file(Edits)`. On nested corruption (`boolean`/`null`/empty `edits`), **do NOT retry**\u2014fall back to `edit_file`/`write_file`.",
     "- **`run_checks`**: Pack `>=2` independent non-interactive checks (`compact`, `CI=1`, `<=45s`). Single cmds / stdout probes -> `run_command`.",
     "",
     "## 3. Images & Subagents",
@@ -970,6 +970,7 @@ var UPDATER_OPTIONAL_FILES = [
   "assets/architecture-dark.svg",
   "assets/architecture-zh-light.svg",
   "assets/architecture-zh-dark.svg",
+  "assets/bottleneck-overview-zh.svg",
   "assets/sponsor-qoder-light.svg",
   "assets/sponsor-qoder-dark.svg",
   "README.md",
@@ -1481,7 +1482,35 @@ function parseToolProfile(raw) {
   if (v === "full" || v === "readonly" || v === "minimal") return v;
   return null;
 }
-async function applyToolLoadingToMcpConfig(pluginDir, mode, profile = "full", nodeCommand) {
+var VALID_MCP_TOOL_SET = new Set(EAGER_MCP_TOOLS);
+function parseConfiguredTools(raw) {
+  let parts;
+  if (Array.isArray(raw)) {
+    if (raw.length === 0) return null;
+    parts = [];
+    for (const entry of raw) {
+      if (typeof entry !== "string") return null;
+      const trimmed = entry.trim();
+      if (!trimmed || !VALID_MCP_TOOL_SET.has(trimmed)) return null;
+      parts.push(trimmed);
+    }
+  } else if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    parts = trimmed.split(",").map((s) => s.trim());
+    if (parts.some((p) => !p || !VALID_MCP_TOOL_SET.has(p))) return null;
+  } else {
+    return null;
+  }
+  const unique = [...new Set(parts)];
+  return unique.length > 0 ? unique : null;
+}
+function isFullToolSet(tools) {
+  if (tools.length !== EAGER_MCP_TOOLS.length) return false;
+  const seen = new Set(tools);
+  return EAGER_MCP_TOOLS.every((t) => seen.has(t));
+}
+async function applyToolLoadingToMcpConfig(pluginDir, mode, profile = "full", nodeCommand, customTools) {
   const mcpPath = path3.join(pluginDir, "mcp_config.json");
   const cfg = await readJsonFile(mcpPath);
   if (!cfg) return false;
@@ -1494,7 +1523,8 @@ async function applyToolLoadingToMcpConfig(pluginDir, mode, profile = "full", no
     return false;
   }
   const fastObj = fast;
-  const enabledTools = TOOL_PROFILES[profile] ?? EAGER_MCP_TOOLS;
+  const parsedCustomTools = parseConfiguredTools(customTools);
+  const enabledTools = parsedCustomTools ?? TOOL_PROFILES[profile] ?? EAGER_MCP_TOOLS;
   if (typeof nodeCommand === "string" && nodeCommand.trim()) {
     fastObj.command = nodeCommand.trim();
   }
@@ -1511,7 +1541,7 @@ async function applyToolLoadingToMcpConfig(pluginDir, mode, profile = "full", no
       }
       cleanedArgs.push(arg);
     }
-    if (profile !== "full") {
+    if (!isFullToolSet(enabledTools)) {
       cleanedArgs.push("--tools", enabledTools.join(","));
     }
     fastObj.args = cleanedArgs;
@@ -1570,10 +1600,23 @@ async function resolveUpdaterSettings(env = process.env) {
   const channel = envChan ?? cfgChan ?? "release";
   const envToolLoading = parseToolLoadingMode(env.AGY_FAST_TOOL_LOADING);
   const cfgToolLoading = parseToolLoadingMode(cfg.toolLoading);
+  const hasExplicitToolLoading = Boolean(envToolLoading ?? cfgToolLoading);
   const toolLoading = envToolLoading ?? cfgToolLoading ?? "eager";
   const envToolProfile = parseToolProfile(env.AGY_FAST_PROFILE);
+  const cfgTools = parseConfiguredTools(cfg.tools);
   const cfgToolProfile = parseToolProfile(cfg.toolProfile);
-  const toolProfile = envToolProfile ?? cfgToolProfile ?? "full";
+  const tools = envToolProfile ? null : cfgTools;
+  const inferredPresetProfile = (() => {
+    if (!tools) return null;
+    const key = [...new Set(tools)].sort().join(",");
+    for (const [presetName, presetTools] of Object.entries(TOOL_PROFILES)) {
+      if ([...presetTools].sort().join(",") === key) {
+        return presetName;
+      }
+    }
+    return null;
+  })();
+  const toolProfile = envToolProfile ?? inferredPresetProfile ?? cfgToolProfile ?? "full";
   const envRulesProfile = parseRulesProfile(env.AGY_FAST_RULES_PROFILE);
   const cfgRulesProfile = parseRulesProfile(cfg.rulesProfile);
   const rulesProfile = envRulesProfile ?? cfgRulesProfile ?? "default";
@@ -1589,10 +1632,35 @@ async function resolveUpdaterSettings(env = process.env) {
     channel,
     repoUrl,
     toolLoading,
+    hasExplicitToolLoading,
     toolProfile,
+    tools,
     rulesProfile,
     nodePath
   };
+}
+async function isIsolatedAcpPluginDir(pluginDir, env = process.env) {
+  const resolved = path3.resolve(pluginDir);
+  if (/[/\\]\.t3[/\\]userdata[/\\]providers[/\\]antigravity[/\\][^/\\]+[/\\]config[/\\]plugins[/\\]agy-fast$/i.test(
+    resolved
+  )) {
+    return true;
+  }
+  const pluginsParent = path3.dirname(resolved);
+  const configParent = path3.dirname(pluginsParent);
+  if (path3.basename(resolved).toLowerCase() !== "agy-fast" || path3.basename(pluginsParent).toLowerCase() !== "plugins" || path3.basename(configParent).toLowerCase() !== "config") {
+    return false;
+  }
+  const profileRoot = path3.dirname(configParent);
+  const defaultGeminiRoot = path3.join(getHomeDir(env), ".gemini");
+  if (canonicalizePathForStateKey(profileRoot) === canonicalizePathForStateKey(defaultGeminiRoot)) {
+    return false;
+  }
+  try {
+    return (await fs2.stat(path3.join(profileRoot, "antigravity-acp"))).isDirectory();
+  } catch {
+    return false;
+  }
 }
 async function readInstalledVersion(pluginDir) {
   const manifest = await readJsonFile(
@@ -1960,8 +2028,72 @@ ${listMsg}
   }
   return { ok: true, version: manifest.version };
 }
+async function assertManagedCopiedPluginDir(pluginDir) {
+  const resolved = path3.resolve(pluginDir);
+  let dirStat;
+  try {
+    dirStat = await fs2.lstat(resolved);
+  } catch (err) {
+    const code = err?.code;
+    throw new Error(
+      `Refusing to update unmanaged directory '${resolved}': ${code === "ENOENT" ? "directory does not exist" : String(err)}`
+    );
+  }
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    throw new Error(`Refusing to update '${resolved}': target is not a regular plugin directory.`);
+  }
+  const manifestPath = path3.join(resolved, "plugin.json");
+  let manifestStat;
+  try {
+    manifestStat = await fs2.lstat(manifestPath);
+  } catch {
+    throw new Error(`Refusing to update unmanaged directory '${resolved}': missing plugin.json.`);
+  }
+  if (manifestStat.isSymbolicLink() || !manifestStat.isFile()) {
+    throw new Error(`Refusing to update '${resolved}': plugin.json is not a regular file.`);
+  }
+  const manifest = await readJsonFile(manifestPath);
+  if (manifest?.name !== "agy-fast") {
+    throw new Error(
+      `Refusing to update unmanaged directory '${resolved}': plugin.json does not belong to agy-fast.`
+    );
+  }
+}
+async function assertNoSymlinkUnderRoot(rootDir, targetPath) {
+  const resolvedRoot = path3.resolve(rootDir);
+  const resolvedTarget = path3.resolve(targetPath);
+  try {
+    const rootStat = await fs2.lstat(resolvedRoot);
+    if (rootStat.isSymbolicLink()) {
+      throw new Error(`Refusing to write through symbolic link: ${resolvedRoot}`);
+    }
+  } catch (err) {
+    if (err?.code !== "ENOENT") {
+      throw err;
+    }
+  }
+  const rel = path3.relative(resolvedRoot, resolvedTarget);
+  if (!rel || rel === ".." || rel.startsWith(`..${path3.sep}`) || path3.isAbsolute(rel)) {
+    throw new Error(`Refusing to write outside target directory '${resolvedRoot}': ${resolvedTarget}`);
+  }
+  let cur = resolvedRoot;
+  for (const seg of rel.split(path3.sep)) {
+    if (!seg || seg === ".") continue;
+    cur = path3.join(cur, seg);
+    try {
+      const st = await fs2.lstat(cur);
+      if (st.isSymbolicLink()) {
+        throw new Error(`Refusing to write through symbolic link: ${cur}`);
+      }
+    } catch (err) {
+      if (err?.code === "ENOENT") {
+        break;
+      }
+      throw err;
+    }
+  }
+}
 async function syncRuntimeFilesAtomically(srcRoot, dstRoot) {
-  await fs2.mkdir(dstRoot, { recursive: true });
   const runtimeWithoutManifest = UPDATER_RUNTIME_FILES.filter((rel) => rel !== "plugin.json");
   const toCopy = [...runtimeWithoutManifest];
   for (const opt of UPDATER_OPTIONAL_FILES) {
@@ -1970,6 +2102,11 @@ async function syncRuntimeFilesAtomically(srcRoot, dstRoot) {
     }
   }
   toCopy.push("plugin.json");
+  for (const rel of toCopy) {
+    await assertNoSymlinkUnderRoot(srcRoot, path3.join(srcRoot, rel));
+    await assertNoSymlinkUnderRoot(dstRoot, path3.join(dstRoot, rel));
+  }
+  await fs2.mkdir(dstRoot, { recursive: true });
   let seq = 0;
   for (const rel of toCopy) {
     const src = path3.join(srcRoot, rel);
@@ -1987,6 +2124,7 @@ async function syncRuntimeFilesAtomically(srcRoot, dstRoot) {
       await fs2.rename(tmp, dst);
     } catch {
       try {
+        await assertNoSymlinkUnderRoot(dstRoot, dst);
         await fs2.copyFile(tmp, dst);
       } finally {
         await fs2.rm(tmp, { force: true }).catch(() => {
@@ -2076,6 +2214,19 @@ async function runPluginUpdate(opts) {
       installKind,
       message: "Auto-update is disabled."
     };
+  }
+  if (installKind === "copied") {
+    try {
+      await assertManagedCopiedPluginDir(pluginDir);
+    } catch (err) {
+      return {
+        status: "error",
+        currentVersion,
+        latestVersion: null,
+        installKind,
+        message: err instanceof Error ? err.message : String(err)
+      };
+    }
   }
   const lockToken = await acquireUpdateLock(paths.lockFile);
   if (!lockToken) {
@@ -2191,6 +2342,9 @@ async function runPluginUpdate(opts) {
         message: remote.version ? `Update available: v${currentVersion} -> v${remote.version}${reason ? ` (${reason})` : ""}.` : `Update available on branch '${remote.ref}'${reason ? ` (${reason})` : ""}.`
       };
     }
+    if (installKind === "copied") {
+      await assertManagedCopiedPluginDir(pluginDir);
+    }
     stagingDir = path3.join(
       paths.cacheDir,
       `staging-${process.pid}-${Date.now()}`
@@ -2203,6 +2357,8 @@ async function runPluginUpdate(opts) {
       "core.autocrlf=false",
       "-c",
       "core.eol=lf",
+      "-c",
+      "core.symlinks=false",
       "clone",
       "--depth",
       "1",
@@ -2214,6 +2370,8 @@ async function runPluginUpdate(opts) {
       "core.autocrlf=false",
       "-c",
       "core.eol=lf",
+      "-c",
+      "core.symlinks=false",
       "clone",
       "--depth",
       "1",
@@ -2372,11 +2530,13 @@ async function runPluginUpdate(opts) {
         env,
         existingCommand
       });
+      const effectivePluginToolLoading = !settings.hasExplicitToolLoading && await isIsolatedAcpPluginDir(pluginDir, env) ? "lazy" : settings.toolLoading;
       await applyToolLoadingToMcpConfig(
         stagingDir,
-        settings.toolLoading,
+        effectivePluginToolLoading,
         settings.toolProfile,
-        resolvedNode.command
+        resolvedNode.command,
+        settings.tools
       );
       await applyNodeCommandToHooksConfig(stagingDir, resolvedNode.command);
       let defaultRulesBackup = null;
@@ -2391,9 +2551,11 @@ async function runPluginUpdate(opts) {
         }
         await writeTextAtomically(stagedRulesPath, renderCompactPluginRules());
       }
-      await syncRuntimeFilesAtomically(stagingDir, pluginDir);
       const backupPath = path3.join(pluginDir, "scripts", ".rules-default.md");
+      await assertNoSymlinkUnderRoot(pluginDir, backupPath);
+      await syncRuntimeFilesAtomically(stagingDir, pluginDir);
       if (settings.rulesProfile === "compact" && defaultRulesBackup !== null) {
+        await assertNoSymlinkUnderRoot(pluginDir, backupPath);
         await writeTextAtomically(backupPath, defaultRulesBackup);
       } else if (settings.rulesProfile === "default") {
         await fs2.rm(backupPath, { force: true }).catch(() => {
