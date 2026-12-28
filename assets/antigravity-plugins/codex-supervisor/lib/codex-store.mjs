@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { processHoldsStore } from "./process-generation.mjs";
+import { parseToml } from "./toml.mjs";
 
 let sqlite;
 try { sqlite = await import("node:sqlite"); } catch {}
@@ -20,40 +21,31 @@ const canonical = file => {
   return process.platform === "win32" ? real.toLowerCase() : real;
 };
 
-// Only the top-level sqlite_home scalar is needed before Codex can answer config/read.
-// Codex still parses the entire layered configuration. Unsupported values fail verification.
-function configuredSqliteHome(configFile) {
-  let text;
-  try { text = fs.readFileSync(configFile, "utf8"); }
-  catch (error) { if (error.code === "ENOENT") return undefined; throw error; }
-  let multiline = null;
-  let depth = 0;
-  let value;
-  for (const line of text.replace(/^\uFEFF/, "").split(/\r?\n/)) {
-    if (!multiline && depth === 0) {
-      if (/^\s*\[/.test(line)) break;
-      const entry = line.match(/^\s*(?:sqlite_home|"sqlite_home"|'sqlite_home')(?=\s|=|\.)/);
-      if (entry) {
-        const literal = line.slice(entry[0].length).match(/^\s*=\s*("(?:[^"\\]|\\.)*"|'[^']*')\s*(?:#.*)?$/u)?.[1];
-        if (!literal || value !== undefined) throw new Error("Unsupported sqlite_home in Codex startup config");
-        value = literal[0] === "'" ? literal.slice(1, -1) : JSON.parse(literal);
-        if (!value.trim() || /[\x00-\x1f]/.test(value)) throw new Error("Invalid sqlite_home in Codex startup config");
-      }
-    }
-    for (let i = 0; i < line.length; i++) {
-      const ch = line[i];
-      if (multiline) {
-        if (ch === "\\" && multiline === '"""') i++;
-        else if (line.startsWith(multiline, i)) { i += 2; multiline = null; }
-        continue;
-      }
-      if (ch === "#") break;
-      if (ch === "'" || ch === '"') {
-        if (line.slice(i, i + 3) === ch.repeat(3)) { multiline = ch.repeat(3); i += 2; continue; }
-        while (++i < line.length && line[i] !== ch) { if (line[i] === "\\" && ch === '"') i++; }
-      } else if (ch === "[" || ch === "{") depth++;
-      else if (ch === "]" || ch === "}") depth--;
-    }
+const LEGACY_PROOF_RE = /^[a-f0-9]{64}$/;
+const MAX_CONFIG_FILE_BYTES = 4 * 1024 * 1024;
+const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
+const codeUnitSort = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+// Parse user config.toml strictly via RFC TOML parser to extract top-level sqlite_home.
+function configuredSqliteHome(configFile, preloadedText) {
+  let text = preloadedText;
+  if (text === undefined) {
+    let raw;
+    try { raw = fs.readFileSync(configFile); }
+    catch (error) { if (error.code === "ENOENT") return undefined; throw error; }
+    if (raw.length > MAX_CONFIG_FILE_BYTES) throw new Error("Codex configuration file exceeds size limit");
+    text = utf8Decoder.decode(raw);
+  }
+  if (text === null) return undefined;
+  const parsed = parseToml(text);
+  const value = parsed.sqlite_home;
+  if (value === undefined) return undefined;
+  if (typeof value !== "string" || !value.trim() || /[\x00-\x1f\x7f]/.test(value)) {
+    throw new Error("Invalid sqlite_home in Codex startup config");
   }
   return value;
 }
@@ -66,25 +58,48 @@ function fileEvidence(stateDb) {
 
 const sameFile = (a, b) => String(a.dev) === String(b.dev) && String(a.ino) === String(b.ino);
 
-function configFileStamp(file) {
+function readConfigFileEntry(file) {
   const before = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
-  if (!before) return null;
+  if (!before) return { stamp: null, text: null };
   if (!before.isFile()) throw new Error("Invalid Codex configuration file");
-  const digest = createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+  if (before.size > BigInt(MAX_CONFIG_FILE_BYTES)) throw new Error("Codex configuration file exceeds size limit");
+  const raw = fs.readFileSync(file);
+  if (raw.length > MAX_CONFIG_FILE_BYTES) throw new Error("Codex configuration file exceeds size limit");
+  const digest = createHash("sha256").update(raw).digest("hex");
   const after = fs.statSync(file, { bigint: true });
   const proof = stat => [stat.dev, stat.ino, stat.ctimeNs, stat.mtimeNs, stat.size].join(":");
-  if (proof(before) !== proof(after)) throw new Error("Codex configuration changed during startup capture");
-  return `${proof(before)}:${digest}`;
+  if (proof(before) !== proof(after)) {
+    throw Object.assign(new Error("Codex configuration changed during startup capture"), { code: "CONFIG_CAPTURE_CONFLICT" });
+  }
+  let text = null;
+  try { text = utf8Decoder.decode(raw); } catch { text = undefined; }
+  return { stamp: `${proof(before)}:${digest}`, text };
+}
+
+function configFileStamp(file) {
+  return readConfigFileEntry(file).stamp;
 }
 
 function captureStartupConfig(codexHome, cwd, env) {
   const systemDir = process.platform === "win32" ? path.join(env.ProgramData || "C:\\ProgramData", "OpenAI", "Codex") : "/etc/codex";
+  const userConfigPath = normalizedPath(path.join(codexHome, "config.toml"));
+  const systemConfigPath = normalizedPath(path.join(systemDir, "config.toml"));
+  const requirementsPath = normalizedPath(path.join(systemDir, "requirements.toml"));
   const candidates = [path.join(codexHome, "config.toml"), path.join(systemDir, "config.toml"), path.join(systemDir, "requirements.toml")];
   for (let dir = cwd; ; dir = path.dirname(dir)) {
     candidates.push(path.join(dir, ".codex", "config.toml"));
     if (dir === path.dirname(dir)) break;
   }
-  return new Map(candidates.map(file => [normalizedPath(file), configFileStamp(file)]));
+  const configFiles = new Map();
+  const configTexts = new Map();
+  for (const file of candidates) {
+    const key = normalizedPath(file);
+    if (configFiles.has(key)) continue;
+    const entry = readConfigFileEntry(file);
+    configFiles.set(key, entry.stamp);
+    configTexts.set(key, entry.text);
+  }
+  return { configFiles, configTexts, userConfigPath, systemConfigPath, requirementsPath };
 }
 
 function sameStartupConfig(launch, response) {
@@ -117,14 +132,18 @@ export function prepareCodexStoreLaunch({ env = process.env, cwd = process.cwd()
   const codexHome = path.resolve(cwd, env.CODEX_HOME || path.join(os.homedir(), ".codex"));
   const configFile = path.join(codexHome, "config.toml");
   try {
-    const configFiles = captureStartupConfig(codexHome, path.resolve(cwd), env);
-    const configured = configuredSqliteHome(configFile);
+    const captured = captureStartupConfig(codexHome, path.resolve(cwd), env);
+    const { configFiles, configTexts, userConfigPath, systemConfigPath, requirementsPath } = captured;
+    const userText = configTexts.get(userConfigPath);
+    if (userText === undefined) throw new Error("Invalid UTF-8 in Codex startup config");
+    const configured = configuredSqliteHome(configFile, userText);
     const sqliteHome = path.resolve(configured ? path.dirname(configFile) : cwd, configured ?? (env.CODEX_SQLITE_HOME?.trim() || codexHome));
     const stateDb = path.join(sqliteHome, stateName);
     let prior;
     try { prior = inspect(codexHome, stateDb); }
     catch (error) { if (error.code !== "ENOENT") throw error; }
-    return { appServerConnId, codexHome, sqliteHome, stateDb, prior, configFile, configFiles, configured, cwd: path.resolve(cwd),
+    return { appServerConnId, codexHome, sqliteHome, stateDb, prior, configFile, configFiles, configTexts,
+      userConfigPath, systemConfigPath, requirementsPath, configured, cwd: path.resolve(cwd),
       unpinnedSqliteHome: path.resolve(cwd, env.CODEX_SQLITE_HOME?.trim() || codexHome),
       legacyStateDb: env.CODEX_STATE_DB ? path.resolve(cwd, env.CODEX_STATE_DB) : null,
       env: { ...env, CODEX_HOME: codexHome, CODEX_SQLITE_HOME: sqliteHome } };
@@ -133,10 +152,91 @@ export function prepareCodexStoreLaunch({ env = process.env, cwd = process.cwd()
   }
 }
 
-export function codexStartupFingerprint(launch) {
+function canonicalOrNormalized(file) {
+  try { return canonical(file); } catch { return normalizedPath(file); }
+}
+
+function extractLayerStoreRouting(layerKey, text, launch) {
+  if (text === null) return { exists: false };
+  if (text === undefined) return null; // invalid UTF-8 fails closed
+  const parsed = parseToml(text);
+  // Top-level `profile` activates external/profile overrides that may redirect store routing; fail closed.
+  // `[profiles.*]` tables without top-level `profile` are inert and allowed.
+  if (parsed.profile !== undefined) return null;
+  const isRequirements = layerKey === launch.requirementsPath;
+  const isUserConfig = layerKey === launch.userConfigPath;
+
+  const hasSqliteHome = parsed.sqlite_home !== undefined;
+  const hasThreadStore = parsed.experimental_thread_store !== undefined;
+  if (isRequirements && (hasSqliteHome || hasThreadStore)) return null;
+
+  let resolvedSqliteHome = null;
+  if (hasSqliteHome) {
+    const val = parsed.sqlite_home;
+    if (typeof val !== "string" || !val.trim() || /[\x00-\x1f\x7f]/.test(val)) return null;
+    const target = canonicalOrNormalized(path.resolve(path.dirname(layerKey), val));
+    const expected = canonicalOrNormalized(launch.sqliteHome);
+    if (!isUserConfig && target !== expected) return null;
+    resolvedSqliteHome = target;
+  }
+
+  let threadStore = null;
+  if (hasThreadStore) {
+    const ts = parsed.experimental_thread_store;
+    if (!isPlainObject(ts) || ts.type !== "local") return null;
+    const keys = Object.keys(ts);
+    if (keys.some(k => k !== "type")) return null;
+    threadStore = "local";
+  }
+
+  return { exists: true, sqliteHome: resolvedSqliteHome, threadStore };
+}
+
+export function codexLegacyStartupFingerprint(launch) {
   if (!launch?.configFiles || launch.error) return null;
-  const files = [...launch.configFiles].sort(([a], [b]) => a.localeCompare(b));
+  const files = [...launch.configFiles].sort(([a], [b]) => codeUnitSort(a, b));
   return createHash("sha256").update(JSON.stringify([normalizedPath(launch.cwd), launch.stateDb, files])).digest("hex");
+}
+
+export function codexSemanticStartupFingerprint(launch) {
+  if (!launch?.configFiles || !launch?.configTexts || launch.error) return null;
+  try {
+    const layers = [...launch.configFiles.keys()].sort(codeUnitSort);
+    const routing = [];
+    for (const key of layers) {
+      const layerRouting = extractLayerStoreRouting(key, launch.configTexts.get(key), launch);
+      if (!layerRouting) return null;
+      if (layerRouting.exists) routing.push([key, layerRouting.sqliteHome, layerRouting.threadStore]);
+    }
+    const payload = [
+      2,
+      normalizedPath(launch.cwd),
+      canonicalOrNormalized(launch.codexHome),
+      canonicalOrNormalized(launch.sqliteHome),
+      canonicalOrNormalized(launch.stateDb),
+      routing,
+    ];
+    return `v2:${createHash("sha256").update(JSON.stringify(payload)).digest("hex")}`;
+  } catch {
+    return null;
+  }
+}
+
+export function codexStartupFingerprint(launch) {
+  return codexSemanticStartupFingerprint(launch) ?? codexLegacyStartupFingerprint(launch);
+}
+
+export function matchesCodexStartupProof(launch, storedFingerprint) {
+  if (!launch || launch.error || typeof storedFingerprint !== "string" || !storedFingerprint) return false;
+  if (storedFingerprint.startsWith("v2:")) {
+    const semantic = codexSemanticStartupFingerprint(launch);
+    return Boolean(semantic) && semantic === storedFingerprint;
+  }
+  if (LEGACY_PROOF_RE.test(storedFingerprint)) {
+    const legacy = codexLegacyStartupFingerprint(launch);
+    return Boolean(legacy) && legacy === storedFingerprint;
+  }
+  return false;
 }
 
 export function matchesCodexStateOverride(launch, stateDb) {

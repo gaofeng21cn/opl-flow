@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
-import { codexStartupFingerprint, matchesCodexStateOverride, prepareCodexStoreLaunch, verifyDowngradeTarget } from "./codex-store.mjs";
+import { matchesCodexStartupProof, matchesCodexStateOverride, prepareCodexStoreLaunch, verifyDowngradeTarget } from "./codex-store.mjs";
 import { validateAndNormalizeSessionName } from "./session-name.mjs";
 export { validateAndNormalizeSessionName } from "./session-name.mjs";
 import { secureDirectory as secureStateDirectory } from "./fs-security.mjs";
@@ -130,6 +130,8 @@ function fresh(readback, scope, threadId) {
     readback.threadId === threadId && ["present", "absent_confirmed"].includes(readback.rowStatus);
 }
 
+const TRANSIENT_FS_CODES = new Set(["EBUSY", "EACCES", "EPERM", "EIO", "EMFILE", "ENFILE", "ESTALE", "CONFIG_CAPTURE_CONFLICT"]);
+
 function readPersistedCatalog(stateDir, env, usageOnly) {
   const file = path.join(stateDir, "session-mgmt.sqlite");
   let db;
@@ -141,17 +143,63 @@ function readPersistedCatalog(stateDir, env, usageOnly) {
     const stores = db.prepare(`SELECT s.*, p.startupCwd, p.fingerprint, b.backfillComplete
       FROM store_instances s JOIN store_startup_proofs p USING(storeInstanceId)
       LEFT JOIN backfill_state b USING(storeInstanceId, storeKey) WHERE s.status = 'active'`).all();
-    const matching = stores.flatMap(store => {
-      if (usageOnly && store.backfillComplete !== 1) return [];
+    if (stores.length === 0) {
+      const anyRow = db.prepare("SELECT status FROM store_instances LIMIT 1").get();
+      if (!anyRow) return null;
+      const reconcileRow = db.prepare("SELECT 1 FROM store_instances WHERE status = 'reconcile_required' LIMIT 1").get();
+      return {
+        usageProofUnavailable: true,
+        reason: reconcileRow ? "store_reconcile_required" : "no_active_store",
+        transient: false,
+      };
+    }
+    const matching = [];
+    let firstMismatchReason = null;
+    let sawTransientLaunchError = false;
+    for (const store of stores) {
       const startup = prepareCodexStoreLaunch({ env, cwd: store.startupCwd });
-      return startup.prior?.storeKey === store.storeKey && String(startup.prior.dev) === store.dev && String(startup.prior.ino) === store.ino &&
-        matchesCodexStateOverride(startup, startup.prior.stateDb) && codexStartupFingerprint(startup) === store.fingerprint ? [{ store, startup }] : [];
-    });
+      if (startup.error) {
+        if (TRANSIENT_FS_CODES.has(startup.error.code)) sawTransientLaunchError = true;
+        else if (!firstMismatchReason) firstMismatchReason = "config_changed";
+        continue;
+      }
+      const sameIdentity = startup.prior?.storeKey === store.storeKey &&
+        String(startup.prior.dev) === store.dev && String(startup.prior.ino) === store.ino;
+      if (!sameIdentity) {
+        if (!firstMismatchReason) firstMismatchReason = "store_identity_mismatch";
+        continue;
+      }
+      if (!matchesCodexStateOverride(startup, startup.prior.stateDb)) {
+        if (!firstMismatchReason) firstMismatchReason = "state_override_mismatch";
+        continue;
+      }
+      if (!matchesCodexStartupProof(startup, store.fingerprint)) {
+        if (!firstMismatchReason) firstMismatchReason = "config_changed";
+        continue;
+      }
+      if (usageOnly && store.backfillComplete !== 1) {
+        if (!firstMismatchReason) firstMismatchReason = "backfill_incomplete";
+        continue;
+      }
+      matching.push({ store, startup });
+    }
     if (matching.length !== 1) {
-      return db.prepare("SELECT 1 FROM store_instances LIMIT 1").get() ? { usageProofUnavailable: true } : null;
+      if (matching.length > 1) {
+        return { usageProofUnavailable: true, reason: "ambiguous_store", transient: false };
+      }
+      if (sawTransientLaunchError) {
+        return { usageProofUnavailable: true, reason: "config_io_busy", transient: true };
+      }
+      return {
+        usageProofUnavailable: true,
+        reason: firstMismatchReason || "config_changed",
+        transient: false,
+      };
     }
     const { store, startup } = matching[0];
-    if (usageOnly && checkEntry(pendingLineageFile(stateDir, store.storeInstanceId))) return { usageProofUnavailable: true };
+    if (usageOnly && checkEntry(pendingLineageFile(stateDir, store.storeInstanceId))) {
+      return { usageProofUnavailable: true, reason: "pending_lineage", transient: true };
+    }
     const all = (table, condition = "", ...args) => db.prepare(`SELECT * FROM ${table} WHERE ${scopeWhere} ${condition}`).all(...scopeArgs(store), ...args);
     const verifiedLineage = all("verified_lineage").map(({ threadId, rootThreadId, parentThreadId, revokedAt }) =>
       ({ threadId, rootThreadId, parentThreadId, revokedAt }));
@@ -161,8 +209,34 @@ function readPersistedCatalog(stateDir, env, usageOnly) {
     return { ...catalog, startup, bindings: all("bindings_v2"), owners: all("thread_owners_v2"), archives: all("local_archives"),
       renames: all("local_renames", "ORDER BY rowid"), leases: all("active_leases", "AND expiresAt > ?", Date.now()),
       pendingOps: all("pending_ops", `AND ${unsettled}`).map(decodeOp) };
-  } catch { return { usageProofUnavailable: true }; }
+  } catch (error) {
+    if (sqliteBusy(error)) return { usageProofUnavailable: true, reason: "sqlite_busy", transient: true };
+    return { usageProofUnavailable: true, reason: "management_state_unavailable", transient: false };
+  }
   finally { db?.close(); }
+}
+
+export function readPersistedStartupCwd(stateDir) {
+  const file = path.join(stateDir, "session-mgmt.sqlite");
+  let db;
+  try {
+    if (!sqlite?.DatabaseSync || !checkEntry(stateDir, true) || !checkEntry(file)) return undefined;
+    for (const suffix of ["-wal", "-shm", "-journal"]) checkEntry(file + suffix);
+    db = new sqlite.DatabaseSync(file, { readOnly: true, timeout: 100 });
+    db.exec("BEGIN");
+    const rows = db.prepare(`SELECT p.startupCwd
+      FROM store_instances s JOIN store_startup_proofs p USING(storeInstanceId)
+      WHERE s.status = 'active'`).all();
+    if (rows.length !== 1) return undefined;
+    const cwd = rows[0]?.startupCwd;
+    if (typeof cwd !== "string" || !cwd.trim() || !path.isAbsolute(cwd)) return undefined;
+    const stat = fs.statSync(cwd, { throwIfNoEntry: false });
+    return stat?.isDirectory() ? cwd : undefined;
+  } catch {
+    return undefined;
+  } finally {
+    db?.close();
+  }
 }
 
 export function readPersistedUsageLineage(stateDir, env = process.env) {
@@ -334,7 +408,8 @@ export function createSessionManagement(stateDir, {
       }
       if (row.status === "active" && evidence.startupProof && evidence.startupCwd) {
         tx.run(`INSERT INTO store_startup_proofs VALUES (?,?,?) ON CONFLICT(storeInstanceId) DO UPDATE SET
-          startupCwd = excluded.startupCwd, fingerprint = excluded.fingerprint WHERE fingerprint != excluded.fingerprint`,
+          startupCwd = excluded.startupCwd, fingerprint = excluded.fingerprint
+          WHERE fingerprint != excluded.fingerprint OR startupCwd != excluded.startupCwd`,
         row.storeInstanceId, evidence.startupCwd, evidence.startupProof);
       }
       return row;

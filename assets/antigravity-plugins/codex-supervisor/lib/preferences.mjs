@@ -124,6 +124,7 @@ export function createPreferences(stateDir, secureDirectory, writeAtomic, warn, 
       current.status === "active" ? current.threadId : null;
   }
   const selection = (owner, threadId) => owner ? read(session(owner, threadId), {}, validSession) : {};
+  const hasSelectionFile = (owner, threadId) => Boolean(owner && fs.lstatSync(session(owner, threadId), { throwIfNoEntry: false }));
 
   // Cross-process SQLite writer lock shared by bridge-daemon and offline Sidecar writes.
   let sessionLockDepth = 0;
@@ -182,7 +183,7 @@ export function createPreferences(stateDir, secureDirectory, writeAtomic, warn, 
     });
   }
 
-  return { settings, saveSettings, bound, legacyBound, bind, clearBoundIfMatch, selection, saveSelection, withSessionLock };
+  return { settings, saveSettings, bound, legacyBound, bind, clearBoundIfMatch, selection, hasSelectionFile, saveSelection, withSessionLock };
 }
 
 let lastOpened = { threadId: null, at: 0 };

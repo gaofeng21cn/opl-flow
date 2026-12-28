@@ -8,7 +8,7 @@ copies retain the full upstream license texts.
 | Upstream | Bundled Baseline | Copyright | License |
 | --- | --- | --- | --- |
 | [INK-Q/agy-fast](https://github.com/INK-Q/agy-fast) | `0.4.1` (`v0.4.1@801003b`) | Copyright (c) 2026 agy-fast contributors | [MIT](assets/antigravity-plugins/agy-fast/LICENSE) |
-| [cxgit12138/codex-supervisor](https://github.com/cxgit12138/codex-supervisor) | `1.5.2` | Copyright (c) 2026 cxgit12138 | [MIT](assets/antigravity-plugins/codex-supervisor/LICENSE) |
+| [cxgit12138/codex-supervisor](https://github.com/cxgit12138/codex-supervisor) | `1.5.4` (`v1.5.4@0dd84fc` + OPL patches) | Copyright (c) 2026 cxgit12138 | [MIT](assets/antigravity-plugins/codex-supervisor/LICENSE) |
 
 ## Matt Pocock Skills
 

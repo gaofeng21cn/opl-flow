@@ -6,6 +6,7 @@
     "read_panel",
     "read_usage",
     "read_settings",
+    "read_draft",
     "model_catalog",
     "check_updates",
   ]);
@@ -64,7 +65,11 @@
       } catch (err) {
         if (err?.name === "AbortError" || signal?.aborted) throw err;
         if (attempt === maxAttempts) {
-          const msg = READ_ONLY_TOOLS.has(name) ? "正在重新连接本地面板服务…" : "本地面板服务连接中断，请刷新确认是否已保存。";
+          const msg = READ_ONLY_TOOLS.has(name)
+            ? "正在重新连接本地面板服务…"
+            : name === "verify_usage"
+              ? "本地面板服务连接中断，请重试核实用量。"
+              : "本地面板服务连接中断，请刷新确认是否已保存。";
           throw Object.assign(new Error(msg), READ_ONLY_TOOLS.has(name) ? { code: "PANEL_RETRYABLE" } : {});
         }
         await new Promise(resolve => setTimeout(resolve, 500));
@@ -88,7 +93,7 @@
       if (!response.ok || payload?.isError) {
         const err = new Error(payload?.error || `面板请求失败（HTTP ${response.status}）。`);
         err.status = response.status;
-        for (const key of ["opId", "outcome", "descendants", "observedState", "stillBlocking"]) {
+        for (const key of ["opId", "outcome", "descendants", "observedState", "stillBlocking", "reason", "canAutoStartBridge"]) {
           if (payload?.[key] !== undefined) err[key] = payload[key];
         }
         if (payload?.code) err.code = payload.code;
@@ -116,6 +121,36 @@
     return false;
   }
 
-  const panel = startPanel(callPanelTool, openExternalLink, openPanelFile);
+  function getWorkspaceUris(timeoutMs = 1500) {
+    const getter = window.sidecar?.getWorkspaceUris;
+    if (typeof getter !== "function") {
+      return Promise.resolve({ ok: true, uris: [] });
+    }
+    let timeoutId;
+    return Promise.race([
+      Promise.resolve()
+        .then(() => getter.call(window.sidecar))
+        .then(uris => ({ ok: true, uris: Array.isArray(uris) ? uris : [] }))
+        .catch(() => ({ ok: false, uris: [] })),
+      new Promise(resolve => {
+        timeoutId = setTimeout(() => resolve({ ok: false, timedOut: true, uris: [] }), timeoutMs);
+      }),
+    ]).finally(() => clearTimeout(timeoutId));
+  }
+
+  function onWorkspaceChange(listener) {
+    const sub = window.sidecar?.onWorkspaceChange;
+    if (typeof sub !== "function" || typeof listener !== "function") return () => {};
+    try {
+      const dispose = sub.call(window.sidecar, listener);
+      if (typeof dispose === "function") return dispose;
+      if (typeof dispose?.dispose === "function") return () => dispose.dispose();
+      return () => {};
+    } catch {
+      return () => {};
+    }
+  }
+
+  const panel = startPanel(callPanelTool, openExternalLink, openPanelFile, { getWorkspaceUris, onWorkspaceChange });
   panel.reset();
 })();
