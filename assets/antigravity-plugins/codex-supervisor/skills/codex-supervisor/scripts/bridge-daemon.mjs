@@ -6940,7 +6940,7 @@ async function handleApi(req, res) {
       pid: process.pid,
       instanceId: INSTANCE_ID,
       protocolVersion: PROTOCOL_VERSION,
-      capabilities: { hookPoll: true, inbox: true, stallWatchdog: true, serviceTier: true, sessionManagement: Boolean(sessionManagement) },
+      capabilities: { hookPoll: true, inbox: true, stallWatchdog: true, serviceTier: true, globalPreferences: true, sessionManagement: Boolean(sessionManagement) },
       codexBin,
       codexInitInfo,
       activeThreads: Array.from(threads.values()).filter((t) => t.status === "running" || t.status === "waiting_input").length,
@@ -7137,6 +7137,44 @@ async function handleApi(req, res) {
       });
     } catch (err) {
       return jsonResponse(res, err.statusCode || 500, { error: err.message || String(err) });
+    }
+  }
+
+  // Global draft-mode catalog & default preferences routes (Bearer auth only, no synthetic owner).
+  if ((url.pathname === "/global/models" || url.pathname === "/global/settings") && req.method === "POST") {
+    try {
+      const body = await readJsonBody(req);
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return jsonResponse(res, 400, { error: "请求参数无效。" });
+      }
+      if (url.pathname === "/global/models") {
+        if (Object.keys(body).length > 0) {
+          return jsonResponse(res, 400, { error: "请求参数无效。" });
+        }
+        const catalog = await fetchFullModelCatalog();
+        return jsonResponse(res, 200, { ...catalog, serviceTiersKnown: catalog.anyServiceTiersKnown, daemonInstanceId: INSTANCE_ID });
+      }
+      if (Object.keys(body).some(key => key !== "patch")) {
+        return jsonResponse(res, 400, { error: "请求参数无效。" });
+      }
+      if (body.patch === undefined) {
+        return jsonResponse(res, 200, preferences.settings());
+      }
+      if (!body.patch || typeof body.patch !== "object" || Array.isArray(body.patch)) {
+        return jsonResponse(res, 400, { error: "设置格式无效。" });
+      }
+      const changedKeys = Object.keys(body.patch);
+      checkTierInput(body.patch, { allowEmpty: true });
+      const needsCatalog = changedKeys.includes("model") ||
+        (typeof body.patch.effort === "string" && Boolean(body.patch.effort)) ||
+        Boolean(body.patch.serviceTier && normalizeServiceTierForModel(body.patch.serviceTier) !== "default");
+      const catalog = needsCatalog ? await fetchFullModelCatalog() : latestCatalog;
+      const settings = await preferences.saveSettings(body.patch, value =>
+        validateSelection(catalog, value, { changedKeys, scope: "global" })
+      );
+      return jsonResponse(res, 200, settings);
+    } catch (err) {
+      return jsonResponse(res, err.statusCode || 500, { error: err.message });
     }
   }
 

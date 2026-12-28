@@ -1,21 +1,65 @@
 
-function startPanel(call, openLink, openFile) {
+function startPanel(call, openLink, openFile, hostBridge) {
   const $ = id => document.getElementById(id);
+  const host = hostBridge || {
+    getWorkspaceUris: () => Promise.resolve({ ok: true, uris: [] }),
+    onWorkspaceChange: () => () => {},
+  };
   const notice = $("panel-notice");
   const pages = ["home", "thread", "prefs", "usage"];
   const nav = $("panel-nav");
   const empty = { sessions: [], active: null, activeThreadId: null };
   let launchTicket, ticket, selectedThreadId = null, initialTarget = null, etag, timer, request, scope, page, opening, lastBinding, passiveReconnect, wasDaemonOnline = false;
+  let initialConnectPending = true, draftApplyAttempted = false, draftApplyPromise = null, appliedDraftSelection = null, pendingVisibleToast = null;
+  let draftWorkspaceUris = [], draftWorkspaceResolved = false, draftWorkspaceSeq = 0, wasDraftMode = false;
   let treeQuery = "", treeOffset = 0, treePageToken, offsetHistory = [], lastNextOffset = 0;
   let archivedView = false, browsingSessions = false;
-  let usageRequest, usageTimer;
+  let usageRequest, usageTimer, usageVerifying = false, usageDeferredRetryCount = null, usageVerifyAbort = null;
+  const USAGE_RETRY_DELAYS = [1000, 1500, 2000, 3000, 4000];
+
+  function abortUsageVerify() {
+    if (usageVerifyAbort) {
+      try { usageVerifyAbort.abort(); } catch {}
+      usageVerifyAbort = null;
+    }
+  }
+
+  function setUsageActions({ showVerify = false, showRetry = false, busy = false } = {}) {
+    const actions = $("usage-actions");
+    const verifyBtn = $("usage-verify-bridge");
+    const retryBtn = $("usage-retry");
+    const verifyHadFocus = Boolean(verifyBtn && document.activeElement === verifyBtn);
+    if (verifyBtn) {
+      verifyBtn.hidden = !showVerify;
+      verifyBtn.disabled = busy;
+    }
+    if (retryBtn) {
+      retryBtn.hidden = !showRetry;
+      retryBtn.disabled = busy;
+    }
+    if (actions) {
+      actions.hidden = !(showVerify || showRetry);
+      actions.setAttribute?.("aria-busy", String(busy));
+    }
+    if (verifyHadFocus && (!showVerify || busy)) {
+      if (retryBtn && showRetry && !busy) retryBtn.focus?.({ preventScroll: true });
+      else $("usage-status")?.focus?.({ preventScroll: true });
+    }
+  }
+
+  function resetUsageActions() {
+    abortUsageVerify();
+    usageVerifying = false;
+    usageDeferredRetryCount = null;
+    setUsageActions();
+  }
   const renameDialog = $("rename-dialog");
   const renameInput = $("rename-name");
   const actionLabels = { archive: "归档", unarchive: "取消归档", rename: "重命名" };
   const pendingSessionActions = new Set();
   let renameState, toastTimer, toastSeq = 0, bridgeOffline = false;
   const activeSyncToasts = new Map();
-  const invoke = (name, args = {}) => call(name, { ...args, ticket }, scope.signal);
+  const invoke = (name, args = {}) => call(name, ticket ? { ...args, ticket } : { ...args }, scope.signal);
   const render = chatRenderer(selectThread, refresh, { openLink, openFile }, {
     onQueryChange(nextQuery) {
       const normalized = String(nextQuery || "").trim();
@@ -533,7 +577,11 @@ function startPanel(call, openLink, openFile) {
   };
 
   function show(next) {
-    if (next !== "usage") clearTimeout(usageTimer);
+    if (next !== "usage") {
+      clearTimeout(usageTimer);
+      usageRequest = undefined;
+      resetUsageActions();
+    }
     if (next !== page) prefsVisitToken++;
     const enteringThread = next === "thread" && page !== next;
     page = next;
@@ -559,9 +607,121 @@ function startPanel(call, openLink, openFile) {
     request = undefined;
   }
 
+  function syncAuthoritativeDefaults(defaults) {
+    const nextIgnored = defaults?.ignoredUpdateVersion ?? "";
+    const prevIgnored = ignoredVersion;
+    const ignoredChanged = prevIgnored !== undefined && nextIgnored !== prevIgnored;
+    if (nextIgnored !== prevIgnored) {
+      ignoredVersion = nextIgnored;
+      ignoredSeq++;
+    }
+    authoritativePrefsEpoch++;
+    resolvePrefsWaiters(true);
+    if (ignoredChanged) {
+      if (!latestUpdate && lastCheckIgnored && !nextIgnored) lastCheckIgnored = false;
+      syncUpdateUi();
+      if (dialog.open) {
+        if (dialogVersion && dialogVersion === ignoredVersion && prevIgnored !== dialogVersion) {
+          dialog.close();
+        } else {
+          syncIgnoreButton();
+        }
+      }
+    }
+  }
+
+  function formatSelectionSummary(sel) {
+    const parts = [];
+    if (sel?.model) parts.push(sel.model);
+    if (sel?.effort) parts.push(sel.effort);
+    if (sel?.serviceTier) {
+      parts.push(globalThis.codexServiceTier?.label?.(sel.serviceTier) || (sel.serviceTier === "default" ? "标准" : sel.serviceTier));
+    }
+    return parts.join(" · ");
+  }
+
+  function showOrDeferToast(message, duration = 6500, tone = "") {
+    if (!message) return;
+    if (document.hidden) {
+      pendingVisibleToast = { message, duration, tone };
+      return;
+    }
+    toast(message, duration, tone);
+  }
+
+  function flushPendingVisibleToast() {
+    if (!pendingVisibleToast || document.hidden) return;
+    const next = pendingVisibleToast;
+    pendingVisibleToast = null;
+    toast(next.message, next.duration, next.tone);
+  }
+
+  function delayWithAbort(ms, signal) {
+    if (signal?.aborted) return Promise.resolve(false);
+    return new Promise(resolve => {
+      const id = setTimeout(() => {
+        signal?.removeEventListener?.("abort", onAbort);
+        resolve(true);
+      }, ms);
+      function onAbort() {
+        clearTimeout(id);
+        resolve(false);
+      }
+      signal?.addEventListener?.("abort", onAbort, { once: true });
+    });
+  }
+
+  function ensurePendingDraftApplied(grantTicket, hasPendingDraft) {
+    if (draftApplyPromise) return draftApplyPromise;
+    if (!grantTicket || hasPendingDraft !== true || draftApplyAttempted) return null;
+    draftApplyAttempted = true;
+    const parent = scope;
+    const run = (async () => {
+      const ws = await host.getWorkspaceUris(1500);
+      if (scope !== parent || parent.signal.aborted) return;
+      if (!ws?.ok || !Array.isArray(ws.uris) || ws.uris.length === 0) return;
+      const callOnce = () => call("apply_draft", { ticket: grantTicket, workspaceUris: ws.uris }, parent.signal);
+      let res;
+      try {
+        res = await callOnce();
+      } catch (err) {
+        if (scope !== parent || parent.signal.aborted) return;
+        showOrDeferToast(`草稿预选同步失败：${err.message}`, 6500, "error");
+        return;
+      }
+      if (scope !== parent || parent.signal.aborted) return;
+      if (res?.status === "retryable") {
+        const waited = await delayWithAbort(250, parent.signal);
+        if (!waited || scope !== parent || parent.signal.aborted) return;
+        try {
+          res = await callOnce();
+        } catch (err) {
+          if (scope !== parent || parent.signal.aborted) return;
+          showOrDeferToast(`草稿预选同步失败：${err.message}`, 6500, "error");
+          return;
+        }
+        if (scope !== parent || parent.signal.aborted) return;
+      }
+      if (res?.status === "applied") {
+        appliedDraftSelection = res.selection || null;
+      } else if (res?.status === "retryable") {
+        showOrDeferToast("草稿预选暂未同步，请确认当前会话配置。", 6500, "error");
+      } else if (res?.status === "already_bound" && res.message) {
+        showOrDeferToast(res.message, 6500, "");
+      } else if ((res?.status === "rejected" || res?.status === "unknown") && res.message) {
+        showOrDeferToast(res.message, 6500, "error");
+      }
+    })().finally(() => {
+      if (draftApplyPromise === run) draftApplyPromise = null;
+    });
+    draftApplyPromise = run;
+    return run;
+  }
+
   async function refresh() {
     cancelRequest();
-    if (!scope || document.hidden) return;
+    const allowHiddenBootstrap = Boolean(initialConnectPending && !ticket);
+    if (!scope || (document.hidden && !allowHiddenBootstrap)) return;
     const pending = new AbortController();
     request = pending;
     let retryDelay;
@@ -572,16 +732,68 @@ function startPanel(call, openLink, openFile) {
         const grant = await call("connect_panel", connectArgs, pending.signal);
         if (request !== pending) return;
         if (!grant.ticket) {
-          controls.draft();
+          initialConnectPending = false;
+          if (document.hidden) return;
+          wasDraftMode = true;
+          nav.hidden = false;
+          const usageNav = $("usage-nav");
+          if (usageNav) usageNav.hidden = true;
           notice.hidden = true;
-          show("home");
+          if (page === undefined) show("home");
+          const wsSeq = draftWorkspaceSeq;
+          if (!draftWorkspaceResolved) {
+            const ws = await host.getWorkspaceUris(1500);
+            if (request !== pending) return;
+            if (wsSeq === draftWorkspaceSeq) {
+              draftWorkspaceResolved = true;
+              draftWorkspaceUris = ws?.ok && Array.isArray(ws.uris) ? ws.uris : [];
+            }
+          }
+          const currentUris = draftWorkspaceUris;
+          const [settings, draftInfo] = await Promise.all([
+            call("read_settings", {}, pending.signal),
+            call("read_draft", { workspaceUris: currentUris }, pending.signal),
+          ]);
+          if (request !== pending) return;
+          const nowDaemonOnline = Boolean(draftInfo?.daemonOnline);
+          const nextInstanceId = draftInfo?.daemonInstanceId ?? null;
+          if (nextInstanceId && controls.needsOnlineRefresh?.(nextInstanceId)) {
+            controls.loadModels(true, nextInstanceId);
+          } else if (nowDaemonOnline
+            ? !nextInstanceId && (!wasDaemonOnline || controls.needsOnlineRefresh?.())
+            : wasDaemonOnline || controls.needsOfflineRefresh?.()) {
+            controls.loadModels(true, nextInstanceId);
+          }
+          wasDaemonOnline = nowDaemonOnline;
+          controls.draft({
+            defaults: settings && typeof settings === "object" ? settings : {},
+            selection: draftInfo?.selection || {},
+            supported: Boolean(draftInfo?.supported),
+            workspaceUris: currentUris,
+            expiresAt: draftInfo?.expiresAt ?? null,
+          });
+          syncAuthoritativeDefaults(settings);
           return;
         }
         ticket = grant.ticket;
+        if (wasDraftMode) {
+          wasDraftMode = false;
+          wasDaemonOnline = false;
+          const usageNav = $("usage-nav");
+          if (usageNav) usageNav.hidden = false;
+        }
         initialTarget = grant.threadId ?? null;
         if (opening && initialTarget) selectedThreadId = initialTarget;
         passiveReconnect = false;
+        initialConnectPending = false;
+        ensurePendingDraftApplied(grant.ticket, grant.hasPendingDraft);
       }
+      if (draftApplyPromise) {
+        await draftApplyPromise.catch(() => {});
+        if (request !== pending) return;
+      }
+      if (document.hidden) return;
+      flushPendingVisibleToast();
       const wantThread = page === "thread" || (opening && selectedThreadId !== null);
       const readArgs = { ticket, threadId: wantThread ? selectedThreadId : null, etag };
       if (archivedView) readArgs.archived = true;
@@ -609,25 +821,39 @@ function startPanel(call, openLink, openFile) {
         lastNextOffset = state.nextOffset ?? 0;
         notice.hidden = true;
         nav.hidden = false;
+        const usageNav = $("usage-nav");
+        if (usageNav) usageNav.hidden = false;
         bridgeOffline = state.sessionManagement?.bridgeOffline === true;
         controls.update(state.home, state.sessionManagement);
-        const nextIgnored = state.home.defaults?.ignoredUpdateVersion ?? "";
-        const prevIgnored = ignoredVersion;
-        const ignoredChanged = prevIgnored !== undefined && nextIgnored !== prevIgnored;
-        if (nextIgnored !== prevIgnored) {
-          ignoredVersion = nextIgnored;
-          ignoredSeq++;
-        }
-        authoritativePrefsEpoch++;
-        resolvePrefsWaiters(true);
-        if (ignoredChanged) {
-          if (!latestUpdate && lastCheckIgnored && !nextIgnored) lastCheckIgnored = false;
-          syncUpdateUi();
-          if (dialog.open) {
-            if (dialogVersion && dialogVersion === ignoredVersion && prevIgnored !== dialogVersion) {
-              dialog.close();
+        syncAuthoritativeDefaults(state.home.defaults);
+        if (appliedDraftSelection) {
+          const applied = appliedDraftSelection;
+          appliedDraftSelection = null;
+          const boundId = state.home.currentThreadId ?? state.home.current?.threadId ?? null;
+          if (!boundId) {
+            const summary = formatSelectionSummary(applied);
+            toast(summary ? `已应用草稿预选：${summary}` : "已应用草稿预选。", 4000);
+          } else {
+            const tierUtil = globalThis.codexServiceTier;
+            const normTier = raw => {
+              const c = tierUtil?.canonical ? tierUtil.canonical(raw) : (raw || "");
+              return /^(fast|priority)$/i.test(c) ? "fast" : c;
+            };
+            const mismatches = [];
+            if (applied.model && state.home.currentModel && state.home.currentModel !== applied.model) mismatches.push("model");
+            if (applied.effort && state.home.currentEffort && state.home.currentEffort !== applied.effort) mismatches.push("effort");
+            if (applied.serviceTier && Object.hasOwn(state.home, "currentServiceTier") && state.home.currentServiceTier &&
+                normTier(state.home.currentServiceTier) !== normTier(applied.serviceTier)) mismatches.push("serviceTier");
+            const stillPending = Boolean(
+              (applied.model && state.home.selection?.model === applied.model) ||
+              (applied.effort && state.home.selection?.effort === applied.effort) ||
+              (applied.serviceTier && normTier(state.home.selection?.serviceTier) === normTier(applied.serviceTier))
+            );
+            if (mismatches.length > 0 || stillPending) {
+              toast("当前会话已开始执行，草稿预选将在下一轮生效。", 6500);
             } else {
-              syncIgnoreButton();
+              const summary = formatSelectionSummary(applied);
+              toast(summary ? `已应用草稿预选：${summary}` : "已应用草稿预选。", 4000);
             }
           }
         }
@@ -667,10 +893,10 @@ function startPanel(call, openLink, openFile) {
       launchTicket = undefined;
       clear({ preserveToast: true });
       notice.textContent = err.message;
-      // clear() resets `request`, so schedule the single reconnect timer explicitly here
-      timer = setTimeout(refresh, 5000);
+      // clear() resets `request`, so schedule the single reconnect timer explicitly only while visible
+      if (!document.hidden) timer = setTimeout(refresh, 5000);
     } finally {
-      if (request === pending) timer = setTimeout(refresh, retryDelay ?? (ticket ? 1400 : 3000));
+      if (request === pending && !document.hidden) timer = setTimeout(refresh, retryDelay ?? (ticket ? 1400 : 3000));
     }
   }
 
@@ -681,8 +907,15 @@ function startPanel(call, openLink, openFile) {
     scope = new AbortController();
     usageRequest = undefined;
     clearTimeout(usageTimer);
+    resetUsageActions();
     $("usage-data").hidden = true;
-    for (const id of ["usage-status", "usage-periods", "usage-coverage", "heatmap", "day-detail"]) $(id).textContent = "";
+    const heatmapEl = $("heatmap");
+    heatmapEl?._usageCleanup?.();
+    if (heatmapEl) heatmapEl._usageCleanup = null;
+    for (const id of ["usage-status", "usage-periods", "usage-coverage", "heatmap-months", "heatmap", "day-detail"]) {
+      const el = $(id);
+      if (el) el.textContent = "";
+    }
     latestUpdate = null;
     lastCheckIgnored = false;
     hasCheckedUpdates = false;
@@ -709,6 +942,15 @@ function startPanel(call, openLink, openFile) {
     selectedThreadId = initialTarget = null;
     etag = lastBinding = undefined;
     wasDaemonOnline = false;
+    initialConnectPending = true;
+    draftApplyAttempted = false;
+    draftApplyPromise = null;
+    appliedDraftSelection = null;
+    pendingVisibleToast = null;
+    draftWorkspaceUris = [];
+    draftWorkspaceResolved = false;
+    draftWorkspaceSeq++;
+    wasDraftMode = false;
     bridgeOffline = false;
     treeQuery = "";
     treeOffset = 0;
@@ -726,6 +968,8 @@ function startPanel(call, openLink, openFile) {
     controls.reset();
     show();
     nav.hidden = true;
+    const usageNav = $("usage-nav");
+    if (usageNav) usageNav.hidden = false;
   }
 
   function reset(nextTicket) {
@@ -753,37 +997,128 @@ function startPanel(call, openLink, openFile) {
     show("prefs");
     controls.loadModels();
   };
-  async function loadUsage(parent, reqToken) {
+  async function loadUsage(parent, reqToken, retryCount = 0) {
     clearTimeout(usageTimer);
+    usageDeferredRetryCount = null;
     const status = $("usage-status");
     try {
       const data = await invoke("read_usage");
       if (scope !== parent || parent.signal.aborted || page !== "usage" || usageRequest !== reqToken) return;
       renderUsage(data);
       $("usage-data").hidden = false;
+      const scroller = $("heatmap-scroll");
+      if (scroller && typeof scroller.scrollWidth === "number") scroller.scrollLeft = scroller.scrollWidth;
       status.textContent = "";
+      resetUsageActions();
     } catch (err) {
       if (scope !== parent || parent.signal.aborted || page !== "usage" || usageRequest !== reqToken) return;
       if (err.code === "PANEL_RETRYABLE") {
-        usageTimer = setTimeout(() => loadUsage(parent, reqToken), 1000);
+        if (retryCount < USAGE_RETRY_DELAYS.length) {
+          if (document.hidden) {
+            usageDeferredRetryCount = retryCount + 1;
+            return;
+          }
+          usageTimer = setTimeout(() => loadUsage(parent, reqToken, retryCount + 1), USAGE_RETRY_DELAYS[retryCount]);
+          return;
+        }
+        status.textContent = err.message || "用量暂不可读，请重试。";
+        setUsageActions({ showVerify: err.canAutoStartBridge === true, showRetry: true });
         return;
       }
-      status.textContent = err.message;
+      if (err.code === "USAGE_REVERIFY_REQUIRED") {
+        status.textContent = err.message || "离线暂无法核实用量谱系。";
+        setUsageActions({ showVerify: err.canAutoStartBridge === true, showRetry: true });
+        return;
+      }
+      status.textContent = err.message || "读取用量失败，请重试。";
+      setUsageActions({ showRetry: true });
     }
   }
-  $("usage-nav").onclick = () => {
-    show("usage");
+  async function verifyUsageWithBridge() {
+    if (usageVerifying || !scope || scope.signal.aborted) return;
+    clearTimeout(usageTimer);
+    abortUsageVerify();
+    usageVerifying = true;
+    usageDeferredRetryCount = null;
+    const parent = scope;
+    const reqToken = usageRequest = Symbol();
+    const reqAbort = usageVerifyAbort = new AbortController();
+    const onParentAbort = () => reqAbort.abort();
+    parent.signal.addEventListener?.("abort", onParentAbort, { once: true });
+    const status = $("usage-status");
+    status.textContent = "正在启动 Bridge 并核实用量…";
+    setUsageActions({ showVerify: true, showRetry: true, busy: true });
+    try {
+      const data = await call("verify_usage", ticket ? { ticket } : {}, reqAbort.signal);
+      if (scope !== parent || parent.signal.aborted || page !== "usage" || usageRequest !== reqToken) return;
+      renderUsage(data);
+      $("usage-data").hidden = false;
+      const scroller = $("heatmap-scroll");
+      if (scroller && typeof scroller.scrollWidth === "number") scroller.scrollLeft = scroller.scrollWidth;
+      status.textContent = "";
+      resetUsageActions();
+    } catch (err) {
+      if (scope !== parent || parent.signal.aborted || page !== "usage" || usageRequest !== reqToken) return;
+      usageVerifying = false;
+      if (usageVerifyAbort === reqAbort) usageVerifyAbort = null;
+      status.textContent = err.message || "核实用量失败，请重试。";
+      setUsageActions({ showVerify: err.canAutoStartBridge === true, showRetry: true, busy: false });
+    } finally {
+      parent.signal.removeEventListener?.("abort", onParentAbort);
+      if (usageVerifyAbort === reqAbort) usageVerifyAbort = null;
+    }
+  }
+  function startUsageLoad() {
+    if (!scope || scope.signal.aborted) return;
+    clearTimeout(usageTimer);
+    abortUsageVerify();
+    usageVerifying = false;
+    usageDeferredRetryCount = null;
     const parent = scope;
     const reqToken = usageRequest = Symbol();
     $("usage-data").hidden = true;
     $("usage-status").textContent = "正在读取用量…";
-    loadUsage(parent, reqToken);
+    setUsageActions();
+    loadUsage(parent, reqToken, 0);
+  }
+  $("usage-nav").onclick = () => {
+    show("usage");
+    startUsageLoad();
   };
+  const usageVerifyBtn = $("usage-verify-bridge");
+  if (usageVerifyBtn) usageVerifyBtn.onclick = () => verifyUsageWithBridge();
+  const usageRetryBtn = $("usage-retry");
+  if (usageRetryBtn) usageRetryBtn.onclick = () => {
+    if (usageVerifying || !scope || scope.signal.aborted) return;
+    startUsageLoad();
+  };
+  const disposeWorkspaceChange = host.onWorkspaceChange(nextUris => {
+    draftWorkspaceSeq++;
+    if (Array.isArray(nextUris)) {
+      draftWorkspaceUris = nextUris;
+      draftWorkspaceResolved = true;
+    } else {
+      draftWorkspaceResolved = false;
+    }
+    if (!ticket && scope && !document.hidden) refresh();
+  });
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && page === "thread") render.refreshLayout?.(true);
+    if (!document.hidden) {
+      flushPendingVisibleToast();
+      if (page === "thread") render.refreshLayout?.(true);
+      if (page === "usage" && usageDeferredRetryCount !== null && !usageVerifying && scope && !scope.signal.aborted) {
+        const nextCount = usageDeferredRetryCount;
+        usageDeferredRetryCount = null;
+        const parent = scope;
+        const reqToken = usageRequest = Symbol();
+        const delayMs = USAGE_RETRY_DELAYS[Math.min(nextCount - 1, USAGE_RETRY_DELAYS.length - 1)];
+        usageTimer = setTimeout(() => loadUsage(parent, reqToken, nextCount), delayMs);
+      }
+    }
     return refresh();
   });
   window.addEventListener("pagehide", () => {
+    disposeWorkspaceChange?.();
     cancelRequest();
     clearTimeout(usageTimer);
     scope?.abort();
