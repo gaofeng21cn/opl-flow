@@ -162,6 +162,10 @@ from fleet.fleet_lease import (
     build_lease, acquire_lease_record, assert_lease_cas, renew_lease_record, release_lease_record, effective_network_tier, score_node_candidate, select_nodes,
 )
 
+from fleet.fleet_model_cache import (
+    default_cache_root, validate_model_id, ensure_model, model_status, evict_models,
+)
+
 from fleet.fleet_runner import (
     validate_work_volume_route, read_routes, validate_runner_control, tailscale_online, work_volume_status, doctor_result, data_job_admission, controller_guard, runner_role_nodes,
     assert_runner_role_node, assert_runner_role_workload, assert_lease_admission, build_admission_receipt, verify_lease_record, runner_transaction_path, runner_binding, runner_control_route,

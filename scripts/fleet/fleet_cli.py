@@ -17,6 +17,7 @@ import platform
 import tempfile
 from . import fleet_common
 from . import fleet_discover
+from . import fleet_model_cache
 from . import fleet_telemetry
 from .fleet_common import FleetError, GPU_APIS, LOCAL_DISPATCH_ADAPTERS, STATE_ROOT, configure_instance, effective_routes_source, effective_state_root, install_fleet_command, node_identity, normalize_node_id, parse_requirements, run, runtime_path_overrides, utc_now, write_instance_pointer
 from .fleet_control import control_commit, fetch_state_file, manifest, node_registry, remote_asset_catalog
@@ -765,6 +766,7 @@ queue_app = _typer("priority queueing and backpressure planning")
 power_app = _typer("inspect or trigger on-demand node power transitions")
 runner_app = _typer()
 lease_app = _typer()
+model_app = _typer("stage NAS model weights locally, inspect cache usage, or evict idle models")
 workload_app = _typer("deploy, sync, probe health, audit guardrails, or drive keepawake across compute workloads")
 
 dispatch_app.add_typer(dispatch_group_app, name="group")
@@ -772,7 +774,7 @@ for _name, _sub in (
     ("flagship", flagship_app), ("workflow", workflow_app), ("repos", repos_app),
     ("workspace", workspace_app), ("data-job", data_job_app), ("dispatch", dispatch_app),
     ("attempt", attempt_app), ("queue", queue_app), ("power", power_app), ("runner", runner_app), ("lease", lease_app),
-    ("workload", workload_app),
+    ("model", model_app), ("workload", workload_app),
 ):
     cli_app.add_typer(_sub, name=_name)
 
@@ -1323,6 +1325,31 @@ def _cmd_lease_reap(ctx: typer.Context, node_id: Annotated[str | None, typer.Arg
     return _ns(ctx, "lease", lease_action="reap")
 
 
+@model_app.command("ensure", help="cache a model from a NAS root or a model directory")
+def _cmd_model_ensure(
+    ctx: typer.Context, model: ReqStr, source: ReqPath, cache_root: Path | None = None,
+    max_gb: float | None = None, lease_id: str | None = None,
+    verify: Annotated[bool, typer.Option("--verify")] = False, timeout_seconds: int = 1800,
+    json_output: Annotated[bool, typer.Option("--json")] = True,
+) -> argparse.Namespace:
+    return _ns(ctx, "model", model_action="ensure")
+
+
+@model_app.command("status", help="show cached models, disk usage and active lease pins")
+def _cmd_model_status(
+    ctx: typer.Context, cache_root: Path | None = None,
+    json_output: Annotated[bool, typer.Option("--json")] = True,
+) -> argparse.Namespace:
+    return _ns(ctx, "model", model_action="status")
+
+
+@model_app.command("evict", help="remove a model or evict least recently used models to meet a size limit")
+def _cmd_model_evict(
+    ctx: typer.Context, model: str | None = None, max_gb: float | None = None, cache_root: Path | None = None,
+    json_output: Annotated[bool, typer.Option("--json")] = True,
+) -> argparse.Namespace:
+    return _ns(ctx, "model", model_action="evict")
+
 
 WorkloadServiceChoice = Literal["all", "renderd", "voxcpm", "wsl2-baseline"]
 
@@ -1472,6 +1499,18 @@ def _main_in_context(args: argparse.Namespace) -> int:
         return 0
     if args.action == "matrix":
         return fleet_matrix_command(args)
+    if args.action == "model":
+        if args.model_action == "ensure":
+            result = fleet_model_cache.ensure_model(
+                args.model, args.source, cache_root=args.cache_root, max_gb=args.max_gb,
+                lease_id=args.lease_id, verify=args.verify, timeout_seconds=args.timeout_seconds,
+            )
+        elif args.model_action == "evict":
+            result = fleet_model_cache.evict_models(cache_root=args.cache_root, max_gb=args.max_gb, model_id=args.model)
+        else:
+            result = fleet_model_cache.model_status(cache_root=args.cache_root)
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return 0
     local_dispatch = (
         args.action == "dispatch"
         and args.dispatch_action in {"plan", "acquire", "run"}
