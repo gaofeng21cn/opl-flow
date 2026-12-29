@@ -2,42 +2,88 @@
 
 Owner: `OPL Flow`
 Purpose: `fleet_gpu_vram_orchestration_ssot`
+Version: `v2`
 State: `active_target_architecture_ssot`
-Machine boundary: 本文是跨仓库 GPU 与显存统一编排的唯一权威设计文档（SSOT）。其中已落地的 L1 自释放配置、现有 `opl-fleet lease` v3 与待实施的 Track B `opl-fleet gpu` 原语会在文中明确区分。
+Machine boundary: 本文是跨仓库异构算力、GPU/VRAM 统一编排、能力与模型版本治理、Rust 热路径性能架构及双屏透视的唯一权威设计文档（SSOT）。文中明确区分**已落地基线（Track A / 现有组件）**与**待实施目标态（Phase 1 / Phase 2 / Phase 3）**。
 
-## 1. 定位与不可逾越红线
+## 1. 定位、四层异构算力网格与强制红线
 
-**OPL Fleet 是所有自研项目调用算力、GPU 与显存资源的唯一基座；禁止任何自研应用私自直连或裸跑 GPU。**
+### 一句话北极星
 
-### 核心硬件拓扑
+**把个人/小团队名下所有异构算力（Apple Silicon 统一内存、局域网共享 CUDA 卡、科研 HPC 集群、云端订阅突发 GPU）抽象为统一的个人 AI 能力网格——业务程序只管像调 Docker 一样按能力名请求，由 OPL Fleet 统一负责选机、显存租约与空闲卸载、模型/服务版本对齐及实时透视，彻底解耦应用与底层硬件。**
 
-| 节点 ID | 逻辑名 | 优先级 | 硬件规格 | 当前角色与常驻/按需 CUDA 服务 |
+### 四层异构算力拓扑（Compute Tiers）
+
+不同算力的延迟、网络和平台策略存在物理差异，**禁止把所有资源硬揉进同质常驻池**，必须按四层能力层级通过统一接口 + 差异化薄适配器接入：
+
+| 算力层 | 硬件与来源 | 真实物理/策略边界 | 适合承接的任务 | OPL Fleet 抽象与实现边界 |
 | :--- | :--- | :--- | :--- | :--- |
-| `gaofeng-workstation` | `WS-4090` | `850`（首选） | RTX 4090 24 GB（WSL2） | `opl-image-comfy`（`:28189`）、`opl-tts-cuda`（`:18940`）、`immich_ml_cuda`（`:3003`）、`opl-renderd`（`:18930`）、按需 `rp-llm`（`:8080`） |
-| `gaofeng-nuc` | `WS-3090` | `550`（热备） | RTX 3090 24 GB（WSL2） | `opl-image-comfy`（`:28189`）、`opl-tts-cuda`（`:18940`）、`immich_ml_cuda`（`:3003`）、`opl-renderd`（`:18930`） |
-| `gaofeng-mini-m5pro` / Mac | `WS-M5` | 兜底/交互 | Apple Silicon MPS 统一内存 | 本机应急 `ComfyUI`（`:8188`）或应急 `llama-server`（`:8080`） |
+| **Tier 0 · 本机即时交互层** | `gaofeng-mini-m5pro`（`WS-M5`，64 GB 统一内存，常开中枢）；按需 `gaofeng-mbp-m4max`（`WS-M4MAX`，128 GB） | 零延迟、Apple Silicon MPS/MLX | 交互兜底（应急生图 / 应急 27B / 渲染）与控制面聚合 | Native Local Adapter（已有） |
+| **Tier 1 · 局域网共享 CUDA 池** | `gaofeng-workstation`（`WS-4090`，RTX 4090 24 GB，优先级 `850`）；`gaofeng-nuc`（`WS-3090`，RTX 3090 24 GB，优先级 `550`，客厅游戏避让） | 毫秒级 LAN、24 GB 显存硬约束、45m 空闲真 S4 休眠 | **高频交互/近实时服务**：ComfyUI 生图、AutoCast TTS、按需 27B LLM、Immich ML、老照片修复 | Service Capability Pool（按需租借 + 协作清场 + 180s 自释） |
+| **Tier 2 · 科研集群批处理层** | **FengGao Lab HPC**（16× NVIDIA 3090/A100 + 16× PPU 96 GB） | 院外需 aTrust VPN、`pam_slurm_adopt` 管控、**明令禁止 `systemd --user` linger 与反向隧道** | **大显存（>24 GB）/ 长耗时批处理**：训练、大批量离线生成、生信/科研作业 | Thin Slurm Batch Adapter（先查 `/agent/status.json` → `sbatch` 1-GPU 起步 → 拉回产物即释放；**严禁改造成常驻 HTTP 代理**） |
+| **Tier 3 · 云端弹性突发层** | **Google Colab Pro/Ultra**（官方开源 `google-colab-cli`，`colab run --gpu T4/L4/A100/H100/G4`） | OAuth 鉴权、按 Compute Units 计费、冷启数十秒、单会话上限约 12 小时 | 本地卡全忙/离线或外出无 VPN 时的**一次性弹性突发作业** | Thin Ephemeral Burst Adapter（封装 `colab run` 跑完拉回产物即销毁；**严禁常驻化**） |
 
 ### 强制红线
 
-1. **禁止私自调用 GPU**：自研项目不得硬编码工作站 IP（如 `100.107.121.76` 或 `192.168.1.191`）、不得用 `/tmp` 锁文件或 `nvidia-smi` 阈值代替租约、不得各自维护重复的 `fleet_gpu_lease.py` / `fleet_lifecycle.py` 副本，也不得在租约失败后静默裸跑共享 CUDA 节点。
-2. **禁止中断正在推理的对端服务**：协作驱逐仅限**确认空闲**的对端 CUDA 服务；若目标卡上存在正在推理的 TTS / ComfyUI / Immich ML 任务，调度器必须自动避让并改选另一张空闲卡（或回落本机 MPS / 明确返回繁忙错误）。
-3. **禁止商业云端回落（涉及私有/NSFW 业务时）**：依赖私有 GPU 的工作负载（如 `opl-tavern-lab` 场景插画）严禁回落至公网审核生图 API。
+1. **禁止私自调用共享 GPU**：自研项目不得硬编码工作站 IP（如内网或 Tailnet 地址）、不得用 `/tmp` 锁文件或裸 `nvidia-smi` 阈值代替租约、不得各自维护重复的 `fleet_gpu_lease.py` / `fleet_lifecycle.py` 副本，也不得在租约失败后静默裸跑共享 CUDA 节点。
+2. **禁止中断正在推理的对端服务**：协作驱逐仅限**确认空闲**的对端 CUDA 服务；若目标卡上存在正在推理的 TTS / ComfyUI / Immich ML 任务，调度器必须自动避让或按 `--on-busy` 背压策略处理。
+3. **禁止违规云端审核回落**：涉及私有/NSFW 业务的工作负载（如 `opl-tavern-lab` 场景插画）严禁回落至公网审核生图 API，严格限定在 Tier 0 / Tier 1 私有硬件执行。
 4. **原生 JSON 契约**：`opl-fleet` 默认直接输出 JSON，**不接受 `--json` 或 `--allow-interactive` 等已废弃参数**。
+5. **严守分层边界**：严禁把 Tier 2（HPC Slurm）或 Tier 3（Colab）强行塞进毫秒级常驻 HTTP 代理层，或绕过其配额、鉴权与安全红线。
 
 ---
 
-## 2. 三层共享 GPU 显存协同架构
+## 2. 统一“类 Docker”能力接口与三层显存协同架构
 
-结合 2025–2026 Homelab 多 AI 服务共享 24 GB CUDA 卡的成熟实践（统一仲裁 + 礼貌 `/unload` 驱逐 + 服务级空闲 TTL 兜底），收敛为以下三层架构：
+### 双原语统一开发者契约（目标态 · Phase 1/3）
+
+所有现有及未来自研项目只需面对两个极简原语（提供 CLI、薄 Python SDK，以及后续可选的 `opl-fleet-bridge` 本地 IPC），彻底屏蔽节点 IP、SSH 隧道、显存争抢与具体权重文件名：
+
+#### 原语 1 · 交互/服务型能力租借（类似 `docker run` 获取可用端点）
+
+```text
+opl-fleet cap acquire <capability> [--node auto|<id>] [--on-busy failover|wait|reject] [--wait-timeout 60] [--priority P] [--ttl S] [--owner-task ID] [--include-on-demand] [--allow-wake]
+opl-fleet cap renew   --node <id> --lease-id <id> --generation <g> --nonce <n> --owner-task <t> --ttl-seconds <S>
+opl-fleet cap release --node <id> --lease-id <id> --generation <g> --nonce <n> --owner-task <t> [--unload-self]
+opl-fleet cap status  [--capability <id>]
+```
+
+该能力层构建在底层 `opl-fleet gpu` 仲裁原语之上（底层原语保留供调试、运维与面板直接调用）：
+
+```text
+opl-fleet gpu status  [--node <id>] [--fresh]
+opl-fleet gpu acquire --workload <comfy|tts|llm|custom> [--node auto|<id>] [--min-vram-gb N] [--priority P] [--ttl S] [--owner-task ID] [--include-on-demand] [--allow-wake]
+opl-fleet gpu renew   --node <id> --lease-id <id> --generation <g> --nonce <n> --owner-task <t> --ttl-seconds <S>
+opl-fleet gpu release --node <id> --lease-id <id> --generation <g> --nonce <n> --owner-task <t> [--unload-self]
+opl-fleet gpu evict   --node <id> [--exclude <service_id>] [--force-idle-only]
+```
+
+**永不死阻塞的三态背压（`--on-busy`）**：
+- `failover`（默认）：首选卡忙或不可驱逐 → 立刻无感切换副卡（`WS-4090` → `WS-3090`）；若均不可用且能力清单允许，可选回落至 Tier 0 本机 MPS。
+- `wait`（配合 `--wait-timeout`，默认有界 `<=60s`）：礼貌等待当前短任务完成，严禁无限挂起。
+- `reject`：立即返回结构化 `409` / JSON 繁忙结果，携带当前占用者 `holder` 与预计剩余租约 `ttl_remaining_sec`。
+
+#### 原语 2 · 批处理/弹性突发计算作业（类似 `docker run --rm` 跑完即毁）
+
+```text
+opl-fleet run --prefer gpu [--tier auto|lan|hpc|colab] [--min-vram-gb N] -- <command>
+```
+
+自动路由策略：
+- `<=24 GB` 且局域网空闲 → **Tier 1**（`WS-4090` / `WS-3090`）；
+- `>24 GB` 或长耗时科研批处理（且 VPN 可达）→ **Tier 2**（HPC Slurm Adapter，预检 `/agent/status.json`，1-GPU 起步）；
+- 局域网与 VPN 均不可达，或临时一次性突发实验 → **Tier 3**（Google Colab CLI Adapter，`colab run --gpu ...` 跑完即毁）。
+
+### 三层共享 GPU 显存协同架构
 
 ```text
 自研业务仓（opl-image-lab / opl-tavern-lab / opl-autocast / 未来新项目）
         │
-        ▼  统一调用 opl-fleet gpu <status|acquire|renew|release|evict>
+        ▼  原语 1：opl-fleet cap <acquire|renew|release|status>（底层委托 opl-fleet gpu）
 ┌────────────────────────────────────────────────────────────────┐
-│ L2 · OPL Fleet 唯一 GPU/VRAM 仲裁者（opl-flow）                 │
-│   · 读取 opl-instance-gaofeng/fleet/nodes.json cuda_services   │
-│   · 签发 Lease v3（gpu-exclusive）+ 温控/游戏避让/选卡排序       │
+│ L2 · OPL Fleet 唯一 GPU/VRAM 仲裁者（opl-flow + opl-fleet-core）│
+│   · 读取 nodes.json cuda_services + capabilities.json          │
+│   · 签发 Lease v3（gpu-exclusive）+ 热模亲和打分 + 温控/游戏避让 │
 │   · 礼貌驱逐同卡其他空闲常驻服务（绝不打断忙中推理）             │
 └────────────────────────────────────────────────────────────────┘
         │                                       │
@@ -51,22 +97,20 @@ Machine boundary: 本文是跨仓库 GPU 与显存统一编排的唯一权威设
 └─────────────────────────────────┘  └──────────────────────────┘
 ```
 
-### L1 · 常驻服务自清理基线（当前实施状态）
+#### L1 · 常驻服务自清理基线（已落地 · Track A）
 
-即使仲裁器离线或调用方异常崩溃，每个常驻 CUDA 守护进程也必须在 `120–180s` 空闲后自行把显存归零：
+即使仲裁器离线或调用方异常崩溃，每个常驻 CUDA 守护进程也必须在 `120–180s` 空闲后自行归零显存：
 
 | 服务 | 端口 | 自释机制 | 策略基线 | 状态 |
 | :--- | :--- | :--- | :--- | :--- |
 | `opl-image-comfy` | `28189` | `opl_idle_unload` + `POST /api/free {"unload_models": true, "free_memory": true}` | `OPL_COMFY_IDLE_UNLOAD_SEC=180`（实测空闲 ~32 MiB） | 已落地（Track A） |
 | `opl-tts-cuda` | `18940` | `OPL_TTS_IDLE_UNLOAD_SEC=180` + `POST /unload` | 空闲 180s 自动释放（`workers_loaded=0`） | 已落地 |
-| `immich_ml_cuda` | `3003` | 上游零魔改环境变量 | `MACHINE_LEARNING_WORKERS=1`、`MACHINE_LEARNING_MODEL_TTL=120`、`MACHINE_LEARNING_MODEL_ARENA=false` | Track A 收紧 |
+| `immich_ml_cuda` | `3003` | 上游零魔改环境变量 | `MACHINE_LEARNING_WORKERS=1`、`MACHINE_LEARNING_MODEL_TTL=120`、`MACHINE_LEARNING_MODEL_ARENA=false` | 已落地（Track A） |
 | `rp-llm`（27B） | `8080` | `systemd --user stop` | 独占 18–20 GiB，切离模式或空闲回收立即停止 | 已落地 |
 
-### L2 · `opl-fleet gpu` 统一仲裁契约（Track B 待实现）
+#### L2 · 节点注册表 Schema 扩展（`opl-instance-gaofeng/fleet/nodes.json`，Phase 1）
 
-#### 1) 节点注册表 Schema 扩展（`opl-instance-gaofeng/fleet/nodes.json`）
-
-在 `nodes.<node_id>.compute_workload` 下新增 `cuda_services` 数组（消费端遵循开放向前兼容，忽略未知字段）：
+在 `nodes.<node_id>.compute_workload` 下新增 `cuda_services` 数组（消费端遵循开放向前兼容，忽略未知字段；端点统一使用 `{host}` 占位符，禁硬编码私网 IP）：
 
 ```json
 {
@@ -119,66 +163,155 @@ Machine boundary: 本文是跨仓库 GPU 与显存统一编排的唯一权威设
 }
 ```
 
-#### 2) 统一 CLI 命令契约（输出原生 JSON）
+#### L3 · 宿主电源、PortProxy 与 S4 休眠闭环（Phase 1）
 
-- `opl-fleet gpu status [--node <id>]`
-  返回各 GPU 节点的实时租约、显存总量/已用/可用、温度、以及每个已注册 `cuda_services` 的 `online / busy / loaded / vram_hint` 状态。
-- `opl-fleet gpu acquire --workload <comfy|tts|llm|custom> [--node auto|<id>] [--min-vram-gb N] [--priority P] [--ttl S] [--owner-task ID] [--include-on-demand] [--allow-wake]`
-  执行原子仲裁流程：
-  1. 按优先级（`WS-4090` 850 → `WS-3090` 550）筛选健康、温控达标（`<82°C`）、无游戏抢占、无冲突 `gpu-exclusive` 租约的候选卡；
-  2. 跳过存在 `observe_and_avoid` 或忙中不可驱逐任务的卡片；
-  3. 签发 Lease v3（`--shared-node --exclusive-tags gpu-exclusive`）；
-  4. **协作清场**：遍历同卡其他已注册 `cuda_services`，仅对空闲服务触发 `unload_hook`（绝不打断正在推理的服务），等待并二次确认 `vram_free_mib >= min_vram_gb * 1024`（若不足则立即回滚释放租约并顺延至下一张卡）；
-  5. 返回 `{ok, node_id, host, lease, endpoints, evicted_services, vram_free_mib}`。
-- `opl-fleet gpu renew --node <id> --lease-id <id> --generation <g> --nonce <n> --owner-task <t> --ttl-seconds <S>`
-  续期长任务租约（遵循 `generation` + `nonce` CAS 语义）。
-- `opl-fleet gpu release --node <id> --lease-id <id> --generation <g> --nonce <n> --owner-task <t> [--unload-self]`
-  幂等释放租约；`--unload-self` 立即触发本服务 `unload_hook`，否则交由 L1 空闲 TTL（`120–180s`）热缓存回收，兼顾连续交互响应与快速归还。
-- `opl-fleet gpu evict --node <id> [--exclude <service_id>] [--force-idle-only]`
-  礼貌清场工具命令，仅清理指定节点上的空闲对端服务。
-
-### L3 · 宿主电源、PortProxy 与 S4 休眠闭环（Track B 待实现）
-
-1. **`IDEMPOTENT_PORTPROXY_PS1` 动态覆盖**：`opl-flow/scripts/fleet/fleet_workload.py` 从当前硬编码 `18930/18940/8095` 扩展为自动纳入 `cuda_services` 全部注册端口（含 `28189`、`3003`），WSL2 重启换 IP 后自动幂等续接、IP 未变则 0 RST NO-OP。
+1. **`IDEMPOTENT_PORTPROXY_PS1` 动态覆盖**：`opl-flow/scripts/fleet/fleet_workload.py` 从硬编码 `18930/18940/8095` 扩展为动态读取 `cuda_services` 全部注册端口（覆盖 `18930`、`18940`、`28189`、`3003`、`8095`），WSL2 重启换 IP 后自动幂等续接、未变则 0 RST NO-OP。
 2. **S4 休眠看门狗与 `keepawake`**：休眠判定除现有 `active_lease`、`:18930`、`:18940`、GPU 功耗外，新增检查 ComfyUI `:28189/queue` 的 `queue_running` / `queue_pending`，杜绝生图途中整机休眠。
 
 ---
 
-## 3. 现有五个仓库改造方案（Track B 执行顺序）
+## 3. 性能与延迟架构：精准 Rust 热路径 vs Python 控制面
 
-按**基础层 → 注册表 → 业务消费端**严格依赖顺序逐仓 PR 落地：
+### `WS-M5` 实测基线（2026-12-29）
 
-| 顺序 | 仓库 | 状态 / 现状问题 | 具体改造范围 | 验收标准 |
+| 调用路径 | 实测耗时 | 瓶颈归因 |
+| :--- | ---: | :--- |
+| `opl-fleet-core lease show`（现有 Rust 二进制 `v0.4.0`，仅 `libc` + `serde_json`） | **15.5 ms** | 原生文件锁 + JSON 解析，零解释器开销 |
+| `opl-fleet lease show`（Python 入口 `os.execv` 转交 Rust） | **75.0 ms** | ~60 ms 纯 CPython 启动税 |
+| `opl-fleet-core workload probe`（2 节点启动探测） | **5.9 ms** | 进程启动极轻 |
+| 直连局域网 HTTP `GET :28189/queue`（`WS-4090` / `WS-3090`） | **27.7 ms / 29.2 ms** | 局域网单次 RTT |
+| `opl-fleet --help`（Python + Typer/Pydantic） | **355.8 ms** | 依赖导入税 |
+| `opl-fleet select --prefer gpu --gpu-api cuda --include-on-demand`（Python 全路径） | **914.8 ms** | 解释器 + Pydantic + 串行探针税 |
+
+### 是否使用 Rust 的架构裁决（数据驱动，绝不盲目重写）
+
+- **✅ 必须走 Rust 热路径（精准扩展现有 `native/opl-fleet-core`）**：
+  仓库已内置零重依赖（仅 `libc` + `serde_json`，禁引 `tokio`/`reqwest` 等重型依赖）的 `native/opl-fleet-core`。将以下低延迟热路径直接纳入其中：
+  1. `gpu status` / `gpu probe` / `gpu evict` / `gpu renew` / `gpu release` 与 `cap resolve`：纯本地 JSON 解析 + 多线程/非阻塞并发局域网 HTTP 探测（1 RTT ≈ 35–50 ms，零 `curl` 子进程扇出，零 SSH）；
+  2. 热命令直调入口：供 `OPL Fleet Bridge`、Python 薄 SDK 或 shell 前门直连 `opl-fleet-core`，绕开 ~60 ms 的 Python shim 启动税；
+  3. **`<1 ms` 只读原子快照**：在 `~/.local/state/opl-fleet/gpu_status_snapshot.json`（与现有 `lease_snapshot.json` 并列，默认 TTL `3–5s`，可用 `--fresh` 穿透）原子落盘，供菜单栏与高频轮询零网络读取。
+- **❌ 不要用 Rust 重写冷路径/重 I/O 路径**：
+  `fleet_reconcile.py`、`fleet_model_cache.py`、`fleet_workload.py` 部署审计及 Tier 2/3 Slurm/Colab 适配器继续留在 Python。模型加载（3–10 s）、WoL/S4 唤醒（35–45 s）、局域网权重同步（30–60 s）与 Slurm/Colab 作业（分钟级）全属 I/O 主导，Rust 重写收益 `<0.5%`，却会让维护面翻倍。
+
+### 比换语言收益更大的 5 项数据面与调度优化
+
+1. **热模亲和调度（Warm-Model Affinity Scoring）**：选卡打分时若某卡已驻留目标能力/模型且空闲，先给予 `warm_hit (+300)` 亲和加分，再比硬件原始优先级——例如宁可将 `image.anime_nsfw` 派给已热驻留的 `WS-3090`（**3.8 s**），也不去驱逐正热驻留 `TTS` 的 `WS-4090`（冷启 + 驱逐 **~14 s**），单次请求直接省 **6–10 s**。
+2. **零 SSH 热调度回路**：常规 `gpu status / acquire / evict` 只走局域网直连 HTTP 与本地 `FileFlock` 锁文件；SSH 仅留给冷态 `systemd` `rp-llm` 启停与 `reconcile`/`deploy`。
+3. **有界并发探针 + S4 不误唤醒**：节点探测并发执行并强制 `1.2s` TCP 预检（`connect_timeout`），休眠节点快速失败返回 `sleeping`，既不发魔术包误唤醒也不拖慢健康节点。
+4. **粘性热释放（Sticky Warm Release）**：默认 `cap release` 毫秒级释放租约（`<30 ms`），交由 L1 `180s` 空闲 TTL 暂留热权重以承接连续交互回合，消除反复冷热抖动；仅在显式 `--unload-self` 或异类服务抢占时立即清场。
+5. **单飞合并锁 + 局域网 P2P / NAS 优先分发**：使用 `FileFlock` 对并发探测/申请做单飞防雪崩；`model sync` 优先从局域网已就绪对端节点或 NAS 缓存同步权重，最后才回退公网下载。
+
+### 端到端延迟 SLO 目标
+
+| 操作路径 | 目标延迟 SLO | 说明 |
+| :--- | :--- | :--- |
+| `gpu status`（读快照） | `< 15 ms` | 读 `gpu_status_snapshot.json`（TTL `3–5s`） |
+| `gpu status --fresh` | `< 80 ms`（在线）/ `< 1.3 s`（含休眠节点） | Rust 并发直连 LAN HTTP + `1.2s` TCP 预检 |
+| `cap acquire`（热模命中，无驱逐） | `< 120 ms` | 含选卡 + `FileFlock` 写租约 + 返回端点 |
+| `cap acquire`（含空闲对端协作驱逐） | `< 3 s` | 含礼貌 `POST /unload` 与二次显存确认 |
+| `cap release` / `gpu renew` | `< 30 ms` | 默认不阻塞等待同步卸载 |
+
+---
+
+## 4. 双屏直观可视化（单一事实源 → 两端各司其职）
+
+不新建第三套监控站，所有展示端严格消费同一只读事实源——`opl-fleet gpu status` 与 `~/.local/state/opl-fleet/gpu_status_snapshot.json`：
+
+- 统一快照字段：`observed_at`、`nodes[]`（含 `power_state`、`vram_used_mib`、`vram_total_mib`、`temp_c`、`active_leases[]`、`services[]`（`id`、`state: unloaded|warm_idle|busy`、`idle_ttl_remaining_sec`、`active_model`、`version_drift`））。
+
+| 展示端 | 定位与职责 | 关键呈现与允许操作 | 载体与改造成本 |
+| :--- | :--- | :--- | :--- |
+| **主桌面台 · `OPL Fleet Bridge`**（macOS 菜单栏 `.fleet`「多机舰队」Tab） | 高频本地观察与轻操作（0.2 秒抬手可见） | 直读 `gpu_status_snapshot.json` / `opl-fleet-core gpu status`（`<15 ms`，零 Python 启动）；每卡显示显存条、活跃租约归属与任务、驻留模型别名、空闲卸载倒计时；仅提供 2 个安全微操作：**「一键释放空闲显存」**（`opl-fleet gpu evict`）与 **「唤醒节点」**（`opl-fleet power wake`） | 扩展现有 `FleetBridgeStore.swift` / `FleetBridgeViews.swift` |
+| **移动端/外网全景 · `status.medopl.com/fleet`** | 外出手机查看家庭与科研集群全局负载 | 复用现有 45s 单点采集器 `opl-instance-gaofeng/operations/tools/status-private-telemetry/opl-fleet-status-telemetry.py`（**零新增常驻守护进程、零改云端鉴权、保持 AES-256-GCM 私有空间隔离**）；在 `WS-4090`/`WS-3090`/`WS-M5` 卡片附带只读活跃 AI 服务/租约胶囊，并可选附带 `https://hpc.fenggaolab.org/agent/status.json` 空闲卡摘要 | 扩展现有 Python 采集脚本 |
+| **氛围屏 · `OPL Fleet Cockpit`** | 客厅/桌面环境只读展示 | 保持只读氛围屏定位，消费现有遥测，**不重复堆叠控制按钮或调度策略** | 零架构变更 |
+
+---
+
+## 5. 声明式 AI 能力与模型/运行时版本治理
+
+根治“模型已升 V16、节点仍跑 V14、多个仓库各写死文件名”的两个根因——**逻辑别名解耦 + 声明式锁文件同步**：
+
+### 1) 逻辑能力别名清单（`opl-instance-gaofeng/fleet/capabilities.json`）
+
+业务代码只引用逻辑能力名（如 `image.anime_nsfw`、`image.realistic_nsfw`、`image.edit_nsfw`、`tts.zh`、`llm.rp_local`、`photo.restore`），以后换代模型只改这一处声明：
+
+```json
+{
+  "schema": "opl_fleet_capabilities.v1",
+  "capabilities": {
+    "image.anime_nsfw": {
+      "service_id": "comfy",
+      "min_vram_gb": 10,
+      "allowed_tiers": ["lan", "local"],
+      "default_model_ref": "wai-illustrious-sdxl@v16-dmd2",
+      "params_profile": "fast_dmd2_6step",
+      "allow_cloud_fallback": false
+    }
+  }
+}
+```
+
+### 2) 声明式模型锁文件（`opl-instance-gaofeng/fleet/models.lock.json`）
+
+像 `package-lock.json` 一样精确锁定 `model_ref`、`version`、`files[]`（`relpath`、`bytes`、`sha256`、`upstream_url`）、`target_groups`（`gpu-cuda` / `apple-mps`）与 `deprecated_files[]`（如已淘汰的 v14 权重）。
+
+### 3) 版本同步与更新雷达 CLI（复用扩展 `fleet_model_cache.py` 与 `fleet_workload.py`）
+
+- **`opl-fleet model sync [--check | --apply | --prune-deprecated]`**：自动巡检 `WS-4090`、`WS-3090` 与 Mac 权重漂移；缺失文件**优先通过局域网对端节点或 NAS 缓存同步**（避免每台机器重复拉取公网）；原子落盘并核验精确字节数与 SHA-256；支持一键清理 `deprecated_files`。
+- **`opl-fleet workload health / sync` 扩围**：在现有 `opl-renderd` / `opl-tts-cuda` 之外，纳入 ComfyUI 版本、PyTorch/CUDA 基线、`opl_idle_unload` 插件一致性与 Immich ML 镜像/环境变量基线审计。
+- **`opl-fleet model check-updates`（周常只读雷达）**：定期探测上游模型 Release/修订并输出人工审阅摘要。**铁律：严禁在无人工画质/效果拍板的情况下全自动热升级 AI 权重。**
+
+---
+
+## 6. 分三期跨仓收敛路线图（先删重瘦身，再增能力）
+
+按**基础层 → 注册表 → 业务消费端**严格依赖顺序逐仓 PR 落地（每仓走分支 → 本地验证 → CI 全绿 `CLEAN` → 合入 `main`）：
+
+### Phase 1 · P0 · 统一仲裁、Rust 热路径与三主力仓瘦身（立即执行）
+
+| 顺序 | 仓库 | 现状问题 | 具体改造范围 | 验收标准 |
 | :--- | :--- | :--- | :--- | :--- |
-| **B1** | `opl-flow` | 已有 `fleet_lease.py` v3 与 `fleet_workload.py`，缺 `gpu` 仲裁子命令；PortProxy/S4 漏掉 `:28189` | 新增 `scripts/fleet/fleet_gpu.py` 并在 `scripts/opl_fleet.py` / `fleet_cli.py` 注册 `gpu status/acquire/renew/release/evict`；扩展 `fleet_workload.py` 的 `IDEMPOTENT_PORTPROXY_PS1` 与 S4 看门狗读取 `cuda_services`；补齐 `tests/test_fleet_gpu.py` | 覆盖并发租约争抢、空闲对端驱逐、忙中不打断、显存不足回滚顺延、SIGKILL/过期自动回收等单测与实测 |
-| **B2** | `opl-instance-gaofeng` | `fleet/nodes.json` 尚未声明 `cuda_services`；部分节点库存易陈旧 | 在 `fleet/nodes.json` 为 `gaofeng-workstation` 与 `gaofeng-nuc` 补充 `compute_workload.cuda_services`（`comfy`/`tts`/`rp-llm`/`immich-ml`）；刷新节点库存；更新 `operations/runbooks/workstation/workstation-4090-offload.md` 指向本文 | `opl-fleet gpu status` 能准确列出双卡 4 类 CUDA 服务与实时显存 |
-| **B3** | `app/opl-image-lab` | **`scripts/fleet_gpu_lease.py` 仍在传已废弃的 `--json` 与 `--allow-interactive`，导致调用 `opl-fleet` 静默失败、长期无租约裸跑** | 删除私写租约逻辑，改为薄封装调用 `opl-fleet gpu acquire/release --workload comfy`；移除硬编码单卡地址，直接消费 Fleet 返回的 `endpoints.comfy` 实现 4090→3090 自动容灾；保留 `custom_nodes/opl_idle_unload` 作 L1 兜底 | 并发与抢占场景均正确拿租约；Fleet 不可用时按策略明确报错或降级，绝不绕过租约直连共享卡 |
-| **B4** | `app/opl-tavern-lab` | `scripts/tavern/fleet_lifecycle.py` 维护独立候选发现、租约与对端 TTS 卸载胶水 | 瘦身 `fleet_lifecycle.py`、`scripts/image_bridge.py`、`scripts/tavern/provider_local_llm.py`，统一委托 `opl-fleet gpu acquire/release` 处理 `comfy`（含 WAI v16/DMD2 与 Chroma1-HD）及 `rp-llm`（27B）；仅保留 Mac MPS 本地兜底与 RP 业务语义（显存互斥 UI 提示、防云端审核回落） | `opl-tavern-lab` 与 `opl-image-lab`/`opl-autocast` 交叉并发时无 OOM、无 409 误杀、切离 27B 自动释放 |
-| **B5** | `opl-autocast`（联动 `opl-ops-content-matrix`） | `runtime/workbench/scripts/fleet_cuda_pool.py` 遇 `foreign_vram > 3072 MiB` 直接判 `gpu_vram_busy` 跳过，不会礼貌清场空闲 ComfyUI；默认 `OPL_TTS_UNLOAD_ON_CLOSE=0` | 重构 `fleet_cuda_pool.py` 将选卡、租约与对端清场委托给 `opl-fleet gpu acquire/release --workload tts`；保留批量分片、锚点同步与 `tar` 直传等 TTS 领域逻辑；配合 `OPL_TTS_UNLOAD_ON_CLOSE` 与 L1 `180s` TTL 协同释放 | 当空闲 ComfyUI 驻留显存时，AutoCast 能自动触发礼貌清场并拿到完整算力；ComfyUI 忙中则顺延至另一张卡 |
+| **B1** | `opl-flow` | 已有 `fleet_lease.py` v3、`fleet_workload.py` 与 `native/opl-fleet-core`，缺 `gpu`/`cap` 仲裁层；PortProxy/S4 漏 `:28189/:3003` | 新增 `scripts/fleet/fleet_gpu.py` 并在 `opl_fleet.py` / `fleet_cli.py` 注册 `gpu <status/acquire/renew/release/evict>` 与 `cap <acquire/renew/release/status>`（支持 `--on-busy failover|wait|reject` 与热模亲和）；扩展 `native/opl-fleet-core` 承接热路径 `gpu status/probe/evict/renew/release`、`cap resolve` 与原子 `gpu_status_snapshot.json`；更新 `fleet_workload.py` 动态 `IDEMPOTENT_PORTPROXY_PS1`（`18930/18940/28189/3003/8095`）与 S4 `:28189/queue` 检查；补齐 `tests/test_fleet_gpu.py` 与 Rust 单测 | 满足 §3 延迟 SLO；覆盖并发租约争抢、热模亲和路由、空闲对端驱逐、忙中不打断/failover、显存不足回滚、过期自动回收 |
+| **B2** | `opl-instance-gaofeng` | `fleet/nodes.json` 未声明 `cuda_services`；缺能力/模型清单；`WS-4090` 库存易陈旧 | 在 `fleet/nodes.json` 为 `gaofeng-workstation` 与 `gaofeng-nuc` 补充 `compute_workload.cuda_services`；新增初版 `fleet/capabilities.json` 与 `fleet/models.lock.json`（固化 Track A WAI v16 + DMD2 + Chroma1-HD 基线）；排查并修复 `WS-4090` 陈旧库存使 `select` 按 `WS-4090` #1 → `WS-3090` #2 排序；在 `workstation-4090-offload.md` 链接本文 | `opl-fleet gpu status` 准确列出双卡 4 类 CUDA 服务与实时显存；`select` 正确排位 |
+| **B3** | `app/opl-image-lab` | `scripts/fleet_gpu_lease.py` 仍传已废弃的 `--json` 与 `--allow-interactive`，导致静默失败并无租约裸跑 | **删除**私写租约逻辑，改为薄封装调用 `opl-fleet cap acquire/release image.*`；移除硬编码单卡地址，直接消费返回端点实现 4090→3090 容灾；保留 `custom_nodes/opl_idle_unload` L1 兜底 | 并发与抢占场景均正确拿租约；Fleet 不可用时按策略报错或降级，绝不绕租直连共享卡 |
+| **B4** | `app/opl-tavern-lab` | `scripts/tavern/fleet_lifecycle.py` 维护重复的候选发现、租约与对端 TTS 卸载胶水 | **瘦身** `fleet_lifecycle.py`、`scripts/image_bridge.py`、`scripts/tavern/provider_local_llm.py`，统一委托 `opl-fleet cap` 处理生图能力与 `llm.rp_local`；仅保留 Mac MPS 本地兜底、RP 业务提示与零云端 NSFW 红线；合入后执行 `opl pack link .` | 与 `opl-image-lab` / `opl-autocast` 并发无 OOM、无 409 误杀、切离 27B 自动释放 |
+| **B5** | `opl-autocast`（联动 `opl-ops-content-matrix`） | `runtime/workbench/scripts/fleet_cuda_pool.py` 遇 `foreign_vram > 3072 MiB` 直接判 `gpu_vram_busy` 跳过，且默认 `OPL_TTS_UNLOAD_ON_CLOSE=0` | 重构 `fleet_cuda_pool.py` 将选卡、租约与对端清场委托给 `opl-fleet cap acquire/release tts.zh`；保留 TTS 领域分片与同步逻辑，协同 L1 `180s` TTL 释放 | 空闲 ComfyUI 驻留时自动礼貌清场并拿到算力；忙中则顺延副卡 |
+
+### Phase 2 · P1 · 双屏可视化与声明式模型版本同步
+
+| 顺序 | 仓库 | 具体改造范围 | 验收标准 |
+| :--- | :--- | :--- | :--- |
+| **P2-1** | `app/opl-fleet-bridge` | 在 `FleetBridgeStore.swift` / `FleetBridgeViews.swift` 的 `.fleet`「多机舰队」Tab 接入 `gpu_status_snapshot.json` / `opl-fleet-core gpu status`，展示显存条、活跃租约/模型、空闲卸载倒计时，并接入「一键释放空闲显存」与「唤醒节点」微操作 | 菜单栏毫秒级刷新，Swift 构建与单测全绿 |
+| **P2-2** | `opl-instance-gaofeng` | 在 `operations/tools/status-private-telemetry/opl-fleet-status-telemetry.py` 附带只读 GPU 服务/租约胶囊与可选 `hpc.fenggaolab.org/agent/status.json` 空闲卡摘要，补齐 `test_opl_fleet_status_telemetry.py` | 零新增守护进程，`status.medopl.com/fleet` 加密私有空间可见谁在用卡 |
+| **P2-3** | `opl-flow` | 落地 `opl-fleet model sync [--check|--apply|--prune-deprecated]`（局域网/NAS 优先分发 + 字节/SHA-256 原子核验）、`opl-fleet model check-updates` 周常只读雷达，并扩展 `workload audit/health` 覆盖 ComfyUI / Immich 基线 | 改一行清单即可无重复下载完成全舰队模型对齐并清理旧版 |
+
+### Phase 3 · P2 · 科研集群/云端突发 Adapter 与长尾仓收编
+
+| 顺序 | 仓库 | 具体改造范围 | 验收标准 |
+| :--- | :--- | :--- | :--- |
+| **P3-1** | `opl-flow` | 为 `opl-fleet run` 接入 **Tier 2 HPC Slurm Batch Adapter**（`--tier hpc`，预检 `/agent/status.json`、BatchMode SSH、1-GPU 起步 `sbatch`、自动拉回产物）与 **Tier 3 Google Colab CLI Adapter**（`--tier colab`，封装官方 `google-colab-cli` 的 `colab run --gpu ...` 一次性执行） | `opl-fleet run --prefer gpu --min-vram-gb 40` 可平滑溢出至 HPC 或 Colab 且跑完即释 |
+| **P3-2** | `app/opl-photo-restore`、`app/qwen-image-edit-nsfw` | 将长尾自研消费仓迁入 `opl-fleet cap` / `opl-fleet run`，移除任何硬编码端点或直连逻辑 | 全部核心与长尾仓统一收口至 OPL Fleet |
 
 ---
 
-## 4. 后续新开发自研项目强制规范
+## 7. 后续新开发自研项目强制准入规范
 
-任何未来需要调用本地或远端 GPU/CUDA 的自研 OPL 服务、CLI 或桌面应用，合入前必须满足以下 5 项准入规范：
+任何未来需要调用本地、局域网、HPC 或云端 GPU 的自研 OPL 服务、CLI 或桌面应用，合入前必须满足以下 6 项准入规范：
 
-1. **零私自调用**：统一通过 `opl-fleet gpu acquire/release`（常驻/交互类）或 `opl-fleet run --prefer gpu`（批处理 CLI）获取算力；严禁硬编码节点 IP、维护私有锁文件或绕开租约直连端口。
-2. **常驻守护三件套（适用于任何常驻 GPU 服务）**：
+1. **零私自调用**：统一通过 `opl-fleet cap`（交互/常驻服务能力）或 `opl-fleet run --prefer gpu`（批处理/突发作业）获取算力；严禁硬编码 IP、维护私有锁文件或绕开租约直连共享卡端口。
+2. **只引用逻辑能力别名**：业务代码声明逻辑能力（如 `image.anime_nsfw`、`tts.zh`），不写死底层模型文件名或具体硬件型号。
+3. **常驻 GPU 服务三件套**：
    - 健康探针 `/healthz`：显式上报 `busy`、`models_loaded`、`vram_mib`（或队列长度）；
-   - 协作卸载 `POST /unload`（或等效 `/api/free`）：空闲时必须同步释放权重并将显存降至接近 0 MiB；**推理忙时返回 `409 Conflict` 或安全 NO-OP，严禁强杀正在运行的任务**；
+   - 协作卸载 `POST /unload`（或等效 `/api/free`）：空闲时同步释放权重至接近 `0 MiB`；**推理忙时返回 `409 Conflict` 或安全 NO-OP，严禁强杀正在运行的任务**；
    - L1 空闲自释 TTL：内置 `<=180s` 无请求自动卸载权重机制，保证仲裁器断联时也能归零显存。
-3. **拓扑入册**：上线时在 `opl-instance-gaofeng/fleet/nodes.json` 的 `compute_workload.cuda_services` 登记服务端口、探针、卸载钩子与 `eviction_policy`，自动纳入 PortProxy 续接、S4 休眠看门狗与协作驱逐。
-4. **明确优先级与失败语义**：
-   - 交互前台任务使用 `priority >= 800`、`ttl <= 300s`；后台批处理使用 `priority <= 500` 且支持让渡；
-   - 遇容量冲突必须 **Fail-Closed** 并自动改选副卡或本机 MPS，严禁对共享 CUDA 节点做无租约降级直跑。
-5. **三类对抗回归必测**：
-   - 并发 `acquire` 争抢互斥与显存不足自动顺延；
-   - 空闲对端协作驱逐成功、忙中对端绝不被打断；
-   - 进程崩溃 / `SIGTERM` 后租约自动过期 + L1 空闲 TTL 归零显存。
+4. **拓扑与清单入册**：上线时同步登记至 `opl-instance-gaofeng/fleet/nodes.json`（`cuda_services`）、`capabilities.json` 与 `models.lock.json`，自动纳入 PortProxy、S4 看门狗、双屏观测与模型同步。
+5. **明确优先级与非阻塞语义**：交互前台 `priority >= 800`、`ttl <= 300s`；后台批处理 `priority <= 500` 且支持让渡；默认 `failover` 防死阻塞，容量冲突必须 Fail-Closed（严禁无租约裸跑共享 CUDA 节点）。
+6. **三类对抗回归必测**：并发 `acquire` 争抢互斥与故障转移；空闲对端协作驱逐成功、忙中对端绝不被打断；进程崩溃 / `SIGTERM` 后租约自动过期 + L1 空闲 TTL 归零显存。
 
 ---
 
-## 5. 与现有文档的边界
+## 8. 与现有文档的边界
 
 - 通用 Fleet 分布式控制面、Flagship 与 runner 定位见 [OPL Fleet Product And Architecture](opl-fleet-architecture.md)。
-- 本文仅持有**跨仓 GPU/VRAM 仲裁协议、五仓改造路线图与新项目 GPU 接入规范**，各业务仓不再重复拷贝协议细节，仅以链接引用本文。
+- 通用 Agent / Gateway / Cockpit 遥测与只读观察边界见 [OPL Fleet Agent And Cockpit](fleet-agent-cockpit-architecture.md)。
+- 本文唯一持有**跨仓异构算力/GPU/VRAM 仲裁协议、Rust 热路径性能架构、双屏展示契约、能力与模型版本治理、三期改造路线图及新项目准入规范**；各业务仓仅通过链接引用本文，禁止拷贝协议副本。
