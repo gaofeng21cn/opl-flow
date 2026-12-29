@@ -31,7 +31,14 @@ Fleet invokes Framework's existing user-instructions action for backup,
 expected-hash checking and atomic writing. The node reconciler observes local
 instructions and continues capability maintenance. All machines retain one
 global `AGENTS.md`; no instruction override layer or additional scheduler is
-introduced. The CLI and scheduled reconcile share this implementation.
+introduced. The CLI and scheduled reconcile share this implementation. During scheduled
+`reconcile`, flagship `PROJECTION_REQUIRED` (meaning the owner edited local
+`~/.codex/AGENTS.md` before recording a new projection) is treated as a
+**fail-open advisory note** rather than a hard `UPDATE_REQUIRED` / exit-1
+failure; explicit `opl-fleet workflow status` and `record-projection` remain
+the authoring review check. Receiver failures (such as `APPLY_FAILED`,
+`UNAPPROVED_NODE`, or missing projection on a receiver) continue to surface as
+drift.
 
 `flagship set` uses expected-current selection and the ordinary Instance Git
 publication path. Switching leaves the last reviewed projection available to
@@ -46,12 +53,40 @@ OPL Fleet is an open, general Agent-native distributed execution and continuity
 control plane, initially optimized for a person's or small team's heterogeneous
 machines.
 
-Its practical operating model is deliberately smaller: Router manages
+Its practical operating model is deliberately smaller: **OPL Fleet is a
+personal heterogeneous runner router, power/lease steward, and Agent execution
+glue layer**, optimized for mixed personal devices where standard datacenter
+schedulers fall short—Apple Silicon macOS (Unified Memory, Tart, signing),
+Windows/WSL2 RTX workstations (Hyper-V, PortProxy, WoL wake, idle S4 sleep,
+living-room gaming yield), and Linux nodes.
+
+| Community tool | Strength | Gap on a mixed personal fleet |
+| --- | --- | --- |
+| Slurm | Datacenter Linux HPC batch scheduling | `slurmd` does not run on macOS or Windows compute nodes; no Apple Silicon, gaming-occupancy yield, or WoL/S4 power loop (keep lab HPC as a thin Slurm adapter) |
+| dstack (`ssh-fleet`) / SkyPilot | Lightweight Linux + Docker GPU fleets and cloud bursting | Assumes always-on Linux + Docker workers; macOS/Windows are client-only |
+| Ray | Distributed Python actors and tasks | Python-runtime scope only; does not manage system services, Git worktrees, or host power |
+| HashiCorp Nomad | Lightweight cross-OS binary scheduler | Generic orchestrator with no AI VRAM handoff, human-occupancy yield, or WoL/sleep loops |
+
+Router manages
 attention, Worker performs a bounded execution slice, Fleet supplies continuity
 and capacity, and the Ledger keeps the one durable task truth. A Worker, Session,
 or machine is an execution carrier, not the identity of the objective. This is
 the direction that guides incremental implementation; source and runtime
 readback must still distinguish current behavior from target behavior.
+
+### Active Core vs. Frozen / Retiring Surface (72-Repo Consumer Audit)
+
+A workspace audit across 72 Git repositories (plus `10,000` hot rows in
+`run_history.sqlite3`) distinguishes what delivers daily value from speculative
+scheduler code with zero external consumers:
+
+| Surface | Modules / Commands | External consumers (72 repos) | Status |
+| --- | --- | --- | --- |
+| Runner Pool & Execution | `run`, `select`, `runs`, `run-record` | `opl-fleet-bridge`, `opl-instance-gaofeng` | **Active core** (invest & harden) |
+| Power & Exclusive Locks | `power` (WoL/S4), `lease` (GPU/node locks) | `opl-autocast(.prod)`, `opl-ops-content-matrix(.prod)`, `opl-fleet-bridge`, `opl-instance-gaofeng`, `opl-image-lab` | **Active core** (invest & harden) |
+| Workload & Node Ops | `workload`, `discover`, `doctor`, `reconcile`, `workflow`, `flagship`, `analytics`, `matrix` | `opl-ops-content-matrix(.prod)`, `opl-fleet-bridge`, `opl-instance-gaofeng`, `opl-ops-medopl` | **Active core** (freeze observability expansion) |
+| Flow Continuity Bridge | `dispatch run/complete/group`, `workspace` | `opl-flow` internal bridges & multi-carrier tests | **Retained bridge** (decouple from queue/attempts) |
+| Multi-Slot Queue & Preemption | `queue plan\|admit` (`fleet_queue.py`), `attempt status\|observe\|heartbeat\|preempt-plan\|suspend\|stale-check` (`fleet_attempts.py`) | **0 external repos** | **Frozen / retiring** (prune in convergence pass) |
 
 It turns independently managed computers into one evidence-bound execution
 fleet for Agent work. A task can be admitted, executed, checkpointed, recovered,
@@ -317,18 +352,45 @@ installed behavior.
 | Queueing and backpressure | Implemented in `fleet_queue.py` (`queue plan`) over Beads slices and Fleet leases | Tune live workload weights from historical execution duration |
 | Cost, energy, locality, and speculative execution | Design goal only | Add policy inputs only after multi-node duration and failure telemetry exist |
 
+## Two-Tier Model Weight Caching Boundary
+
+Large AI model weights (tens to hundreds of GB) stay canonically on NAS as the
+single cold source of truth (for example `/Volumes/Personal-Drive/Storage/AI-Models/`
+on macOS and the corresponding WSL2/Linux mount), while compute nodes hold only
+a disposable, size-bounded local NVMe cache directory. Direct SMB/NFS inference
+stalls model loading and risks I/O deadlocks during network jitter, whereas
+permanent full copies exhaust local SSDs.
+
+- **OPL Fleet responsibility (thin staging only)**: `opl-fleet model ensure|status|evict`
+  (`fleet_model_cache.py`, strictly `<= 250` LOC) handles explicit
+  `rsync --partial` staging (with Python fallback), `.staging -> final` atomic
+  promotion, fast metadata fingerprinting, and LRU eviction bounded by
+  `--max-gb` while refusing to evict models pinned by an active `fleet_lease`.
+- **What stays out**: Do not build a custom distributed filesystem, metadata
+  database, or P2P model registry. On 1–4 heterogeneous nodes across macOS and
+  WSL2, explicit staging outperforms NFS `fscache` (risk of PyTorch I/O stalls
+  and no macOS/Windows support) without the operational overhead of JuiceFS.
+
 ## What Not To Build
 
 The positioning does not justify:
 
-- a replacement for Kubernetes, Slurm, Ray, Temporal, CI, or cloud batch;
+- a replacement for Kubernetes, Slurm, Ray, dstack, SkyPilot, Temporal, CI, or cloud batch;
 - a second DAG/task database beside Beads/Dolt;
 - a central prompt, conversation, credential, or raw-log store;
 - a custom package manager or controller-to-node software copier;
 - exact-version lockstep when component-owner compatibility is sufficient;
-- a general artifact service before content-addressed owner references prove
-  insufficient;
-- a global queue, optimizer, or autoscaler before real contention requires it.
+- a general artifact service, distributed filesystem, or model registry before
+  content-addressed owner references and thin local staging prove insufficient;
+- a global multi-slot bin-packing queue, preemption kernel, optimizer, or
+  autoscaler before real contention requires it.
+
+**Community handoff inflection point**: Keep university/lab HPC clusters
+(such as `hpc.fenggaolab.org`) behind a thin Slurm adapter only. If dedicated
+always-on Linux GPU servers ever grow to **3–4+ nodes**, adopt `dstack ssh-fleet`
+(or native Slurm) paired with **JuiceFS** (local NVMe block cache over NAS/S3)
+underneath as execution and storage adapters rather than expanding OPL Fleet
+into a datacenter scheduler.
 
 ## Product Acceptance
 
