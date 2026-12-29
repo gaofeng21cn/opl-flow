@@ -10,6 +10,7 @@ import io
 import json
 import os
 import plistlib
+import stat
 import subprocess
 import sys
 import tempfile
@@ -5094,6 +5095,11 @@ class OplFleetFacadeTests(unittest.TestCase):
             "OPL Fleet engine backed by one private OPL Instance.",
             completed.stdout,
         )
+
+    def test_opl_fleet_entrypoint_is_executable(self) -> None:
+        mode = SCRIPT.stat().st_mode
+        self.assertTrue(mode & stat.S_IXUSR, f"expected user execute bit on {SCRIPT}, got {oct(mode)}")
+        self.assertTrue(os.access(SCRIPT, os.X_OK), f"{SCRIPT} must remain executable")
 
     def test_facade_main_help_exits_zero_without_side_effects(self) -> None:
         with contextlib.redirect_stdout(io.StringIO()):
