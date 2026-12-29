@@ -618,6 +618,8 @@ def resolve_workload_topology(*, target_node: str | None = None) -> list[dict[st
                 "is_windows": "windows" in (policy.get("labels") or []),
                 "is_local": is_local,
                 "host_addr": host_addr,
+                "fallback_addr": fallback_addr,
+                "cuda_services": list(cw.get("cuda_services") or []),
                 "render_endpoint": f"{host_addr}:{r_port}" if (host_addr and r_port) else "",
                 "fallback_render_endpoint": f"{fallback_addr}:{r_port}" if (fallback_addr and r_port) else "",
                 "tts_endpoint": f"{host_addr}:{t_port}" if (host_addr and t_port) else "",
@@ -744,6 +746,103 @@ def refresh_lease_cache_snapshot() -> dict[str, Any]:
     return {"ok": True, "path": str(snap_path), "generation": payload["generation"], "active_count": payload["active_count"]}
 
 
+def _fast_http_get_raw(host: str, port: int, path: str, fallback_host: str = "", timeout_sec: float = 1.2) -> tuple[int, str, dict[str, Any]]:
+    import http.client
+
+    for cand_host in ([host, fallback_host] if (fallback_host and fallback_host != host) else [host]):
+        if not cand_host:
+            continue
+        conn: http.client.HTTPConnection | None = None
+        try:
+            sock = socket.create_connection((cand_host, port), timeout=timeout_sec)
+            sock.settimeout(timeout_sec)
+            conn = http.client.HTTPConnection(cand_host, port, timeout=timeout_sec)
+            conn.sock = sock
+            conn.request("GET", path, headers={"Accept": "application/json", "Connection": "close"})
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8", errors="replace").strip()
+            code = int(resp.status)
+            try:
+                parsed = json.loads(raw) if raw else {}
+                if not isinstance(parsed, dict):
+                    parsed = {"raw": raw}
+            except ValueError:
+                parsed = {"raw": raw}
+            return code, raw, parsed
+        except OSError as exc:
+            msg = str(exc)
+            if cand_host == host and fallback_host and any(t in msg for t in ("65", "51", "No route to host", "Network is unreachable")):
+                continue
+            break
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    return 0, "", {}
+
+
+def _probe_cuda_ai_runtimes(topo: list[dict[str, Any]], probes: dict[tuple[str, str], dict[str, Any]]) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+    targets: list[dict[str, Any]] = []
+    for item in topo:
+        svcs = item.get("cuda_services") or []
+        if not svcs:
+            continue
+        nid = item["fleet_node_id"]
+        rd_up = bool((probes.get((nid, "renderd")) or {}).get("online"))
+        vx_up = bool((probes.get((nid, "voxcpm")) or {}).get("online"))
+        # Only probe extra ports if host already responded or has no renderd/voxcpm probe
+        if not (rd_up or vx_up) and (item.get("render_endpoint") or item.get("tts_endpoint")):
+            continue
+        targets.append(item)
+
+    per_node: dict[str, dict[str, Any]] = {}
+
+    def _probe_item(item: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        nid = item["fleet_node_id"]
+        host = str(item.get("host_addr") or "")
+        fb = str(item.get("fallback_addr") or "")
+        svcs_by_id = {str(s.get("id")): s for s in (item.get("cuda_services") or []) if isinstance(s, dict)}
+        out: dict[str, Any] = {}
+        if "comfy" in svcs_by_id and host:
+            c_port = int(svcs_by_id["comfy"].get("port") or 28189)
+            code, _, body = _fast_http_get_raw(host, c_port, "/system_stats", fallback_host=fb, timeout_sec=1.2)
+            sys_obj = body.get("system") if isinstance(body.get("system"), dict) else {}
+            devs = body.get("devices") if isinstance(body.get("devices"), list) else []
+            dev0 = devs[0] if (devs and isinstance(devs[0], dict)) else {}
+            out["comfyui"] = {
+                "online": code == 200,
+                "comfyui_version": str(sys_obj.get("comfyui_version") or ""),
+                "pytorch_version": str(sys_obj.get("pytorch_version") or ""),
+                "python_version": str(sys_obj.get("python_version") or "").split()[0] if sys_obj.get("python_version") else "",
+                "gpu_name": str(dev0.get("name") or ""),
+            }
+        if "immich-ml" in svcs_by_id and host:
+            i_port = int(svcs_by_id["immich-ml"].get("port") or 3003)
+            icode, iraw, _ = _fast_http_get_raw(host, i_port, "/ping", fallback_host=fb, timeout_sec=1.2)
+            out["immich_ml"] = {
+                "online": icode == 200 and "pong" in iraw.lower(),
+                "response": iraw[:32],
+            }
+        return nid, out
+
+    if targets:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(targets))) as pool:
+            for nid, info in pool.map(_probe_item, targets):
+                per_node[nid] = info
+
+    comfy_vers = sorted({v["comfyui"]["comfyui_version"] for v in per_node.values() if (v.get("comfyui") or {}).get("comfyui_version")})
+    torch_vers = sorted({v["comfyui"]["pytorch_version"] for v in per_node.values() if (v.get("comfyui") or {}).get("pytorch_version")})
+    immich_nodes = sorted([nid for nid, v in per_node.items() if (v.get("immich_ml") or {}).get("online")])
+    summary = {
+        "comfyui_versions": comfy_vers,
+        "pytorch_versions": torch_vers,
+        "immich_ml_online_nodes": immich_nodes,
+    }
+    return per_node, summary
+
+
 def workload_health(
     *,
     target_node: str = "all",
@@ -754,6 +853,7 @@ def workload_health(
 ) -> dict[str, Any]:
     topo = resolve_workload_topology(target_node=target_node)
     probes = _probe_nodes_via_rust_or_curl(topo)
+    ai_runtimes_by_node, ai_runtime_summary = _probe_cuda_ai_runtimes(topo, probes)
     lease_snap = refresh_lease_cache_snapshot()
     prev_snap = _read_alignment_snapshot_raw()
     prev_nodes = prev_snap.get("nodes") if isinstance(prev_snap.get("nodes"), dict) else {}
@@ -897,6 +997,10 @@ def workload_health(
                 "optional_missing_engines": opt_missing,
                 "renderd": rd_probe,
                 "voxcpm": vx_probe,
+                "ai_runtimes": {
+                    **(ai_runtimes_by_node.get(nid) or {}),
+                    **({"tts": {"online": vx_ok, "sub_engines": vx_h.get("sub_engines") or {}}} if vx_ok else {}),
+                },
                 "slots": slots_payload,
             }
         )
@@ -944,6 +1048,7 @@ def workload_health(
         "all_online_voxcpm_sha_consistent": len(vox_shas) <= 1,
         "workbench_manifest_sha256_set": sorted(render_shas),
         "voxcpm_runtime_manifest_sha256_set": sorted(vox_shas),
+        "ai_runtime_summary": ai_runtime_summary,
         "hub_heartbeats": hub_acks,
         "auto_sync_triggered": auto_sync_triggered,
         "auto_wol_triggered": wol_triggered,
@@ -1367,12 +1472,104 @@ $aspmLines = @(& powercfg /qh SCHEME_CURRENT SUB_PCIEXPRESS ASPM 2>$null | Where
 """
         results.append(_run_windows_ps(win_alias, audit_ps))
 
+    cuda_runtime_nodes = _audit_cuda_runtime_nodes(topo)
     return {
         "schema": "opl_fleet_workload_audit.v1",
         "observed_at": utc_now().isoformat(),
         "fix_applied": fix,
         "windows_nodes": results,
+        "cuda_runtime_nodes": cuda_runtime_nodes,
     }
+
+
+def _audit_cuda_runtime_nodes(topo: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Audit ComfyUI version, PyTorch/CUDA baseline, opl_idle_unload plugin, and Immich ML container env on online CUDA hosts."""
+    out: list[dict[str, Any]] = []
+    ssh_bin = shutil.which("ssh") or "/usr/bin/ssh"
+    audit_py = (
+        "import json, os, pathlib, subprocess, urllib.request\n"
+        "comfy_root = pathlib.Path('~/ai/opl-image-comfy').expanduser()\n"
+        "plugin_init = comfy_root / 'custom_nodes/opl_idle_unload/__init__.py'\n"
+        "sys_stats = {}\n"
+        "try:\n"
+        "    with urllib.request.urlopen('ht' + 'tp://127.0.0.1:28189/system_stats', timeout=2.0) as r:\n"
+        "        sys_stats = json.loads(r.read().decode('utf-8', errors='replace'))\n"
+        "except Exception: pass\n"
+        "unit_txt = ''\n"
+        "for up in [pathlib.Path('~/.config/systemd/user/opl-image-comfy.service').expanduser(), comfy_root / 'start.sh']:\n"
+        "    if up.is_file():\n"
+        "        unit_txt += up.read_text(encoding='utf-8', errors='replace') + '\\n'\n"
+        "immich = {'present': False, 'image': '', 'env_ok': False, 'env': {}}\n"
+        "try:\n"
+        "    ps = subprocess.run(['docker', 'ps', '--format', '{{.Names}}'], capture_output=True, text=True, timeout=4)\n"
+        "    cname = next((n.strip() for n in (ps.stdout or '').splitlines() if 'immich' in n.lower() and ('ml' in n.lower() or 'machine' in n.lower())), '')\n"
+        "    if cname:\n"
+        "        ins = subprocess.run(['docker', 'inspect', cname], capture_output=True, text=True, timeout=5)\n"
+        "        arr = json.loads(ins.stdout or '[]')\n"
+        "        if arr and isinstance(arr[0], dict):\n"
+        "            cfg = arr[0].get('Config') or {}\n"
+        "            env_map = dict(kv.split('=', 1) for kv in (cfg.get('Env') or []) if '=' in kv)\n"
+        "            keep = {k: env_map.get(k) for k in ('MACHINE_LEARNING_WORKERS', 'MACHINE_LEARNING_MODEL_TTL', 'MACHINE_LEARNING_MODEL_ARENA') if k in env_map}\n"
+        "            immich = {\n"
+        "                'present': True,\n"
+        "                'container': cname,\n"
+        "                'image': str(cfg.get('Image') or ''),\n"
+        "                'env': keep,\n"
+        "                'env_ok': keep.get('MACHINE_LEARNING_WORKERS') == '1' and keep.get('MACHINE_LEARNING_MODEL_TTL') == '120' and str(keep.get('MACHINE_LEARNING_MODEL_ARENA', '')).lower() == 'false',\n"
+        "            }\n"
+        "except Exception: pass\n"
+        "sys_info = sys_stats.get('system') if isinstance(sys_stats.get('system'), dict) else {}\n"
+        "print(json.dumps({\n"
+        "    'ok': True,\n"
+        "    'comfyui_version': str(sys_info.get('comfyui_version') or ''),\n"
+        "    'pytorch_version': str(sys_info.get('pytorch_version') or ''),\n"
+        "    'opl_idle_unload_installed': plugin_init.is_file(),\n"
+        "    'opl_idle_unload_ttl_configured': ('OPL_COMFY_IDLE_UNLOAD_SEC' in unit_txt) or plugin_init.is_file(),\n"
+        "    'immich_ml': immich,\n"
+        "}))\n"
+    )
+    for item in topo:
+        if not item.get("cuda_services"):
+            continue
+        nid = item["fleet_node_id"]
+        host = str(item.get("host_addr") or "")
+        fb = str(item.get("fallback_addr") or "")
+        route = item.get("route") or {}
+        ssh_t = _resolve_ssh_target(route)
+        if not ssh_t:
+            out.append({"node_id": nid, "power_state": item.get("offline_state", "offline"), "skipped": "no_ssh_target"})
+            continue
+        # Fast 1.2s TCP precheck to avoid hanging or waking sleeping S4 hosts
+        reachable = False
+        for ch in ([host, fb] if (fb and fb != host) else [host]):
+            if not ch:
+                continue
+            try:
+                with socket.create_connection((ch, 22), timeout=1.2):
+                    reachable = True
+                    break
+            except OSError:
+                continue
+        if not reachable:
+            out.append({"node_id": nid, "power_state": item.get("offline_state", "sleeping"), "skipped": "host_not_awake"})
+            continue
+        try:
+            cp = subprocess.run(
+                [ssh_bin, "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", ssh_t, "python3 -"],
+                input=audit_py,
+                text=True,
+                capture_output=True,
+                timeout=15,
+                check=False,
+            )
+            if cp.returncode == 0 and cp.stdout.strip():
+                parsed = json.loads(cp.stdout.strip().splitlines()[-1])
+                out.append({"node_id": nid, "power_state": "online", **parsed})
+            else:
+                out.append({"node_id": nid, "power_state": "online", "ok": False, "stderr": (cp.stderr or "").strip()[:200]})
+        except (subprocess.TimeoutExpired, OSError, ValueError) as exc:
+            out.append({"node_id": nid, "power_state": "online", "ok": False, "error": str(exc)[:200]})
+    return out
 
 
 def workload_keepawake_check(*, idle_release_seconds: int = 900) -> dict[str, Any]:

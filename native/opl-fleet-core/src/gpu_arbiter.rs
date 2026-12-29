@@ -1575,6 +1575,27 @@ fn probe_single_node(spec: CudaNodeSpec, node_active_leases: Vec<Value>) -> Valu
             }
         };
 
+        let rt_ver = p
+            .sys_stats
+            .as_ref()
+            .and_then(|ss| ss.get("system"))
+            .and_then(|sys| sys.get("comfyui_version").and_then(|v| v.as_str()))
+            .map(|v| Value::String(v.to_string()))
+            .or_else(|| {
+                p.body
+                    .get("sub_engines")
+                    .and_then(|se| se.get("voice_engine"))
+                    .and_then(|v| v.as_str())
+                    .map(|v| Value::String(v.to_string()))
+            })
+            .or_else(|| {
+                p.body
+                    .get("version")
+                    .and_then(|v| v.as_str())
+                    .map(|v| Value::String(v.to_string()))
+            })
+            .unwrap_or(Value::Null);
+
         services_out.push(json!({
             "id": p.id,
             "port": p.port,
@@ -1588,6 +1609,7 @@ fn probe_single_node(spec: CudaNodeSpec, node_active_leases: Vec<Value>) -> Valu
             "idle_ttl_sec": if p.id == "immich-ml" { 120 } else { 180 },
             "idle_ttl_remaining_sec": idle_ttl_rem,
             "active_model": active_model,
+            "runtime_version": rt_ver,
             "version_drift": false,
             "eviction_policy": p.eviction_policy
         }));
@@ -2333,15 +2355,20 @@ fn acquire_capability_or_gpu(
                     .as_ref()
                     .and_then(|s| s.get("port").and_then(|v| v.as_u64()))
                     .unwrap_or(0) as u16;
+                let eff_host = live_node
+                    .get("host")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&spec.host);
                 let endpoint = svc_entry
                     .as_ref()
                     .and_then(|s| s.get("endpoint").and_then(|v| v.as_str()))
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| {
                         if port > 0 {
-                            format!("{HTTP_PROTO}{}:{port}", spec.host)
+                            format!("{HTTP_PROTO}{eff_host}:{port}")
                         } else {
-                            format!("{HTTP_PROTO}{}", spec.host)
+                            format!("{HTTP_PROTO}{eff_host}")
                         }
                     });
                 let gpu_name_str = live_node.get("gpu_name").and_then(|v| v.as_str());

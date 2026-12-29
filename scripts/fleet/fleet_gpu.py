@@ -801,12 +801,21 @@ def _invoke_unload_hook(spec: dict[str, Any], svc_spec: dict[str, Any]) -> tuple
     if htype == "http_post":
         raw_url = str(hook.get("url") or "")
         host = str(spec.get("host") or "")
+        fb_host = str(spec.get("fallback_host") or "")
         if not raw_url or not host:
             return False, "empty_unload_url"
         h, p, path = _parse_url_parts(raw_url, host, int(svc_spec.get("port") or 80))
         body = hook.get("body") if isinstance(hook.get("body"), dict) else None
         try:
-            code, _, _, _ = _http_call(h, p, "POST", path, body=body, connect_timeout_sec=1.2, io_timeout_sec=4.0)
+            try:
+                code, _, _, _ = _http_call(h, p, "POST", path, body=body, connect_timeout_sec=1.2, io_timeout_sec=4.0)
+            except OSError as exc:
+                msg = str(exc)
+                if fb_host and h == host and any(t in msg for t in ("65", "51", "No route to host", "Network is unreachable")):
+                    h = fb_host
+                    code, _, _, _ = _http_call(h, p, "POST", path, body=body, connect_timeout_sec=1.2, io_timeout_sec=4.0)
+                else:
+                    raise
             if 200 <= code < 300:
                 return True, None
             if code == 404 and path == "/api/free":
@@ -1234,7 +1243,8 @@ def _acquire_core(
 
                 svc_entry = next((s for s in (live_node.get("services") or []) if s.get("id") == service_id), None) or {}
                 port = int(svc_entry.get("port") or 0)
-                endpoint = str(svc_entry.get("endpoint") or (f"{_HTTP}{spec['host']}:{port}" if port > 0 else f"{_HTTP}{spec['host']}"))
+                eff_host = str(live_node.get("host") or spec["host"])
+                endpoint = str(svc_entry.get("endpoint") or (f"{_HTTP}{eff_host}:{port}" if port > 0 else f"{_HTTP}{eff_host}"))
                 gpu_name_str = live_node.get("gpu_name") if isinstance(live_node.get("gpu_name"), str) else None
                 try:
                     lease_rec = _commit_gpu_lease_record(
@@ -1267,7 +1277,7 @@ def _acquire_core(
                     "display_name": spec["display_name"],
                     "gpu_api": "cuda",
                     "gpu_name": gpu_name_str,
-                    "host": spec["host"],
+                    "host": eff_host,
                     "port": port,
                     "endpoint": endpoint,
                     "default_model_ref": default_model_ref,
