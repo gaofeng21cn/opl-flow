@@ -2,9 +2,9 @@
 
 Owner: `OPL Flow`
 Purpose: `fleet_gpu_vram_orchestration_ssot`
-Version: `v2`
+Version: `v2.1`
 State: `active_target_architecture_ssot`
-Machine boundary: 本文是跨仓库异构算力、GPU/VRAM 统一编排、能力与模型版本治理、Rust 热路径性能架构及双屏透视的唯一权威设计文档（SSOT）。文中明确区分**已落地基线（Track A / 现有组件）**与**待实施目标态（Phase 1 / Phase 2 / Phase 3）**。
+Machine boundary: 本文是跨仓库异构算力、GPU/VRAM 统一编排、能力与模型版本治理、Rust 热路径性能架构，以及双形态桌面台（Tailscale 菜单栏 + OrbStack 原生主窗）与移动端全景透视的唯一权威设计文档（SSOT）。文中明确区分**已落地基线（Track A / 现有组件）**与**待实施目标态（Phase 1 / Phase 2 / Phase 3）**。
 
 ## 1. 定位、四层异构算力网格与强制红线
 
@@ -213,17 +213,35 @@ opl-fleet run --prefer gpu [--tier auto|lan|hpc|colab] [--min-vram-gb N] -- <com
 
 ---
 
-## 4. 双屏直观可视化（单一事实源 → 两端各司其职）
+## 4. 双形态桌面台 + 移动端全景可视化（单一事实源 → 三层零重叠分工）
 
-不新建第三套监控站，所有展示端严格消费同一只读事实源——`opl-fleet gpu status` 与 `~/.local/state/opl-fleet/gpu_status_snapshot.json`：
+不新建独立 App 或第三套监控站，所有展示端严格消费同一只读事实源——`opl-fleet-core gpu status`、`<1 ms` 原子快照 `~/.local/state/opl-fleet/gpu_status_snapshot.json`、`nodes.json` / `capabilities.json` / `models.lock.json`、`opl-fleet model sync --check` 与 `opl-fleet-core runs`：
 
 - 统一快照字段：`observed_at`、`nodes[]`（含 `power_state`、`vram_used_mib`、`vram_total_mib`、`temp_c`、`active_leases[]`、`services[]`（`id`、`state: unloaded|warm_idle|busy`、`idle_ttl_remaining_sec`、`active_model`、`version_drift`））。
 
-| 展示端 | 定位与职责 | 关键呈现与允许操作 | 载体与改造成本 |
+| 展示端 | 形态与职责 | 关键呈现与允许操作 | 载体与约束 |
 | :--- | :--- | :--- | :--- |
-| **主桌面台 · `OPL Fleet Bridge`**（macOS 菜单栏 `.fleet`「多机舰队」Tab） | 高频本地观察与轻操作（0.2 秒抬手可见） | 直读 `gpu_status_snapshot.json` / `opl-fleet-core gpu status`（`<15 ms`，零 Python 启动）；每卡显示显存条、活跃租约归属与任务、驻留模型别名、空闲卸载倒计时；仅提供 2 个安全微操作：**「一键释放空闲显存」**（`opl-fleet gpu evict`）与 **「唤醒节点」**（`opl-fleet power wake`） | 扩展现有 `FleetBridgeStore.swift` / `FleetBridgeViews.swift` |
+| **Tailscale 形态 · 菜单栏 Popover** | `OPL Fleet Bridge.app` `.fleet`「多机舰队」Tab（0.2 秒抬眼速览） | 极简 3–5 行核心卡（`WS-4090` / `WS-3090` / `WS-M5` 显存条、活跃占用者/任务、`释放空闲显存` / `唤醒` 两个快捷按钮），顶部提供醒目 **「打开舰队控制台 ⌘O」** 入口 | 扩展现有 `FleetBridgeStore.swift` / `FleetBridgeViews.swift` |
+| **OrbStack 形态 · 独立原生 macOS 主窗口** | `OPL Fleet Bridge.app` 内置 `FleetConsoleWindowController` + SwiftUI `NavigationSplitView`（macOS 14+） | 完整呈现节点算力、实时负载、AI 服务、模型/运行时版本与租约任务流（详见下方 4 栏架构）；平时关窗隐藏回菜单栏，记忆窗口几何尺寸（`NSWindow.FrameAutosaveName`） | 复用现有已签名 + Sparkle 2 的 `OPL Fleet Bridge.app`（`BridgePanels`），**严禁另起第二个 `.app`、新增 TCC 身份或多余常驻守护进程** |
 | **移动端/外网全景 · `status.medopl.com/fleet`** | 外出手机查看家庭与科研集群全局负载 | 复用现有 45s 单点采集器 `opl-instance-gaofeng/operations/tools/status-private-telemetry/opl-fleet-status-telemetry.py`（**零新增常驻守护进程、零改云端鉴权、保持 AES-256-GCM 私有空间隔离**）；在 `WS-4090`/`WS-3090`/`WS-M5` 卡片附带只读活跃 AI 服务/租约胶囊，并可选附带 `https://hpc.fenggaolab.org/agent/status.json` 空闲卡摘要 | 扩展现有 Python 采集脚本 |
 | **氛围屏 · `OPL Fleet Cockpit`** | 客厅/桌面环境只读展示 | 保持只读氛围屏定位，消费现有遥测，**不重复堆叠控制按钮或调度策略** | 零架构变更 |
+
+### OrbStack 风格原生主窗口信息架构（4 栏导航）
+
+| 左侧导航（对标 OrbStack） | 展示内容与详情抽屉 | 可执行轻量操作 |
+| :--- | :--- | :--- |
+| **1. 算力节点（`Nodes` · `⌘1`）**<br><sub>对标 Machines</sub> | 按 **Tier 0 / 1 / 2 / 3** 分组列出全部注册节点（`WS-M5`、`WS-4090`、`WS-3090`、`WS-M4MAX`、`FengGao Lab HPC`、`Google Colab`）；列表显示电源态圆点（`online` / `sleeping` / `offline`）与迷你显存条；右侧详情展示芯片/显存硬件规格、实时 CPU/内存/GPU 利用率与温度、**按 AI 服务分段的显存归属条**、当前租约与倒计时 | 唤醒（WoL）、一键释放该卡空闲显存、强制新鲜刷新（`⌘R`）、复制 SSH / 打开终端 |
+| **2. AI 服务（`Services` · `⌘2`）**<br><sub>对标 Containers</sub> | 按逻辑能力别名组织（`image.anime_nsfw`、`image.realistic_nsfw`、`image.edit_nsfw`、`tts.zh`、`llm.rp_local`、`immich-ml`、`photo.restore`）；展示部署节点矩阵、实时状态胶囊（`unloaded` / `warm_idle · 倒计时` / `busy`）、当前租约归属与绑定端点 | 探活测试、礼貌卸载（**仅空闲时可点；忙中自动禁用并提示原因**） |
+| **3. 模型与版本（`Models & Versions` · `⌘3`）**<br><sub>对标 Images</sub> | 直读 `models.lock.json` + `opl-fleet model sync --check` + `workload health`：矩阵式展示「逻辑能力 → 锁定模型版本（如 `WAI v16 + DMD2` / `Chroma1-HD FP8`）→ 运行时版本（ComfyUI / PyTorch / `opl_idle_unload` / Immich ML）→ 各节点对齐态（已对齐 / 漂移 / 可清理旧版）→ 上游新版本角标」 | 同步缺失节点、一键清理废弃权重（二次确认）、检查上游更新（内联进度 + 日志抽屉） |
+| **4. 租约与任务流（`Activity & Leases` · `⌘4`）**<br><sub>对标 Logs/Stats</sub> | 顶部为**实时活跃租约表**（节点、占用方/任务、能力、优先级、已占时长、剩余 TTL、互斥标签）；下方为**最近调度流水**（直读 `opl-fleet-core runs`，标明热模命中 vs 协作驱逐、目标卡、调度耗时 ms、终态，支持 `.searchable` 按节点/状态/关键词检索） | 排查卡显存、安全手动归还过期/孤儿租约 |
+
+### 产品级界面成熟度验收红线（macOS Apple HIG / OrbStack 标准）
+
+1. **原生视觉克制**：macOS 14+ 原生 `NavigationSplitView` + 侧栏标准半透明材质（vibrancy / `.ultraThinMaterial`）、清晰字阶与呼吸留白、统一 SF Symbols，严禁廉价粗边框、霓虹渐变或拥挤表格；所有数值（显存、温度、百分比、ms、倒计时）强制 `.monospacedDigit()` 防跳动；完整适配 Light / Dark Mode 与 High Contrast。
+2. **六态完整闭环**：`在线运行`、`S4 休眠（含预计唤醒耗时说明）`、`离线不可达`、`未配置或快照过期（显式标出 last_observed_at）`、`异步执行中（内联进度与防重入禁用）`、`可恢复错误（人话原因 + 重试/修复建议）`——严禁裸吐 JSON 栈或空白死页。
+3. **毫秒级零阻塞交互（`SE-R2` / `SE-R4`）**：`@MainActor` 严禁同步 `Process.waitUntilExit` 或同步网络 I/O；默认直读 `gpu_status_snapshot.json`（`<15 ms`）并异步刷新，窗口关闭或最小化时自动暂停高频刷新计时器。
+4. **完整键鼠与零抢焦**：支持 `⌘O`（打开控制台）、`⌘1`–`⌘4`（切换四栏）、`⌘R`（强制新鲜探活）、`⌘F`（搜索过滤）、`⌘W`（隐藏回菜单栏）；仅在用户主动点击/触发快捷键时前置窗口，后台刷新绝不抢焦点。
+5. **开源仓零隐私泄露**：`app/opl-fleet-bridge` 源码、SwiftUI Preview 与单测 Fixture 严禁写死私人主机名、LAN/Tailnet IP 或本机绝对路径，所有真实节点与服务均从运行态快照动态驱动。
 
 ---
 
@@ -281,7 +299,7 @@ opl-fleet run --prefer gpu [--tier auto|lan|hpc|colab] [--min-vram-gb N] -- <com
 
 | 顺序 | 仓库 | 具体改造范围 | 验收标准 |
 | :--- | :--- | :--- | :--- |
-| **P2-1** | `app/opl-fleet-bridge` | 在 `FleetBridgeStore.swift` / `FleetBridgeViews.swift` 的 `.fleet`「多机舰队」Tab 接入 `gpu_status_snapshot.json` / `opl-fleet-core gpu status`，展示显存条、活跃租约/模型、空闲卸载倒计时，并接入「一键释放空闲显存」与「唤醒节点」微操作 | 菜单栏毫秒级刷新，Swift 构建与单测全绿 |
+| **P2-1** | `app/opl-fleet-bridge` | 交付双形态 UI：① 精简 Tailscale 风格菜单栏 `.fleet` Popover（显存条、活跃占用、`释放空闲显存`/`唤醒` 快捷按钮 + 顶部 **「打开舰队控制台 ⌘O」**）；② 新增 OrbStack 风格 4 栏原生 macOS 主窗口（`FleetConsoleWindowController.swift` + SwiftUI `NavigationSplitView` + `Nodes`/`Services`/`Models & Versions`/`Activity & Leases` 视图 + 异步 Store，零另起 `.app`、零阻塞 `@MainActor`、零隐私泄露），严格达成 §4 产品级成熟度红线 | Light/Dark 双主题 4 栏实机截图核验无缺陷，Swift 构建、XCTest 与 `npm test` 全绿 |
 | **P2-2** | `opl-instance-gaofeng` | 在 `operations/tools/status-private-telemetry/opl-fleet-status-telemetry.py` 附带只读 GPU 服务/租约胶囊与可选 `hpc.fenggaolab.org/agent/status.json` 空闲卡摘要，补齐 `test_opl_fleet_status_telemetry.py` | 零新增守护进程，`status.medopl.com/fleet` 加密私有空间可见谁在用卡 |
 | **P2-3** | `opl-flow` | 落地 `opl-fleet model sync [--check|--apply|--prune-deprecated]`（局域网/NAS 优先分发 + 字节/SHA-256 原子核验）、`opl-fleet model check-updates` 周常只读雷达，并扩展 `workload audit/health` 覆盖 ComfyUI / Immich 基线 | 改一行清单即可无重复下载完成全舰队模型对齐并清理旧版 |
 
