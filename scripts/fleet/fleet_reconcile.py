@@ -1447,7 +1447,12 @@ def reconcile(*, report: bool, install_required: bool) -> dict[str, Any]:
         control_revision=control_revision,
         runner_revision=runner_revision,
     )
-    if workflow["state"] not in {"CURRENT", "UNCONFIGURED", "SKIPPED"}:
+    if workflow["state"] == "PROJECTION_REQUIRED" and workflow.get("role") == "flagship":
+        notes.append(
+            "workflow projection advisory: flagship AGENTS.md updated "
+            "(run `opl-fleet workflow record-projection` when ready)"
+        )
+    elif workflow["state"] not in {"CURRENT", "UNCONFIGURED", "SKIPPED"}:
         receipt["drift"].append(f"workflow.{workflow['state'].lower()}")
         receipt["state"] = "UPDATE_REQUIRED"
     try:
