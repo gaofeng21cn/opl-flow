@@ -438,3 +438,76 @@ class FleetWorkloadTests(unittest.TestCase):
                 )
             self.assertIn("worker_sub_engines.json", " ".join(cmds_ok[-1]))
             self.assertFalse(any("worker_sub_engines.json" in " ".join(c) for c in cmds_ok[:-1]))
+
+    def test_cuda_ai_runtime_probing_in_workload_health_and_audit(self) -> None:
+        if str(REPO_ROOT / "scripts") not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT / "scripts"))
+        from fleet import fleet_workload as fw
+
+        class _AiRuntimeHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                if self.path == "/system_stats":
+                    body = json.dumps({
+                        "system": {
+                            "comfyui_version": "0.52.1",
+                            "pytorch_version": "2.6.0+cu126",
+                            "python_version": "3.12.8 (main)",
+                        },
+                        "devices": [{"name": "Synthetic RTX 24GB"}],
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path == "/ping":
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"pong")
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _AiRuntimeHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            topo = [
+                {
+                    "fleet_node_id": "gpu-node-a",
+                    "host_addr": "127.0.0.1",
+                    "fallback_addr": "",
+                    "render_endpoint": "",
+                    "tts_endpoint": "",
+                    "offline_state": "sleeping",
+                    "route": {"lan_host": "192.0.2.99"},
+                    "cuda_services": [
+                        {"id": "comfy", "port": port},
+                        {"id": "immich-ml", "port": port},
+                    ],
+                }
+            ]
+            per_node, summary = fw._probe_cuda_ai_runtimes(topo, {})
+            self.assertEqual(summary["comfyui_versions"], ["0.52.1"])
+            self.assertEqual(summary["pytorch_versions"], ["2.6.0+cu126"])
+            self.assertEqual(summary["immich_ml_online_nodes"], ["gpu-node-a"])
+            self.assertTrue(per_node["gpu-node-a"]["comfyui"]["online"])
+            self.assertTrue(per_node["gpu-node-a"]["immich_ml"]["online"])
+
+            # Sleeping / unreachable SSH host in _audit_cuda_runtime_nodes skips fast without blocking
+            topo_sleep = [{**topo[0], "host_addr": "192.0.2.99", "route": {"lan_ssh": "gpu-node-a-lan"}}]
+            from unittest import mock
+
+            with mock.patch.object(fw.socket, "create_connection", side_effect=OSError("timed out")):
+                aud = fw._audit_cuda_runtime_nodes(topo_sleep)
+            self.assertEqual(aud[0]["node_id"], "gpu-node-a")
+            self.assertEqual(aud[0]["power_state"], "sleeping")
+            self.assertEqual(aud[0]["skipped"], "host_not_awake")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+

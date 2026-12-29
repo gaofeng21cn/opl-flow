@@ -1281,6 +1281,34 @@ def _cmd_model_evict(
     return _ns(ctx, "model", model_action="evict")
 
 
+@model_app.command("sync", help="audit or synchronize declarative models.lock.json weights across Fleet nodes (LAN peer & NAS first)")
+def _cmd_model_sync(
+    ctx: typer.Context,
+    check: Annotated[bool, typer.Option("--check", help="read-only drift and legacy weight audit (default)")] = False,
+    apply: Annotated[bool, typer.Option("--apply", help="synchronize missing or drifted weights via NAS / LAN peer / upstream")] = False,
+    prune_deprecated: Annotated[bool, typer.Option("--prune-deprecated", help="remove deprecated_files once superseding weights are aligned")] = False,
+    verify_sha256: Annotated[bool, typer.Option("--verify-sha256", help="verify full SHA-256 digests on large files during check")] = False,
+    node: str = "all",
+    model: str | None = None,
+    nas_root: Path | None = None,
+    lock_file: Path | None = None,
+    force: Annotated[bool, typer.Option("--force", help="allow pruning deprecated weights even if superseding model is not yet aligned")] = False,
+    timeout_seconds: int = 1800,
+) -> argparse.Namespace:
+    return _ns(ctx, "model", model_action="sync")
+
+
+@model_app.command("check-updates", help="read-only weekly upstream AI model revision radar (never auto-upgrades weights)")
+def _cmd_model_check_updates(
+    ctx: typer.Context,
+    model: str | None = None,
+    lock_file: Path | None = None,
+    offline: Annotated[bool, typer.Option("--offline", help="skip network upstream probes and emit local lock summary")] = False,
+    timeout_sec: float = 4.0,
+) -> argparse.Namespace:
+    return _ns(ctx, "model", model_action="check-updates")
+
+
 WorkloadServiceChoice = Literal["all", "renderd", "voxcpm", "wsl2-baseline"]
 
 
@@ -1581,7 +1609,7 @@ def _main_in_context(args: argparse.Namespace) -> int:
         return 0
     if args.action == "matrix":
         return fleet_matrix_command(args)
-    if args.action == "model":
+    if args.action == "model" and args.model_action in {"ensure", "evict", "status"}:
         if args.model_action == "ensure":
             result = fleet_model_cache.ensure_model(
                 args.model, args.source, cache_root=args.cache_root, max_gb=args.max_gb,
@@ -1592,6 +1620,31 @@ def _main_in_context(args: argparse.Namespace) -> int:
         else:
             result = fleet_model_cache.model_status(cache_root=args.cache_root)
         print(json.dumps(result, indent=2, sort_keys=True))
+        return 0
+    if args.action == "model" and args.model_action in {"sync", "check-updates"}:
+        if getattr(args, "lock_file", None) is None:
+            configure_instance(args.instance)
+        if args.model_action == "sync":
+            result = fleet_model_cache.model_sync(
+                check=bool(getattr(args, "check", False) or (not getattr(args, "apply", False) and not getattr(args, "prune_deprecated", False))),
+                apply=bool(getattr(args, "apply", False)),
+                prune_deprecated=bool(getattr(args, "prune_deprecated", False)),
+                verify_sha256=bool(getattr(args, "verify_sha256", False)),
+                target_node=str(getattr(args, "node", "all") or "all"),
+                target_model=getattr(args, "model", None),
+                nas_root=getattr(args, "nas_root", None),
+                lock_file=getattr(args, "lock_file", None),
+                force=bool(getattr(args, "force", False)),
+                timeout_seconds=int(getattr(args, "timeout_seconds", 1800)),
+            )
+        else:
+            result = fleet_model_cache.model_check_updates(
+                target_model=getattr(args, "model", None),
+                lock_file=getattr(args, "lock_file", None),
+                offline=bool(getattr(args, "offline", False)),
+                timeout_sec=float(getattr(args, "timeout_sec", 4.0)),
+            )
+        print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
         return 0
     local_dispatch = (
         args.action == "dispatch"

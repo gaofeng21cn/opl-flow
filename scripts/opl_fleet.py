@@ -173,7 +173,9 @@ from fleet.fleet_lease import (
 )
 
 from fleet.fleet_model_cache import (
+    MODEL_SYNC_SCHEMA, MODEL_UPDATES_SCHEMA,
     default_cache_root, validate_model_id, ensure_model, model_status, evict_models,
+    load_models_lock, model_sync, model_check_updates,
 )
 
 from fleet.fleet_runner import (
