@@ -62,6 +62,7 @@ CORE_TEST_MODULES = (
     "tests/test_opl_ledger.py",
     "tests/test_execution_boundaries.py",
     "tests/test_fleet_boundaries.py",
+    "tests/test_fleet_model_cache.py",
     "tests/test_fleet_inventory.py",
     "tests/test_fleet_telemetry_protocol.py",
     "tests/test_github_ssot_patrol.py",
