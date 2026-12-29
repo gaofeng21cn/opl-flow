@@ -27,6 +27,7 @@ try:
     import resource as _resource_mod
 except ImportError:
     _resource_mod = None  # type: ignore[assignment]
+from . import fleet_burst_adapters
 from . import fleet_common
 from . import fleet_telemetry
 from .fleet_common import EXECUTION_REQUIREMENTS_SCHEMA, FleetError, GPU_APIS, LEASE_PHASES, LEASE_WORKLOAD_CLASSES, MAX_EXECUTION_OUTPUT_BYTES, MAX_EXECUTION_REQUIREMENTS_BYTES, MAX_NODE_SLOTS, PREEMPTIBLE_WORKLOAD_CLASSES, REMOTE_EXECUTION_TIMEOUT_SECONDS, REMOTE_EXECUTOR, dispatch_adapter, normalize_node_id, parse_requirements, parse_utc, run, utc_now
@@ -1249,6 +1250,45 @@ def _record_fleet_run_history(
     return record
 
 
+def _finalize_burst_tier_run(
+    result: dict[str, Any],
+    *,
+    state_root: Path | None,
+    run_id: str,
+    argv: list[str],
+    cwd: str | None,
+    required_set: set[str],
+    prefer_set: set[str],
+    auto_prefer_applied: bool,
+    run_started_at: str,
+    dry_run: bool,
+) -> dict[str, Any]:
+    if not dry_run and result.get("status") != "unavailable":
+        exec_res = result.get("execution") if isinstance(result.get("execution"), dict) else None
+        _record_fleet_run_history(
+            state_root=state_root,
+            run_id=run_id,
+            dispatch_id=None,
+            status=str(result.get("status") or "unknown"),
+            executed_on=result.get("executed_on"),
+            fallback=bool(result.get("fallback", False)),
+            argv=argv,
+            cwd=cwd,
+            requires=required_set,
+            prefer=prefer_set,
+            auto_prefer_applied=auto_prefer_applied,
+            score=None,
+            started_at=str((exec_res or {}).get("started_at") or run_started_at),
+            finished_at=str((exec_res or {}).get("finished_at") or utc_now().astimezone(dt.timezone.utc).isoformat()),
+            exit_code=(exec_res or {}).get("exit_code"),
+            timed_out=bool((exec_res or {}).get("timed_out", False)),
+            skipped=list(result.get("skipped") or []),
+            route_channel=str(result.get("route_channel") or result.get("tier") or "burst"),
+            exec_result=exec_res,
+        )
+    return result
+
+
 def fleet_run_pool(
     *,
     argv: list[str],
@@ -1257,6 +1297,8 @@ def fleet_run_pool(
     min_memory_gb: int = 0,
     gpu_api: str = "any",
     min_gpu_memory_gb: int = 0,
+    min_vram_gb: int | None = None,
+    tier: str = "auto",
     gpu_model: str | None = None,
     node_id: str | None = None,
     cwd: str | None = None,
@@ -1264,16 +1306,25 @@ def fleet_run_pool(
     slots: int | None = None,
     exclusive_node: bool | None = None,
     exclusive_tags: Any = None,
+    artifact_path: str | None = None,
+    artifact_destination: Path | None = None,
     allow_wake: bool = False,
     allow_interactive: bool = False,
     fallback_local: bool = False,
     dry_run: bool = False,
     state_root: Path | None = None,
+    burst_env: dict[str, str] | None = None,
+    hpc_precheck_fn: Any | None = None,
+    burst_exec_fn: Any | None = None,
 ) -> dict[str, Any]:
     if not argv or any(not isinstance(item, str) or not item for item in argv):
         raise FleetError("run argv must be a non-empty list of strings")
-    if gpu_api not in GPU_APIS or min_memory_gb < 0 or min_gpu_memory_gb < 0:
+    if tier not in fleet_burst_adapters.BURST_TIERS:
+        raise FleetError(f"run tier must be one of {fleet_burst_adapters.BURST_TIERS}")
+    explicit_min_vram = 0 if min_vram_gb is None else int(min_vram_gb)
+    if gpu_api not in GPU_APIS or min_memory_gb < 0 or min_gpu_memory_gb < 0 or explicit_min_vram < 0:
         raise FleetError("run requirements are invalid")
+    effective_min_gpu_gb = max(int(min_gpu_memory_gb), explicit_min_vram)
     if not 1 <= timeout_seconds <= REMOTE_EXECUTION_TIMEOUT_SECONDS:
         raise FleetError("run timeout is invalid")
     slotted_explicit = (
@@ -1292,7 +1343,7 @@ def fleet_run_pool(
     required_set = parse_requirements(requires)
     if gpu_api != "any":
         required_set.update({gpu_api, "gpu"})
-    elif min_gpu_memory_gb or gpu_model:
+    elif effective_min_gpu_gb or gpu_model:
         required_set.add("gpu")
     explicit_prefer = parse_requirements(prefer)
     auto_prefer = (
@@ -1303,8 +1354,168 @@ def fleet_run_pool(
     prefer_set = explicit_prefer or auto_prefer
     auto_prefer_applied = bool(not explicit_prefer and auto_prefer)
 
+    manifest_doc = manifest()
+    routes_doc = read_routes()
+    burst_cfg = fleet_burst_adapters.resolve_burst_tier_config(
+        manifest_data=manifest_doc,
+        routes_data=routes_doc,
+        env=burst_env,
+    )
+
+    def _try_hpc(current_skipped: list[str]) -> dict[str, Any]:
+        res = fleet_burst_adapters.run_hpc_slurm_batch(
+            run_id=run_id,
+            argv=argv,
+            min_vram_gb=effective_min_gpu_gb,
+            timeout_seconds=timeout_seconds,
+            artifact_path=artifact_path,
+            artifact_destination=artifact_destination,
+            dry_run=dry_run,
+            hpc_config=burst_cfg["hpc"],
+            skipped=current_skipped,
+            precheck_fn=hpc_precheck_fn,
+            exec_fn=burst_exec_fn,
+        )
+        return _finalize_burst_tier_run(
+            res,
+            state_root=state_root,
+            run_id=run_id,
+            argv=argv,
+            cwd=cwd,
+            required_set=required_set,
+            prefer_set=prefer_set,
+            auto_prefer_applied=auto_prefer_applied,
+            run_started_at=run_started_at,
+            dry_run=dry_run,
+        )
+
+    def _try_colab(current_skipped: list[str]) -> dict[str, Any]:
+        res = fleet_burst_adapters.run_colab_ephemeral_burst(
+            run_id=run_id,
+            argv=argv,
+            min_vram_gb=effective_min_gpu_gb,
+            gpu_model=gpu_model,
+            cwd=cwd,
+            timeout_seconds=timeout_seconds,
+            artifact_path=artifact_path,
+            artifact_destination=artifact_destination,
+            dry_run=dry_run,
+            colab_config=burst_cfg["colab"],
+            skipped=current_skipped,
+            exec_fn=burst_exec_fn,
+        )
+        return _finalize_burst_tier_run(
+            res,
+            state_root=state_root,
+            run_id=run_id,
+            argv=argv,
+            cwd=cwd,
+            required_set=required_set,
+            prefer_set=prefer_set,
+            auto_prefer_applied=auto_prefer_applied,
+            run_started_at=run_started_at,
+            dry_run=dry_run,
+        )
+
+    if tier == "hpc":
+        hpc_res = _try_hpc([])
+        if not dry_run and hpc_res.get("status") == "unavailable":
+            _record_fleet_run_history(
+                state_root=state_root,
+                run_id=run_id,
+                dispatch_id=None,
+                status="unavailable",
+                executed_on=None,
+                fallback=False,
+                argv=argv,
+                cwd=cwd,
+                requires=required_set,
+                prefer=prefer_set,
+                auto_prefer_applied=auto_prefer_applied,
+                score=None,
+                started_at=run_started_at,
+                finished_at=utc_now().astimezone(dt.timezone.utc).isoformat(),
+                exit_code=None,
+                timed_out=False,
+                skipped=list(hpc_res.get("skipped") or []),
+                route_channel="hpc_slurm",
+            )
+        return hpc_res
+
+    if tier == "colab":
+        colab_res = _try_colab([])
+        if not dry_run and colab_res.get("status") == "unavailable":
+            _record_fleet_run_history(
+                state_root=state_root,
+                run_id=run_id,
+                dispatch_id=None,
+                status="unavailable",
+                executed_on=None,
+                fallback=False,
+                argv=argv,
+                cwd=cwd,
+                requires=required_set,
+                prefer=prefer_set,
+                auto_prefer_applied=auto_prefer_applied,
+                score=None,
+                started_at=run_started_at,
+                finished_at=utc_now().astimezone(dt.timezone.utc).isoformat(),
+                exit_code=None,
+                timed_out=False,
+                skipped=list(colab_res.get("skipped") or []),
+                route_channel="colab_burst",
+            )
+        return colab_res
+
+    if (
+        tier == "auto"
+        and explicit_min_vram > fleet_burst_adapters.LAN_CUDA_VRAM_CEILING_GB
+        and gpu_api != "metal"
+        and not node_id
+    ):
+        overflow_skipped = [
+            f"tier1-lan:vram-ceiling-{fleet_burst_adapters.LAN_CUDA_VRAM_CEILING_GB}gb<{explicit_min_vram}gb"
+        ]
+        hpc_res = _try_hpc(overflow_skipped)
+        if hpc_res.get("status") != "unavailable":
+            return hpc_res
+        colab_res = _try_colab(list(hpc_res.get("skipped") or overflow_skipped))
+        if colab_res.get("status") != "unavailable":
+            return colab_res
+        if not dry_run:
+            _record_fleet_run_history(
+                state_root=state_root,
+                run_id=run_id,
+                dispatch_id=None,
+                status="unavailable",
+                executed_on=None,
+                fallback=False,
+                argv=argv,
+                cwd=cwd,
+                requires=required_set,
+                prefer=prefer_set,
+                auto_prefer_applied=auto_prefer_applied,
+                score=None,
+                started_at=run_started_at,
+                finished_at=utc_now().astimezone(dt.timezone.utc).isoformat(),
+                exit_code=None,
+                timed_out=False,
+                skipped=list(colab_res.get("skipped") or []),
+            )
+        return colab_res
+
+    min_gpu_memory_gb = effective_min_gpu_gb
+    tier1_gpu_api = (
+        "cuda"
+        if (min_vram_gb is not None and explicit_min_vram > 0 and gpu_api == "any" and not fallback_local)
+        else gpu_api
+    )
+    tier1_required = set(required_set)
+    if tier1_gpu_api == "cuda":
+        tier1_required.update({"cuda", "gpu"})
+
     catalog = remote_asset_catalog()
-    route_map = read_routes()["routes"]
+    route_map = routes_doc["routes"]
     if getattr(active_lease_map, "__code__", None) is _ACTIVE_LEASE_MAP_CODE:
         grouped_leases = active_node_leases(state_root=state_root)
         leased_node_ids = set(grouped_leases.keys())
@@ -1313,13 +1524,13 @@ def fleet_run_pool(
         leases = active_lease_map(state_root=state_root)
         leased_node_ids = set(leases.keys())
         select_lease_kwargs = {"leases": leases}
-    max_age = int((manifest().get("inventory") or {}).get("max_age_hours", 36))
+    max_age = int((manifest_doc.get("inventory") or {}).get("max_age_hours", 36))
     candidates = select_nodes(
         catalog,
-        required=required_set,
+        required=tier1_required,
         min_memory_gb=min_memory_gb,
         max_age_hours=max_age,
-        gpu_api=gpu_api,
+        gpu_api=tier1_gpu_api,
         min_gpu_memory_gb=min_gpu_memory_gb,
         gpu_model=gpu_model,
         requested_slots=requested_slots,
@@ -1348,9 +1559,9 @@ def fleet_run_pool(
             doctor = doctor_result(cid, catalog=catalog, routes=route_map, state_root=state_root)
             ok, reason = _doctor_matches_run_requirements(
                 doctor,
-                required=required_set,
+                required=tier1_required,
                 min_memory_gb=min_memory_gb,
-                gpu_api=gpu_api,
+                gpu_api=tier1_gpu_api,
                 min_gpu_memory_gb=min_gpu_memory_gb,
                 gpu_model=gpu_model,
                 allow_interactive=allow_interactive,
@@ -1440,9 +1651,9 @@ def fleet_run_pool(
         doctor = doctor_result(cid, catalog=catalog, routes=route_map, state_root=state_root)
         ok, reason = _doctor_matches_run_requirements(
             doctor,
-            required=required_set,
+            required=tier1_required,
             min_memory_gb=min_memory_gb,
-            gpu_api=gpu_api,
+            gpu_api=tier1_gpu_api,
             min_gpu_memory_gb=min_gpu_memory_gb,
             gpu_model=gpu_model,
             allow_interactive=allow_interactive,
@@ -1469,9 +1680,9 @@ def fleet_run_pool(
         owner_run = run_id
         admission = build_admission_receipt(
             doctor,
-            required=required_set,
+            required=tier1_required,
             min_memory_gb=min_memory_gb,
-            gpu_api=gpu_api,
+            gpu_api=tier1_gpu_api,
             min_gpu_memory_gb=min_gpu_memory_gb,
             gpu_model=gpu_model,
         )
@@ -1605,6 +1816,16 @@ def fleet_run_pool(
             "execution": res,
             "skipped": skipped,
         }
+
+    gpu_requested = bool("gpu" in required_set or "gpu" in prefer_set or effective_min_gpu_gb > 0)
+    if tier == "auto" and gpu_requested and not fallback_local and not node_id:
+        hpc_res = _try_hpc(skipped)
+        if hpc_res.get("status") != "unavailable":
+            return hpc_res
+        colab_res = _try_colab(list(hpc_res.get("skipped") or skipped))
+        if colab_res.get("status") != "unavailable":
+            return colab_res
+        skipped = list(colab_res.get("skipped") or skipped)
 
     if dry_run and fallback_local:
         return {

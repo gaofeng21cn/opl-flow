@@ -206,6 +206,12 @@ from fleet.fleet_discover import (
     DISCOVERY_SCHEMA, discover_fleet_topology, sync_discovered_routes, approve_discovered_candidate,
 )
 
+from fleet.fleet_burst_adapters import (
+    BURST_TIERS, COLAB_GPU_CHOICES, LAN_CUDA_VRAM_CEILING_GB,
+    resolve_burst_tier_config, select_hpc_slurm_partition, select_colab_gpu_type,
+    run_hpc_slurm_batch, run_colab_ephemeral_burst,
+)
+
 from fleet.fleet_gpu import (
     GPU_STATUS_SCHEMA, GPU_EVICT_SCHEMA, CAP_LEASE_SCHEMA, CAP_STATUS_SCHEMA,
     gpu_status, gpu_evict, gpu_acquire, gpu_renew, gpu_release,
