@@ -344,7 +344,14 @@ def discover_cuda_nodes() -> list[dict[str, Any]]:
         services = list(explicit_svcs) if explicit_svcs else default_cuda_services()
         route = routes.get(nid) if isinstance(routes.get(nid), dict) else {}
         is_local = bool(route.get("local") is True)
-        host = "127.0.0.1" if is_local else str(route.get("lan_host") or route.get("tailscale_host") or "").strip()
+        lan_h = str(route.get("lan_host") or "").strip()
+        ts_h = str(route.get("tailscale_host") or "").strip()
+        if is_local:
+            host, fallback_host = "127.0.0.1", ""
+        elif lan_h:
+            host, fallback_host = lan_h, (ts_h if ts_h and ts_h != lan_h else "")
+        else:
+            host, fallback_host = ts_h, "" 
         ssh_target = str(route.get("lan_ssh") or route.get("ssh") or "").strip()
         wakeable = isinstance(route.get("power_control"), dict)
         sched = policy.get("scheduling") if isinstance(policy.get("scheduling"), dict) else {}
@@ -361,6 +368,7 @@ def discover_cuda_nodes() -> list[dict[str, Any]]:
                 "offline_state": offline_state,
                 "is_windows_or_wsl": ("windows" in labels or "wsl" in labels),
                 "host": host,
+                "fallback_host": fallback_host,
                 "ssh_target": ssh_target,
                 "wakeable": wakeable,
                 "services": services,
@@ -442,6 +450,8 @@ def _probe_single_node(spec: dict[str, Any], node_active_leases: list[dict[str, 
         }
 
     sibling_awake = threading.Event()
+    used_fallback = threading.Event()
+    fb_host = str(spec.get("fallback_host") or "")
     services_spec = list(spec.get("services") or [])
 
     def _probe_svc(svc_val: dict[str, Any]) -> dict[str, Any]:
@@ -471,15 +481,33 @@ def _probe_single_node(spec: dict[str, Any], node_active_leases: list[dict[str, 
         if p <= 0:
             return out
         try:
-            code, raw_txt, parsed, ms = _http_call(
-                h,
-                p,
-                "GET",
-                path,
-                connect_timeout_sec=S4_PRECHECK_TIMEOUT_SEC,
-                io_timeout_sec=1.5,
-                sibling_awake=sibling_awake,
-            )
+            try:
+                code, raw_txt, parsed, ms = _http_call(
+                    h,
+                    p,
+                    "GET",
+                    path,
+                    connect_timeout_sec=S4_PRECHECK_TIMEOUT_SEC,
+                    io_timeout_sec=1.5,
+                    sibling_awake=sibling_awake,
+                )
+            except OSError as exc:
+                msg = str(exc)
+                if fb_host and h == host and any(t in msg for t in ("65", "51", "No route to host", "Network is unreachable")):
+                    h = fb_host
+                    out["endpoint"] = f"{_HTTP}{h}:{p}"
+                    code, raw_txt, parsed, ms = _http_call(
+                        h,
+                        p,
+                        "GET",
+                        path,
+                        connect_timeout_sec=S4_PRECHECK_TIMEOUT_SEC,
+                        io_timeout_sec=1.5,
+                        sibling_awake=sibling_awake,
+                    )
+                    used_fallback.set()
+                else:
+                    raise
             out["http_status"] = code
             out["online"] = 200 <= code < 300
             out["raw_text"] = raw_txt
@@ -665,6 +693,10 @@ def _probe_single_node(spec: dict[str, Any], node_active_leases: list[dict[str, 
         vram_used_mib = comfy_torch_mib + tts_vram_mib + rp_llm_vram_mib
     vram_free_mib = max(0, vram_total_mib - vram_used_mib)
 
+    eff_host = fb_host if (used_fallback.is_set() and fb_host) else host
+    for s in services_out:
+        if int(s.get("port") or 0) > 0:
+            s["endpoint"] = f"{_HTTP}{eff_host}:{s['port']}"
     return {
         "node_id": spec["node_id"],
         "logical_node_id": spec["logical_node_id"],
@@ -673,7 +705,7 @@ def _probe_single_node(spec: dict[str, Any], node_active_leases: list[dict[str, 
         "gpu_api": "cuda",
         "gpu_name": gpu_name,
         "priority": spec["priority"],
-        "host": host,
+        "host": eff_host,
         "wakeable": spec["wakeable"],
         "power_state": "online",
         "vram_used_mib": vram_used_mib,
