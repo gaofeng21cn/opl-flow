@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from copy import deepcopy
+from collections.abc import Iterator
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -13,7 +14,6 @@ import tempfile
 from typing import Any
 
 from . import fleet_common
-from .fleet_attempts import finish_attempt, get_attempt, record_attempt_start
 from .fleet_common import FleetError, atomic_json, parse_utc, read_json, utc_now
 from .fleet_control import control_commit, node_registry
 from .fleet_dispatch import (
@@ -22,8 +22,14 @@ from .fleet_dispatch import (
     read_execution_requirements,
     validate_execution_argv,
 )
-from .fleet_lease import acquire_lease_record, public_lease, read_lease_store, release_lease_record
-from .fleet_queue import plan_queue
+from .fleet_lease import (
+    acquire_lease_record,
+    active_node_leases,
+    check_slot_admission,
+    public_lease,
+    read_lease_store,
+    release_lease_record,
+)
 from .fleet_reconcile import remote_asset_catalog
 from .fleet_runner import (
     assert_lease_admission,
@@ -36,18 +42,78 @@ from .fleet_runner import (
 )
 
 try:
-    from .. import opl_events, opl_execution
+    from .. import opl_events, opl_execution, opl_state_store
 except ImportError:  # Direct script execution.
-    import opl_events, opl_execution
+    import opl_events, opl_execution, opl_state_store
 
 
 CONTEXT_SCHEMA = "opl_context_restoration.v1"
 LAUNCH_ENVELOPE_SCHEMA = "opl_codex_launch_envelope.v1"
 GROUP_RECEIPT_SCHEMA = "opl_fleet_group_receipt.v1"
+_ACTIVE_ATTEMPT_STATES = frozenset({"admitted", "running", "checkpointed"})
 
 
 def _resolve_state_root(state_root: Path | None) -> Path:
-    return state_root or fleet_common.STATE_ROOT
+    return fleet_common.effective_state_root(state_root)
+
+
+@contextmanager
+def _attempt_store(state_root: Path, *, write: bool = False) -> Iterator[dict[str, dict[str, Any]]]:
+    # The SQLite store replaces the retained set on write. Lock the entire read/modify/write.
+    _, lock_path, _ = opl_state_store.attempt_db_paths(state_root)
+    with fleet_common.runtime.file_lock(lock_path, private_dir=True, mode=0o600):
+        store = opl_state_store.read_attempt_sqlite_store(state_root, error_cls=FleetError)
+        yield store["attempts"]
+        if write:
+            opl_state_store.write_attempt_sqlite_store(
+                state_root, store, active_states=_ACTIVE_ATTEMPT_STATES,
+                max_retained_terminal=500, error_cls=FleetError,
+            )
+
+
+def _get_attempt(attempt_id: str, *, state_root: Path | None = None) -> dict[str, Any] | None:
+    with _attempt_store(_resolve_state_root(state_root)) as attempts:
+        return attempts.get(attempt_id)
+
+
+def _record_attempt_start(
+    handoff: dict[str, Any], *, adapter: str, node_id: str, state: str,
+    lease_id: str | None, group_id: str | None, state_root: Path,
+) -> None:
+    attempt_id = handoff["attempt_id"]
+    with _attempt_store(state_root, write=True) as attempts:
+        if attempt_id in attempts:
+            raise FleetError(f"attempt already exists: {attempt_id}")
+        now = utc_now().isoformat()
+        attempts[attempt_id] = {
+            "attempt_id": attempt_id, "objective_id": handoff["objective_id"], "owner_id": handoff["owner_id"],
+            "adapter": adapter, "node_id": node_id, "lease_id": lease_id, "group_id": group_id,
+            "state": state, "outcome": None, "result_class": None, "blocker_code": None,
+            "budget_usage": None, "checkpoint_refs": [], "started_at": now, "finished_at": None, "updated_at": now,
+        }
+
+
+def _finish_attempt(
+    attempt_id: str, *, outcome: str, state_root: Path, blocker_code: str | None = None,
+    budget_usage: dict[str, Any] | None = None, checkpoint_refs: list[str] | None = None,
+) -> None:
+    with _attempt_store(state_root, write=True) as attempts:
+        record = attempts.get(attempt_id)
+        if record is None:
+            raise FleetError(f"attempt not found: {attempt_id}")
+        state = "checkpointed" if outcome == "checkpoint" else outcome
+        if record["state"] not in _ACTIVE_ATTEMPT_STATES and record["state"] != "unknown":
+            if record["state"] == state:
+                return
+            raise FleetError(f"attempt already finished: {attempt_id}")
+        now = utc_now().isoformat()
+        record.update(state=state, outcome=outcome, result_class=outcome, blocker_code=blocker_code,
+                      updated_at=now, finished_at=now)
+        if budget_usage is not None:
+            record["budget_usage"] = budget_usage
+        if checkpoint_refs:
+            refs = [*(record.get("checkpoint_refs") or []), *checkpoint_refs]
+            record["checkpoint_refs"] = list(dict.fromkeys(refs))[-20:]
 
 
 def _sha256_file(path: Path) -> str:
@@ -488,25 +554,18 @@ def dispatch_run(
 
     attempt_id = validated_handoff["attempt_id"]
     is_async_envelope = mode == "envelope" or effective_adapter in {"remote-codex", "lease-only"}
-    record_attempt_start(
-        attempt_id=attempt_id,
-        objective_id=owner_task,
-        owner_id=validated_handoff["owner_id"],
-        adapter=effective_adapter,
-        node_id=selected_node,
-        handoff_binding=binding,
-        resumability=validated_handoff.get("resumability"),
-        envelope_summary=envelope_summary,
-        lease_id=lease["lease_id"] if lease else None,
-        lease_generation=int(lease["generation"]) if lease else None,
-        lease_nonce=lease["nonce"] if lease else None,
-        group_id=group_id,
-        initial_state="admitted" if is_async_envelope else "running",
-        phase="admitted" if is_async_envelope else "executing",
-        state_root=resolved_root,
-    )
-
+    started = False
     try:
+        _record_attempt_start(
+            validated_handoff,
+            adapter=effective_adapter,
+            node_id=selected_node,
+            state="admitted" if is_async_envelope else "running",
+            lease_id=lease["lease_id"] if lease else None,
+            group_id=group_id,
+            state_root=resolved_root,
+        )
+        started = True
         restoration = restore_handoff_context(
             validated_handoff,
             workspace_root=workspace_root,
@@ -514,13 +573,13 @@ def dispatch_run(
             verify_git=verify_git,
         )
     except Exception as exc:
-        finish_attempt(
-            attempt_id,
-            outcome="blocked",
-            result_class="blocked",
-            blocker_code="context_restoration_failed",
-            state_root=resolved_root,
-        )
+        if started:
+            _finish_attempt(
+                attempt_id,
+                outcome="blocked",
+                blocker_code="context_restoration_failed",
+                state_root=resolved_root,
+            )
         if lease is not None:
             release_lease_record(
                 node_id=lease["node_id"],
@@ -724,10 +783,9 @@ def dispatch_run(
             outcome = "unknown"
 
     if outcome == "unknown":
-        finish_attempt(
+        _finish_attempt(
             attempt_id,
             outcome="unknown",
-            result_class="unknown",
             blocker_code="transport_or_result_unknown",
             state_root=resolved_root,
         )
@@ -755,10 +813,9 @@ def dispatch_run(
             "next_action": "reconcile the remote or local workload read-only; retain any lease before retry",
         }
 
-    finish_attempt(
+    _finish_attempt(
         attempt_id,
         outcome=outcome,
-        result_class=outcome,
         blocker_code="execution_blocked" if outcome == "blocked" else None,
         budget_usage=(worker_result or {}).get("budget_usage"),
         checkpoint_refs=(worker_result or {}).get("checkpoint_refs"),
@@ -826,12 +883,11 @@ def dispatch_complete(
         raise FleetError("attempt_id does not match handoff")
 
     outcome = validated_result["outcome"]
-    existing_attempt = get_attempt(target_attempt_id, state_root=resolved_root)
+    existing_attempt = _get_attempt(target_attempt_id, state_root=resolved_root)
     if existing_attempt is not None:
-        finish_attempt(
+        _finish_attempt(
             target_attempt_id,
             outcome=outcome,
-            result_class=outcome,
             blocker_code="execution_blocked" if outcome == "blocked" else ("result_unknown" if outcome == "unknown" else None),
             budget_usage=validated_result.get("budget_usage"),
             checkpoint_refs=validated_result.get("checkpoint_refs"),
@@ -894,6 +950,55 @@ def _group_receipt_path(group_id: str, *, state_root: Path | None = None) -> Pat
     return _resolve_state_root(state_root) / "controller/groups" / f"{group_id}.json"
 
 
+def _group_order(entry: dict[str, Any]) -> tuple[Any, ...]:
+    due = entry.get("due_at")
+    return (
+        not entry.get("has_human_comment"),
+        -entry["requirements"]["priority"],
+        parse_utc(due).timestamp() if isinstance(due, str) and due.strip() else float("inf"),
+        -int(entry.get("unlocks_count", 0)),
+        entry["handoff"]["objective_id"],
+    )
+
+
+def _group_remote_slot(
+    entry: dict[str, Any],
+    leases: dict[str, list[dict[str, Any]]],
+    candidates: list[dict[str, Any]] | None,
+) -> dict[str, Any]:
+    """Select in dispatch order, counting earlier slices against this group's capacity."""
+    reqs = entry["requirements"]
+    node = fleet_common.normalize_node_id(entry["node_id"]) if entry.get("node_id") else None
+    if candidates is None:
+        request = {
+            **reqs, "adapter": entry["adapter"], "requires_fleet": True,
+            "node_id": node, "role": entry.get("role"),
+        }
+        candidates = dispatch_candidates(request, node_leases=leases)
+    for candidate in candidates:
+        node_id = candidate.get("node_id")
+        if not node_id or (node and node != node_id):
+            continue
+        if (candidate.get("lease") or {}).get("state", "available") not in {"available", "shared"}:
+            continue
+        capacity = candidate.get("slots")
+        if not isinstance(capacity, dict):
+            capacity = candidate
+        max_slots = capacity.get("max_slots", candidate.get("max_slots", 1))
+        exclusive = reqs["exclusive_node"] if reqs["exclusive_node"] is not None else max_slots == 1
+        policy_tags = capacity.get("policy_exclusive_tags") or candidate.get("exclusive_tags") or []
+        tags = sorted(set(reqs["exclusive_tags"]) | set(reqs["requires"]).intersection(policy_tags))
+        fits, _ = check_slot_admission(
+            leases.get(node_id, []), max_slots=max_slots, requested_slots=reqs["slots"],
+            exclusive_node=exclusive, exclusive_tags=tags,
+        )
+        if fits:
+            slot = {"node_id": node_id, "slots": reqs["slots"], "exclusive_node": exclusive, "exclusive_tags": tags}
+            leases.setdefault(node_id, []).append(slot)
+            return slot
+    return {"wait_reason": "all_eligible_nodes_busy" if candidates else "no_eligible_node"}
+
+
 def dispatch_group_plan(
     group_spec: dict[str, Any],
     *,
@@ -902,16 +1007,19 @@ def dispatch_group_plan(
     candidates_by_item: dict[str, list[dict[str, Any]]] | None = None,
     state_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Validate group slices, annotate write-set integration overlaps, and compute queue admission."""
+    """Validate slices, annotate write-set overlaps and admit up to the group's limits."""
     if not isinstance(group_spec, dict) or not group_spec.get("group_id") or not isinstance(group_spec.get("slices"), list):
         raise FleetError("group_spec must include group_id and non-empty slices")
 
     slices = group_spec["slices"]
     if not slices:
         raise FleetError("group_spec slices must not be empty")
+    if max_concurrent is not None and max_concurrent < 0:
+        raise FleetError("max_concurrent must be >= 0")
+    if max_local_concurrent is not None and max_local_concurrent < 0:
+        raise FleetError("max_local_concurrent must be >= 0")
 
     validated_slices: list[dict[str, Any]] = []
-    queue_items: list[dict[str, Any]] = []
     for entry in slices:
         if not isinstance(entry, dict) or not isinstance(entry.get("handoff"), dict):
             raise FleetError("each group slice must declare a handoff object")
@@ -923,20 +1031,8 @@ def dispatch_group_plan(
             opl_execution.enforce_pre_execution_envelope(handoff, ttl_seconds=int(reqs["ttl_seconds"]))
         except opl_execution.ExecutionError as exc:
             raise FleetError(str(exc)) from exc
-        validated_slices.append({**entry, "handoff": handoff, "requirements": reqs})
-        queue_items.append(
-            {
-                "objective_id": handoff["objective_id"],
-                "adapter": entry.get("adapter") or reqs["adapter"],
-                "requirements": reqs,
-                "priority": reqs["priority"],
-                "due_at": entry.get("due_at"),
-                "has_human_comment": bool(entry.get("has_human_comment", False)),
-                "unlocks_count": int(entry.get("unlocks_count", 0)),
-                "node_id": entry.get("node_id"),
-                "role": entry.get("role"),
-            }
-        )
+        adapter = entry.get("adapter") or reqs["adapter"]
+        validated_slices.append({**entry, "handoff": handoff, "requirements": reqs, "adapter": adapter})
 
     overlaps: list[dict[str, Any]] = []
     for idx, left in enumerate(validated_slices):
@@ -960,20 +1056,51 @@ def dispatch_group_plan(
                     }
                 )
 
-    queue_plan = plan_queue(
-        queue_items,
-        candidates_by_item=candidates_by_item,
-        max_concurrent=max_concurrent,
-        max_local_concurrent=max_local_concurrent,
-        state_root=state_root,
-    )
+    admitted, queued = [], []
+    local_count = 0
+    leases = None
+    for rank, entry in enumerate(sorted(validated_slices, key=_group_order), start=1):
+        objective_id = entry["handoff"]["objective_id"]
+        adapter = entry["adapter"]
+        item = {
+            "rank": rank, "objective_id": objective_id, "adapter": adapter,
+            "priority": entry["requirements"]["priority"],
+        }
+        if max_concurrent is not None and len(admitted) >= max_concurrent:
+            queued.append({**item, "wait_reason": "max_concurrent_reached"})
+            continue
+        if adapter in fleet_common.LOCAL_DISPATCH_ADAPTERS:
+            if max_local_concurrent is not None and local_count >= max_local_concurrent:
+                queued.append({**item, "wait_reason": "local_concurrency_limit"})
+                continue
+            slot = {"node_id": "local", "slots": 1, "exclusive_node": False, "exclusive_tags": []}
+            local_count += 1
+        else:
+            if leases is None:
+                leases = active_node_leases(state_root=_resolve_state_root(state_root))
+            slot = _group_remote_slot(entry, leases, (candidates_by_item or {}).get(objective_id))
+        if "wait_reason" in slot:
+            queued.append({**item, **slot})
+        else:
+            admitted.append({**item, **slot})
+
     return {
         "schema": "opl_fleet_group_plan.v1",
         "group_id": str(group_spec["group_id"]),
         "parent_objective_id": group_spec.get("parent_objective_id"),
         "slice_count": len(validated_slices),
         "integration_overlaps": overlaps,
-        "queue_plan": queue_plan,
+        "queue_plan": {
+            "admit_now": admitted,
+            "queued_backpressure": queued,
+            "preempt_candidates": [],
+            "summary": {
+                "total": len(validated_slices),
+                "admitted": len(admitted),
+                "queued_backpressure": len(queued),
+                "preempt_candidates": 0,
+            },
+        },
     }
 
 
@@ -1105,10 +1232,11 @@ def dispatch_group_status(group_id: str, *, state_root: Path | None = None) -> d
         raise FleetError(f"group receipt not found: {group_id}")
     receipt = read_json(path)
     refreshed: list[dict[str, Any]] = []
-    for item in receipt.get("dispatched", []):
-        attempt = get_attempt(item["attempt_id"], state_root=resolved_root)
-        live_status = attempt["state"] if attempt else item["status"]
-        refreshed.append({**item, "status": live_status})
+    with _attempt_store(resolved_root) as attempts:
+        for item in receipt.get("dispatched", []):
+            attempt = attempts.get(item["attempt_id"])
+            live_status = attempt["state"] if attempt else item["status"]
+            refreshed.append({**item, "status": live_status})
     queued = list(receipt.get("queued_backpressure", []))
     receipt["dispatched"] = refreshed
     receipt["fan_in_summary"] = _summarize_fan_in(refreshed, queued)

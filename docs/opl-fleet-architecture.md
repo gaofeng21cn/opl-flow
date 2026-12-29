@@ -74,19 +74,21 @@ or machine is an execution carrier, not the identity of the objective. This is
 the direction that guides incremental implementation; source and runtime
 readback must still distinguish current behavior from target behavior.
 
-### Active Core vs. Frozen / Retiring Surface (72-Repo Consumer Audit)
+### Active Core and Retired Commands (72-Repo Consumer Audit)
 
-A workspace audit across 72 Git repositories (plus `10,000` hot rows in
-`run_history.sqlite3`) distinguishes what delivers daily value from speculative
-scheduler code with zero external consumers:
+A workspace audit across 72 Git repositories and 10,000 recent rows in
+`run_history.sqlite3` found no external consumers of the standalone queue
+and attempt commands. Fleet removed `fleet_queue.py` and `fleet_attempts.py`
+during consolidation. Dispatch keeps group admission and attempt tracking in
+`fleet_adapter.py`.
 
 | Surface | Modules / Commands | External consumers (72 repos) | Status |
 | --- | --- | --- | --- |
 | Runner Pool & Execution | `run`, `select`, `runs`, `run-record` | `opl-fleet-bridge`, `opl-instance-gaofeng` | **Active core** (invest & harden) |
 | Power & Exclusive Locks | `power` (WoL/S4), `lease` (GPU/node locks) | `opl-autocast(.prod)`, `opl-ops-content-matrix(.prod)`, `opl-fleet-bridge`, `opl-instance-gaofeng`, `opl-image-lab` | **Active core** (invest & harden) |
 | Workload & Node Ops | `workload`, `discover`, `doctor`, `reconcile`, `workflow`, `flagship`, `analytics`, `matrix` | `opl-ops-content-matrix(.prod)`, `opl-fleet-bridge`, `opl-instance-gaofeng`, `opl-ops-medopl` | **Active core** (freeze observability expansion) |
-| Flow Continuity Bridge | `dispatch run/complete/group`, `workspace` | `opl-flow` internal bridges & multi-carrier tests | **Retained bridge** (decouple from queue/attempts) |
-| Multi-Slot Queue & Preemption | `queue plan\|admit` (`fleet_queue.py`), `attempt status\|observe\|heartbeat\|preempt-plan\|suspend\|stale-check` (`fleet_attempts.py`) | **0 external repos** | **Frozen / retiring** (prune in convergence pass) |
+| Flow Continuity Bridge | `dispatch run`, `dispatch complete`, `dispatch group`, `workspace` | `opl-flow` internal bridges & multi-carrier tests | **Active** with per-group admission and minimal attempt records |
+| Standalone queue and attempt management | Former `queue` and `attempt` command groups | **0 external repos** | **Removed** |
 
 It turns independently managed computers into one evidence-bound execution
 fleet for Agent work. A task can be admitted, executed, checkpointed, recovered,
@@ -331,25 +333,19 @@ third-party patch checkouts remain temporary task inputs.
 
 ## Remaining Consumer And Runtime Boundaries
 
-Source contracts and reusable engine modules now implement the local control
-surfaces listed below (`contracts/worker-handoff.schema.json`,
-`contracts/workflow-events.schema.json`, `contracts/fleet-attempt-telemetry.schema.json`,
-`scripts/opl_execution.py`, `scripts/opl_supervisor.py`, `scripts/opl_events.py`,
-`scripts/fleet/fleet_attempts.py`, `scripts/fleet/fleet_queue.py`, and
-`scripts/fleet/fleet_adapter.py`). Cross-repository consumer adoption (such as
-`opl-fleet-agent` daemon ingestion, Cockpit UI rendering, and per-node runtime
-readback) remains a separate consumer/deployment boundary rather than claimed
-installed behavior.
+`fleet_adapter.py` tracks each dispatch from admission through completion.
+It uses the same local state for group status and for reconciling a worker
+result after a transport failure. The repository retains
+`contracts/fleet-attempt-telemetry.schema.json` for the `opl-catalog` allowlist.
+The standalone attempt telemetry producer retired with the command group.
 
 | Capability | Source status in `opl-flow` | Remaining consumer / runtime boundary |
 | --- | --- | --- |
 | Richer execution admission | Implemented in `opl_execution.py` and `fleet_adapter.py` (`objective_revision`, `write_set`, pre-execution `envelope` gates) | Enforce inside remote host sandboxes and native Codex App carrier hooks |
 | Context and artifact restoration | Implemented in `fleet_adapter.py` (`restore_handoff_context` with path-traversal and sha256 digest checks) | Extend remote artifact blob fetchers only if owner-managed Git/files prove insufficient |
-| Permission and budget envelope | Implemented in `contracts/worker-handoff.schema.json`, `opl_execution.py`, and `fleet_attempts.py` (`enforce_pre_execution_envelope`, `evaluate_budget_usage`) | Wire host-level token metering from Codex App/CLI runtime |
-| Dynamic task groups and fan-out/fan-in | Implemented in `opl_events.py` (`import_task_graph`, `evaluate_control_turn`) and `fleet_adapter.py` (`dispatch group plan|run|status`) | Attach live Codex App thread webhook/hook triggers on target hosts |
-| Resumability and preemption contract | Implemented in `fleet_attempts.py` (`heartbeat`, `plan_preemption`, `suspend`, `stale-check`) | Adopt resume commands in long-running external runners |
-| Attempt-aware observability | Implemented in `contracts/fleet-attempt-telemetry.schema.json` and `fleet_attempts.observe_attempts` (`attempt observe`) | Ingest `opl_fleet_attempt_telemetry.v1` in `opl-fleet-agent` and Ambient Ops Cockpit |
-| Queueing and backpressure | Implemented in `fleet_queue.py` (`queue plan`) over Beads slices and Fleet leases | Tune live workload weights from historical execution duration |
+| Permission and budget envelope | `fleet_adapter.py` calls `opl_execution.py` to enforce the handoff envelope and evaluate reported budget usage | Wire host-level token metering from Codex App/CLI runtime |
+| Group admission | `dispatch group plan` and `run` use dispatch candidates, active leases, and the group and local concurrency limits | Excess slices appear in `queued_backpressure` for the caller to resubmit. `preempt_candidates` stays empty. |
+| Fan-out and fan-in | `dispatch group run` records dispatched slices and overlapping write sets. `dispatch group status` refreshes the summary from attempt states. | Asynchronous workers report results through `dispatch complete`. The caller coordinates integration. |
 | Cost, energy, locality, and speculative execution | Design goal only | Add policy inputs only after multi-node duration and failure telemetry exist |
 
 ## Two-Tier Model Weight Caching Boundary
@@ -430,8 +426,7 @@ dependency boundary** (verified by the AST static import gate in
    `scripts/fleet/fleet_common.py`, `scripts/fleet/fleet_features.py`,
    `scripts/fleet/fleet_control.py`, `scripts/fleet/fleet_lease.py`,
    `scripts/fleet/fleet_runner.py`, `scripts/fleet/fleet_telemetry.py`,
-   `scripts/fleet/fleet_discover.py`, `scripts/fleet/fleet_dispatch.py`,
-   `scripts/fleet/fleet_attempts.py`, `scripts/fleet/fleet_queue.py`, and
+   `scripts/fleet/fleet_discover.py`, `scripts/fleet/fleet_dispatch.py`, and
    `scripts/fleet/fleet_cli.py` depend only on standard libraries, Pydantic/Typer,
    and shared low-level primitives (`opl_runtime.py`, `opl_state_store.py`).
    They never import `opl_ledger`, `opl_events`, `opl_execution`, `opl_supervisor`,
@@ -446,6 +441,12 @@ dependency boundary** (verified by the AST static import gate in
    `workspace`, `dispatch run|complete|group`) are invoked. See
    [Worker exchange](reusable-workflow-architecture.md#worker-handoff-and-return)
    for `--handoff-json` payload/lease boundaries.
+
+`fleet_adapter.py` reads and updates `controller/attempts.sqlite3` through
+`opl_state_store.py` under the existing attempt file lock. The record links
+the objective, owner, adapter, node, lease and group to the attempt's state,
+result, budget usage, checkpoint references and timestamps. Group plans
+reserve no leases. Each remote dispatch acquires its lease at launch.
 
 External consumers such as `OPL Fleet Host` (`opl-fleet-host`, `Remote Compute` MCP) invoke
 the standalone `opl-fleet` CLI contract directly without importing internal

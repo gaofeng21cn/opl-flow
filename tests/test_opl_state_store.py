@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 from tests.test_opl_fleet import TEST_CONTROL_COMMIT, admission
-from fleet import fleet_attempts as attempts
+from fleet import fleet_adapter as adapter
 from fleet import fleet_common as common
 from fleet import fleet_lease as lease_mod
 from scripts import opl_antigravity as antigravity
@@ -179,17 +179,17 @@ class OplStateStoreAndRuntimeTests(unittest.TestCase):
                 "budget_violations": [],
             }
             legacy_path.write_text(
-                json.dumps({"schema": attempts.ATTEMPTS_SCHEMA, "attempts": {"att-legacy-1": legacy_record}}),
+                json.dumps({"schema": state_store.ATTEMPTS_SCHEMA, "attempts": {"att-legacy-1": legacy_record}}),
                 encoding="utf-8",
             )
             legacy_path.chmod(0o600)
 
-            rec = attempts.get_attempt("att-legacy-1", state_root=state_root)
+            rec = adapter._get_attempt("att-legacy-1", state_root=state_root)
             self.assertIsNotNone(rec)
             assert rec is not None
             self.assertEqual(rec["objective_id"], "opl-9")
 
-            db_path, _ = attempts.attempt_paths(state_root)
+            db_path, _, _ = state_store.attempt_db_paths(state_root)
             self.assertTrue(db_path.is_file())
             self.assertEqual(db_path.stat().st_mode & 0o777, 0o600)
             self.assertEqual(self._journal_mode(db_path), "wal")

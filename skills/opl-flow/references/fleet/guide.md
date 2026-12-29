@@ -89,8 +89,6 @@ Choose the narrow command family:
 - `lease`: acquire, verify, renew, release, or reconcile protected capacity.
 - `model`: stage NAS model directories into a bounded local NVMe cache (`model ensure|status|evict`) using `rsync --partial`, atomic promotion, and active-lease-protected LRU eviction.
 - `dispatch`: plan, acquire, verify, execute, run (single-transaction adapter, supporting `--use-codex-bridge`, `--use-antigravity-bridge`, `--use-dsh-bridge`), complete, group (`plan|run|status`), or release one adapter-bound execution transaction.
-- `attempt`: inspect, observe (`opl_fleet_attempt_telemetry.v1`), heartbeat, evaluate preemption (`preempt-plan`), gracefully suspend (`suspend`), or detect stale attempts (`stale-check`).
-- `queue`: compute priority queueing and backpressure plans (`queue plan`) over ready slices and active leases.
 - `data-job`: run a lightweight per-node task and optionally fetch one
   HOME-relative artifact directory without reserving compute capacity.
 - `runner`: execute the guarded runner transaction.

@@ -24,8 +24,6 @@ from .fleet_control import control_commit, fetch_state_file, manifest, node_regi
 from .fleet_lease import acquire_lease_record, active_lease_map, active_node_leases, lease_lock, node_leases_from_store, normalize_exclusive_tags, public_lease, read_lease_store, reap_expired_leases, release_lease_record, renew_lease_record, score_node_candidate, select_nodes, write_lease_store
 from .fleet_runner import assert_lease_admission, assert_runner_role_node, assert_runner_role_workload, build_admission_receipt, controller_guard, doctor_result, fleet_runner_renew, fleet_runner_start, fleet_runner_status, fleet_runner_stop, power_sleep, power_status, power_wake, read_routes, verify_lease_record
 from .fleet_dispatch import dispatch_adapter_from_args, fleet_dispatch_acquire, fleet_dispatch_execute, fleet_dispatch_plan, fleet_dispatch_release, fleet_dispatch_verify, fleet_run_pool, record_external_run_history, run_data_job, validate_execution_argv
-from .fleet_attempts import check_stale_attempts, get_attempt, heartbeat_attempt, list_attempts, observe_attempts, plan_preemption, suspend_attempt
-from .fleet_queue import admit_queue, plan_queue
 
 _ACTIVE_LEASE_MAP_CODE = active_lease_map.__code__
 
@@ -54,13 +52,6 @@ def _adapter_mod() -> Any:
     from . import fleet_adapter
     return fleet_adapter
 
-
-def _events_mod() -> Any:
-    try:
-        from .. import opl_events
-    except (ImportError, ValueError):
-        import opl_events
-    return opl_events
 
 def fleet_status() -> int:
     spec = manifest()
@@ -761,8 +752,6 @@ workspace_app = _typer("validate, materialize, synchronize, or admit a declared 
 data_job_app = _typer("run a lightweight structured task without reserving compute capacity")
 dispatch_app = _typer("plan, lease, verify, execute, or release task capacity")
 dispatch_group_app = _typer("plan, execute, or inspect fan-out/fan-in dispatch groups")
-attempt_app = _typer("manage and observe sanitized execution attempts")
-queue_app = _typer("priority queueing and backpressure planning")
 power_app = _typer("inspect or trigger on-demand node power transitions")
 runner_app = _typer()
 lease_app = _typer()
@@ -773,7 +762,7 @@ dispatch_app.add_typer(dispatch_group_app, name="group")
 for _name, _sub in (
     ("flagship", flagship_app), ("workflow", workflow_app), ("repos", repos_app),
     ("workspace", workspace_app), ("data-job", data_job_app), ("dispatch", dispatch_app),
-    ("attempt", attempt_app), ("queue", queue_app), ("power", power_app), ("runner", runner_app), ("lease", lease_app),
+    ("power", power_app), ("runner", runner_app), ("lease", lease_app),
     ("model", model_app), ("workload", workload_app),
 ):
     cli_app.add_typer(_sub, name=_name)
@@ -1186,68 +1175,6 @@ def _cmd_group_status(ctx: typer.Context, group_id: str) -> argparse.Namespace:
     return _ns(ctx, "dispatch", dispatch_action="group", group_action="status")
 
 
-@attempt_app.command("status")
-def _cmd_attempt_status(
-    ctx: typer.Context, attempt_id: Annotated[str | None, typer.Argument()] = None,
-    node_id: str | None = None, objective_id: str | None = None, group_id: str | None = None, state: str | None = None,
-) -> argparse.Namespace:
-    return _ns(ctx, "attempt", attempt_action="status")
-
-
-@attempt_app.command("observe")
-def _cmd_attempt_observe(ctx: typer.Context, node_id: str | None = None) -> argparse.Namespace:
-    return _ns(ctx, "attempt", attempt_action="observe")
-
-
-@attempt_app.command("heartbeat")
-def _cmd_attempt_hb(
-    ctx: typer.Context, attempt_id: str, phase: str | None = None, checkpoint_ref: str | None = None,
-    budget_json: str | None = None, renew_lease: Annotated[bool, typer.Option("--renew-lease")] = False,
-    lease_ttl_seconds: int | None = None,
-) -> argparse.Namespace:
-    return _ns(ctx, "attempt", attempt_action="heartbeat")
-
-
-@attempt_app.command("preempt-plan")
-def _cmd_attempt_preempt(ctx: typer.Context, node_id: str, incoming_priority: ReqInt) -> argparse.Namespace:
-    return _ns(ctx, "attempt", attempt_action="preempt-plan")
-
-
-@attempt_app.command("suspend")
-def _cmd_attempt_suspend(
-    ctx: typer.Context, attempt_id: str, checkpoint_ref: ReqStr, reason: str = "preempted",
-    release_lease: Annotated[bool, typer.Option("--release-lease/--no-release-lease")] = True,
-) -> argparse.Namespace:
-    return _ns(ctx, "attempt", attempt_action="suspend")
-
-
-@attempt_app.command("stale-check")
-def _cmd_attempt_stale(ctx: typer.Context, callback_state_dir: Path | None = None) -> argparse.Namespace:
-    return _ns(ctx, "attempt", attempt_action="stale-check")
-
-
-@queue_app.command("plan")
-def _cmd_queue_plan(
-    ctx: typer.Context,
-    requests_json: ReqStr,
-    catalog_json: str | None = None,
-    max_concurrent: int | None = None,
-    max_local_concurrent: int | None = None,
-) -> argparse.Namespace:
-    return _ns(ctx, "queue", queue_action="plan")
-
-
-@queue_app.command("admit", help="atomically bin-pack and mint multi-slot v3 Fleet leases for queued requests")
-def _cmd_queue_admit(
-    ctx: typer.Context,
-    requests_json: ReqStr,
-    catalog_json: str | None = None,
-    max_concurrent: int | None = None,
-    max_local_concurrent: int | None = None,
-) -> argparse.Namespace:
-    return _ns(ctx, "queue", queue_action="admit")
-
-
 @runner_app.command("start")
 def _cmd_runner_start(
     ctx: typer.Context, role: str, owner_task: ReqStr, owner_thread: str | None = None, owner_run: str | None = None,
@@ -1452,8 +1379,6 @@ def writes_instance_state(args: argparse.Namespace) -> bool:
         "dispatch": ("dispatch_action", {"acquire", "execute", "release", "run", "complete"}),
         "lease": ("lease_action", {"acquire", "renew", "release", "reap"}),
         "runner": ("runner_action", {"start", "stop", "renew"}),
-        "attempt": ("attempt_action", {"heartbeat", "suspend", "stale-check"}),
-        "queue": ("queue_action", {"admit"}),
     }
     if args.action == "run":
         return not getattr(args, "dry_run", False)
@@ -1688,88 +1613,6 @@ def _main_in_context(args: argparse.Namespace) -> int:
                     )
             print(json.dumps(result, indent=2, sort_keys=True))
             return 0
-    if args.action == "attempt":
-        if args.attempt_action == "status":
-            if args.attempt_id:
-                rec = get_attempt(args.attempt_id)
-                if rec is None:
-                    raise FleetError(f"attempt not found: {args.attempt_id}")
-                result: Any = rec
-            else:
-                result = {
-                    "schema": "opl_fleet_attempts_list.v1",
-                    "attempts": list_attempts(
-                        node_id=args.node_id,
-                        objective_id=args.objective_id,
-                        group_id=args.group_id,
-                        state=args.state,
-                    ),
-                }
-        elif args.attempt_action == "observe":
-            result = observe_attempts(node_id=args.node_id)
-        elif args.attempt_action == "heartbeat":
-            budget = _read_json_arg(args.budget_json, "budget usage") if args.budget_json else None
-            result = heartbeat_attempt(
-                args.attempt_id,
-                phase=args.phase,
-                checkpoint_ref=args.checkpoint_ref,
-                budget_usage=budget,
-                renew_lease=args.renew_lease,
-                lease_ttl_seconds=args.lease_ttl_seconds,
-            )
-        elif args.attempt_action == "preempt-plan":
-            result = plan_preemption(args.node_id, incoming_priority=args.incoming_priority)
-        elif args.attempt_action == "suspend":
-            result = suspend_attempt(
-                args.attempt_id,
-                checkpoint_ref=args.checkpoint_ref,
-                reason=args.reason,
-                release_lease=args.release_lease,
-            )
-        else:
-            result = check_stale_attempts()
-            if args.callback_state_dir is not None:
-                events_mod = _events_mod()
-                for stale in result.get("stale_attempts", []):
-                    events_mod.emit_event(
-                        args.callback_state_dir,
-                        event_type="executor_lost",
-                        objective_id=stale["objective_id"],
-                        attempt_id=stale["attempt_id"],
-                        source="fleet:stale-check",
-                        idempotency_key=f"stale:{stale['attempt_id']}:{stale['updated_at']}",
-                        payload={"signal": "attempt_heartbeat_stale", "node_id": stale["node_id"]},
-                    )
-        print(json.dumps(result, indent=2, sort_keys=True))
-        return 0
-    if args.action == "queue":
-        items = _read_json_arg(args.requests_json, "queue requests")
-        if not isinstance(items, list):
-            raise FleetError("queue requests must be a JSON array")
-        explicit_catalog = (
-            _read_json_arg(args.catalog_json, "asset catalog")
-            if getattr(args, "catalog_json", None)
-            else None
-        )
-        if getattr(args, "queue_action", "plan") == "admit":
-            result = admit_queue(
-                items,
-                catalog=explicit_catalog,
-                max_concurrent=args.max_concurrent,
-                max_local_concurrent=args.max_local_concurrent,
-                state_root=_active_cli_state_root(),
-                enforce_controller=True,
-            )
-        else:
-            result = plan_queue(
-                items,
-                catalog=explicit_catalog,
-                max_concurrent=args.max_concurrent,
-                max_local_concurrent=args.max_local_concurrent,
-                state_root=_active_cli_state_root(),
-            )
-        print(json.dumps(result, indent=2, sort_keys=True))
-        return 0
     if args.action == "runner":
         if args.runner_action == "start":
             return fleet_runner_start(args)

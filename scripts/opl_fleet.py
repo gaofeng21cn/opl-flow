@@ -179,16 +179,6 @@ from fleet.fleet_dispatch import (
     record_external_run_history,
 )
 
-from fleet.fleet_attempts import (
-    ATTEMPTS_SCHEMA, TELEMETRY_SCHEMA, ATTEMPT_STATES, attempt_paths, read_attempt_store,
-    record_attempt_start, get_attempt, list_attempts, heartbeat_attempt, finish_attempt,
-    plan_preemption, suspend_attempt, check_stale_attempts, observe_attempts,
-)
-
-from fleet.fleet_queue import (
-    QUEUE_PLAN_SCHEMA, QUEUE_ADMIT_SCHEMA, score_queue_item, plan_queue, admit_queue,
-)
-
 from fleet.fleet_adapter import (
     CONTEXT_SCHEMA, LAUNCH_ENVELOPE_SCHEMA, GROUP_RECEIPT_SCHEMA,
     restore_handoff_context, dispatch_run, dispatch_complete,
