@@ -214,14 +214,28 @@ def fleet_power_command(args: argparse.Namespace) -> int:
         raise
 
 
+def _resolve_run_argv(args: argparse.Namespace) -> list[str]:
+    raw_json = getattr(args, "argv_json", None)
+    trailing = list(getattr(args, "command_argv", None) or [])
+    if raw_json and trailing:
+        raise FleetError("pass either --argv-json or -- <command>, not both")
+    if raw_json:
+        return validate_execution_argv(raw_json)
+    if trailing:
+        return validate_execution_argv(json.dumps(trailing, ensure_ascii=False))
+    raise FleetError("opl-fleet run requires either --argv-json '[...]' or -- <command...>")
+
+
 def fleet_run_command(args: argparse.Namespace) -> int:
     result = fleet_run_pool(
-        argv=validate_execution_argv(args.argv_json),
+        argv=_resolve_run_argv(args),
         requires=args.requires,
         prefer=args.prefer,
         min_memory_gb=args.min_memory_gb,
         gpu_api=args.gpu_api,
         min_gpu_memory_gb=args.min_gpu_memory_gb,
+        min_vram_gb=getattr(args, "min_vram_gb", None),
+        tier=str(getattr(args, "tier", "auto") or "auto"),
         gpu_model=args.gpu_model,
         node_id=args.node_id,
         cwd=args.cwd,
@@ -229,13 +243,16 @@ def fleet_run_command(args: argparse.Namespace) -> int:
         slots=getattr(args, "slots", None),
         exclusive_node=getattr(args, "exclusive_node", None),
         exclusive_tags=getattr(args, "exclusive_tags", None),
+        artifact_path=getattr(args, "artifact_path", None),
+        artifact_destination=getattr(args, "artifact_destination", None),
         allow_wake=bool(args.allow_wake),
         allow_interactive=bool(getattr(args, "allow_interactive", False)),
         fallback_local=bool(args.fallback_local),
         dry_run=bool(args.dry_run),
         state_root=_active_cli_state_root(),
     )
-    if args.json:
+    emit_raw = bool(getattr(args, "raw_stdio", False)) and not bool(getattr(args, "json", False))
+    if not emit_raw:
         print(json.dumps(result, indent=2, sort_keys=True))
     else:
         exec_res = result.get("execution")
@@ -727,6 +744,7 @@ def fleet_lease_reap(args: argparse.Namespace) -> int:
 
 AdapterChoice = Literal["github-runner", "lease-only", "local-antigravity", "local-codex", "local-dsh", "remote-codex", "ssh-session"]
 GpuApiChoice = Literal["any", "cuda", "metal"]
+BurstTierChoice = Literal["auto", "lan", "hpc", "colab"]
 WorkloadChoice = Literal["background", "experiment", "foreground", "guest", "job", "p0-release", "vm"]
 PhaseChoice = Literal["interruptible", "non-interruptible"]
 SandboxChoice = Literal["read-only", "workspace-write", "danger-full-access"]
@@ -923,15 +941,17 @@ def _cmd_select(
     return _ns(ctx, "select")
 
 
-@cli_app.command("run", help="select the best available runner-pool node and execute one structured command")
+@cli_app.command("run", help="select the best available Tier 0/1/2/3 compute target and execute a command")
 def _cmd_run_pool(
     ctx: typer.Context,
-    argv_json: ReqStr,
+    argv_json: str | None = None,
     requires: str = "",
     prefer: str = "",
+    tier: BurstTierChoice = "auto",
     min_memory_gb: int = 0,
     gpu_api: GpuApiChoice = "any",
     min_gpu_memory_gb: int = 0,
+    min_vram_gb: int | None = None,
     gpu_model: str | None = None,
     node_id: str | None = None,
     cwd: str | None = None,
@@ -939,10 +959,13 @@ def _cmd_run_pool(
     slots: int | None = None,
     exclusive_node: Annotated[bool | None, typer.Option("--exclusive-node/--shared-node")] = None,
     exclusive_tags: str | None = None,
+    artifact_path: str | None = None,
+    artifact_destination: Path | None = None,
     allow_wake: Annotated[bool, typer.Option("--allow-wake")] = False,
     allow_interactive: Annotated[bool, typer.Option("--allow-interactive")] = False,
     fallback_local: Annotated[bool, typer.Option("--fallback-local")] = False,
     dry_run: Annotated[bool, typer.Option("--dry-run")] = False,
+    raw_stdio: Annotated[bool, typer.Option("--raw-stdio")] = False,
     json_output: Annotated[bool, typer.Option("--json")] = False,
 ) -> argparse.Namespace:
     return _ns(ctx, "run")
@@ -1523,17 +1546,32 @@ def _reject_deprecated_gpu_cap_flags(raw: list[str]) -> None:
                 )
 
 
+def _split_run_double_dash(raw: list[str]) -> tuple[list[str], list[str]]:
+    idx = 0
+    while idx < len(raw) and raw[idx].startswith("-"):
+        if "=" not in raw[idx] and raw[idx] in {"--instance", "--instance-pointer", "--routes", "--state-root"}:
+            idx += 1
+        idx += 1
+    if idx < len(raw) and raw[idx] == "run" and "--" in raw[idx + 1 :]:
+        sep = raw.index("--", idx + 1)
+        return raw[:sep], raw[sep + 1 :]
+    return raw, []
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     raw = list(sys.argv[1:] if argv is None else argv)
     _reject_deprecated_gpu_cap_flags(raw)
+    head_raw, trailing_cmd = _split_run_double_dash(raw)
     try:
-        parsed = cli_app(raw, prog_name="opl-fleet", standalone_mode=False)
+        parsed = cli_app(head_raw, prog_name="opl-fleet", standalone_mode=False)
     except typer.Exit as exc:
         raise SystemExit(exc.exit_code) from None
     except typer.TyperException as exc:
         print(f"error: {exc}", file=sys.stderr)
         raise SystemExit(getattr(exc, "exit_code", 2)) from None
     if isinstance(parsed, argparse.Namespace):
+        if parsed.action == "run":
+            parsed.command_argv = trailing_cmd
         return parsed
     raise SystemExit(0 if parsed in (0, None) else int(parsed))
 
