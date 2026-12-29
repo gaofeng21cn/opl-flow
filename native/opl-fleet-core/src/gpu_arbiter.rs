@@ -926,6 +926,7 @@ struct CudaNodeSpec {
     offline_state: String,
     is_windows_or_wsl: bool,
     host: String,
+    fallback_host: String,
     ssh_target: String,
     wakeable: bool,
     services: Vec<Value>,
@@ -974,23 +975,27 @@ fn discover_cuda_nodes(ctx: &RuntimeContext) -> Result<Vec<CudaNodeSpec>, Dispat
             .and_then(|r| r.get("local"))
             .and_then(|v| v.as_bool())
             == Some(true);
-        let host = if is_local {
-            "127.0.0.1".to_string()
+        let lan_h = route
+            .and_then(|r| r.get("lan_host").and_then(|v| v.as_str()))
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let ts_h = route
+            .and_then(|r| r.get("tailscale_host").and_then(|v| v.as_str()))
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let (host, fallback_host) = if is_local {
+            ("127.0.0.1".to_string(), String::new())
+        } else if !lan_h.is_empty() {
+            let fb = if !ts_h.is_empty() && ts_h != lan_h {
+                ts_h
+            } else {
+                String::new()
+            };
+            (lan_h, fb)
         } else {
-            route
-                .and_then(|r| {
-                    r.get("lan_host")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.trim().is_empty())
-                        .or_else(|| {
-                            r.get("tailscale_host")
-                                .and_then(|v| v.as_str())
-                                .filter(|s| !s.trim().is_empty())
-                        })
-                })
-                .unwrap_or("")
-                .trim()
-                .to_string()
+            (ts_h, String::new())
         };
         let ssh_target = route
             .and_then(|r| {
@@ -1043,6 +1048,7 @@ fn discover_cuda_nodes(ctx: &RuntimeContext) -> Result<Vec<CudaNodeSpec>, Dispat
             offline_state,
             is_windows_or_wsl,
             host,
+            fallback_host,
             ssh_target,
             wakeable,
             services,
@@ -1175,10 +1181,13 @@ fn probe_single_node(spec: CudaNodeSpec, node_active_leases: Vec<Value>) -> Valu
     }
 
     let sibling_awake = Arc::new(AtomicBool::new(false));
+    let used_fallback = Arc::new(AtomicBool::new(false));
     let mut handles = Vec::with_capacity(spec.services.len());
     for svc_val in spec.services.clone() {
         let host = spec.host.clone();
+        let fb_host = spec.fallback_host.clone();
         let awake_flag = Arc::clone(&sibling_awake);
+        let fb_flag = Arc::clone(&used_fallback);
         handles.push(thread::spawn(move || {
             let id = svc_val.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let port = svc_val.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
@@ -1194,12 +1203,11 @@ fn probe_single_node(spec: CudaNodeSpec, node_active_leases: Vec<Value>) -> Valu
                 .get("health_url")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let (h, p, path) = if !raw_health_url.is_empty() {
+            let (mut h, p, path) = if !raw_health_url.is_empty() {
                 parse_url_host_port_path(raw_health_url, &host, port)
             } else {
                 (host.clone(), port, "/healthz".to_string())
             };
-            let endpoint = format!("{HTTP_PROTO}{h}:{p}");
             let mut out = RawSvcProbe {
                 id: id.clone(),
                 port: p,
@@ -1207,13 +1215,13 @@ fn probe_single_node(spec: CudaNodeSpec, node_active_leases: Vec<Value>) -> Valu
                 vram_typical_gb,
                 eviction_policy,
                 busy_probe: busy_probe.clone(),
-                endpoint,
+                endpoint: format!("{HTTP_PROTO}{h}:{p}"),
                 ..Default::default()
             };
             if p == 0 {
                 return out;
             }
-            if let Ok((code, raw_txt, parsed, ms)) = http_call_with_cutoff(
+            let mut res = http_call_with_cutoff(
                 &h,
                 p,
                 "GET",
@@ -1222,7 +1230,33 @@ fn probe_single_node(spec: CudaNodeSpec, node_active_leases: Vec<Value>) -> Valu
                 S4_PRECHECK_TIMEOUT_MS,
                 1500,
                 Some(&awake_flag),
-            ) {
+            );
+            if let Err(ref err) = res {
+                let is_route_blocked = err.contains("os error 65")
+                    || err.contains("os error 51")
+                    || err.contains("connect_so_error:65")
+                    || err.contains("connect_so_error:51")
+                    || err.contains("No route to host")
+                    || err.contains("Network is unreachable");
+                if is_route_blocked && !fb_host.is_empty() && h == host {
+                    h = fb_host.clone();
+                    out.endpoint = format!("{HTTP_PROTO}{h}:{p}");
+                    res = http_call_with_cutoff(
+                        &h,
+                        p,
+                        "GET",
+                        &path,
+                        None,
+                        S4_PRECHECK_TIMEOUT_MS,
+                        1500,
+                        Some(&awake_flag),
+                    );
+                    if res.is_ok() {
+                        fb_flag.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+            if let Ok((code, raw_txt, parsed, ms)) = res {
                 out.http_status = code;
                 out.online = (200..300).contains(&code);
                 out.raw_text = raw_txt;
@@ -1563,6 +1597,20 @@ fn probe_single_node(spec: CudaNodeSpec, node_active_leases: Vec<Value>) -> Valu
         node_vram_used_mib = comfy_torch_mib + tts_vram_mib + rp_llm_vram_mib;
     }
     let vram_free_mib = (node_vram_total_mib - node_vram_used_mib).max(0);
+    let effective_host = if used_fallback.load(Ordering::Relaxed) && !spec.fallback_host.is_empty() {
+        spec.fallback_host.clone()
+    } else {
+        spec.host.clone()
+    };
+    for s in &mut services_out {
+        if let Some(port) = s.get("port").and_then(|v| v.as_u64()) {
+            if port > 0 {
+                if let Some(obj) = s.as_object_mut() {
+                    obj.insert("endpoint".to_string(), json!(format!("{HTTP_PROTO}{effective_host}:{port}")));
+                }
+            }
+        }
+    }
 
     json!({
         "node_id": spec.node_id,
@@ -1572,7 +1620,7 @@ fn probe_single_node(spec: CudaNodeSpec, node_active_leases: Vec<Value>) -> Valu
         "gpu_api": "cuda",
         "gpu_name": gpu_name,
         "priority": spec.priority,
-        "host": spec.host,
+        "host": effective_host,
         "wakeable": spec.wakeable,
         "power_state": "online",
         "vram_used_mib": node_vram_used_mib,
@@ -1696,9 +1744,22 @@ fn invoke_unload_hook(spec: &CudaNodeSpec, svc_spec: &Value) -> Result<bool, Str
                 return Err("empty_unload_url".to_string());
             }
             let default_port = svc_spec.get("port").and_then(|v| v.as_u64()).unwrap_or(80) as u16;
-            let (h, p, path) = parse_url_host_port_path(raw_url, &spec.host, default_port);
+            let (mut h, p, path) = parse_url_host_port_path(raw_url, &spec.host, default_port);
             let body_opt = hook.get("body");
-            match http_call_with_cutoff(&h, p, "POST", &path, body_opt, 1200, 4000, None) {
+            let mut first = http_call_with_cutoff(&h, p, "POST", &path, body_opt, 1200, 4000, None);
+            if let Err(ref err) = first {
+                let is_route_blocked = err.contains("os error 65")
+                    || err.contains("os error 51")
+                    || err.contains("connect_so_error:65")
+                    || err.contains("connect_so_error:51")
+                    || err.contains("No route to host")
+                    || err.contains("Network is unreachable");
+                if is_route_blocked && !spec.fallback_host.is_empty() && h == spec.host {
+                    h = spec.fallback_host.clone();
+                    first = http_call_with_cutoff(&h, p, "POST", &path, body_opt, 1200, 4000, None);
+                }
+            }
+            match first {
                 Ok((code, _, _, _)) if (200..300).contains(&code) => Ok(true),
                 Ok((404, _, _, _)) if path == "/api/free" => {
                     match http_call_with_cutoff(&h, p, "POST", "/free", body_opt, 1200, 4000, None) {
@@ -2315,7 +2376,7 @@ fn acquire_capability_or_gpu(
                                 "display_name": spec.display_name,
                                 "gpu_api": "cuda",
                                 "gpu_name": gpu_name_str,
-                                "host": spec.host,
+                                "host": live_node.get("host").and_then(|v| v.as_str()).unwrap_or(&spec.host),
                                 "port": port,
                                 "endpoint": endpoint,
                                 "default_model_ref": default_model_ref,
