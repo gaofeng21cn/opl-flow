@@ -11,7 +11,6 @@ from unittest import mock
 
 from tests.test_opl_fleet import fleet
 from fleet import fleet_adapter as adapter
-from fleet import fleet_attempts as attempts
 from fleet import fleet_common as common
 from fleet import fleet_lease as lease_mod
 from scripts import opl_codex_bridge as bridge
@@ -185,7 +184,7 @@ class OplCodexBridgeTests(unittest.TestCase):
                     state_root=state_root,
                 )
             self.assertEqual(res["status"], "completed")
-            self.assertEqual(attempts.get_attempt("att-rw-1", state_root=state_root)["state"], "completed")
+            self.assertEqual(adapter._get_attempt("att-rw-1", state_root=state_root)["state"], "completed")
             cb_events = events.list_events(cb_dir, objective_id="opl-rw-1")
             self.assertEqual(len(cb_events), 1)
             self.assertEqual(cb_events[0]["event_type"], "worker_callback")

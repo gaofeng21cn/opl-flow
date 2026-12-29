@@ -10,7 +10,6 @@ from unittest import mock
 
 from tests.test_opl_fleet import TEST_CONTROL_COMMIT, admission, fleet
 from fleet import fleet_adapter as adapter
-from fleet import fleet_attempts as attempts
 from fleet import fleet_common as common
 from fleet import fleet_lease as lease_mod
 from scripts import opl_events as events
@@ -97,7 +96,7 @@ class FleetAdapterTests(unittest.TestCase):
         )
         self.assertEqual(res["status"], "completed")
         self.assertFalse(res["lease_retained"])
-        self.assertEqual(attempts.get_attempt("att-local-1", state_root=self.state_root)["state"], "completed")
+        self.assertEqual(adapter._get_attempt("att-local-1", state_root=self.state_root)["state"], "completed")
         cb_events = events.list_events(cb_dir, objective_id="opl-local-1")
         self.assertEqual(len(cb_events), 1)
         self.assertEqual(cb_events[0]["event_type"], "worker_callback")
@@ -112,7 +111,7 @@ class FleetAdapterTests(unittest.TestCase):
             state_root=self.state_root,
         )
         self.assertEqual(env_res["status"], "awaiting_completion")
-        self.assertEqual(attempts.get_attempt("att-env-1", state_root=self.state_root)["state"], "admitted")
+        self.assertEqual(adapter._get_attempt("att-env-1", state_root=self.state_root)["state"], "admitted")
 
     def test_pre_execution_envelope_fails_before_lease_or_transport(self) -> None:
         h = self._handoff(

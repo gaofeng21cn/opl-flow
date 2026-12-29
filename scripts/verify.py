@@ -57,7 +57,6 @@ CORE_TEST_MODULES = (
     "tests/test_fleet_flow_baseline.py",
     "tests/test_fleet_workflow.py",
     "tests/test_fleet_adapter.py",
-    "tests/test_fleet_attempts_queue.py",
     "tests/test_task_owner_migration.py",
     "tests/test_opl_ledger.py",
     "tests/test_execution_boundaries.py",

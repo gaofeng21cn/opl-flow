@@ -12,7 +12,6 @@ from unittest import mock
 
 from tests.test_opl_fleet import fleet
 from fleet import fleet_adapter as adapter
-from fleet import fleet_attempts as attempts
 from fleet import fleet_common as common
 from fleet import fleet_lease as lease_mod
 from scripts import opl_antigravity_bridge as agy_bridge
@@ -247,7 +246,7 @@ class OplAntigravityBridgeTests(unittest.TestCase):
             self.assertEqual(res["status"], "completed")
             self.assertEqual(res["worker_result"]["budget_usage"]["tokens_used"], 450)
             self.assertEqual(res["worker_result"]["budget_usage"]["elapsed_seconds"], 4.2)
-            self.assertEqual(attempts.get_attempt("att-agy-rw-1", state_root=state_root)["state"], "completed")
+            self.assertEqual(adapter._get_attempt("att-agy-rw-1", state_root=state_root)["state"], "completed")
             cb_events = events.list_events(cb_dir, objective_id="opl-agy-1")
             self.assertEqual(len(cb_events), 1)
             self.assertEqual(cb_events[0]["event_type"], "worker_callback")

@@ -172,8 +172,6 @@ class FleetBoundaryTests(unittest.TestCase):
             fleet_pkg / "fleet_telemetry.py",
             fleet_pkg / "fleet_discover.py",
             fleet_pkg / "fleet_dispatch.py",
-            fleet_pkg / "fleet_attempts.py",
-            fleet_pkg / "fleet_queue.py",
             fleet_pkg / "fleet_cli.py",
         )
         forbidden_modules = frozenset(
