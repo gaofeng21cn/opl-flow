@@ -9,17 +9,8 @@ are part of the test patch seam (fleet.<module>), not a public API contract.
 
 from __future__ import annotations
 
-import argparse
-import datetime as dt
-import json
 import os
-import platform
-import shutil
-import socket
-import subprocess
 import sys
-from pathlib import Path
-from typing import Any
 
 
 def _try_exec_native_cli() -> None:
@@ -40,19 +31,38 @@ def _try_exec_native_cli() -> None:
         return
     cmd = raw[idx]
     sub = raw[idx + 1] if idx + 1 < len(raw) else ""
-    if not (cmd == "runs" or (cmd == "lease" and sub in {"show", "renew", "release", "reap"})):
+    fast_ok = (
+        cmd == "runs"
+        or (cmd == "lease" and sub in {"show", "renew", "release", "reap"})
+        or (cmd == "gpu" and sub in {"status", "probe", "acquire", "renew", "release", "evict"})
+        or (cmd == "cap" and sub in {"status", "resolve", "acquire", "renew", "release"})
+    )
+    if not fast_ok:
         return
-    flow_root = Path(__file__).resolve().parent.parent
+    flow_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    home_dir = os.environ.get("HOME") or os.path.expanduser("~")
     for candidate in (
-        flow_root / "native/opl-fleet-core/target/release/opl-fleet-core",
-        Path.home() / ".local/bin/opl-fleet-core",
+        os.path.join(flow_root, "native/opl-fleet-core/target/release/opl-fleet-core"),
+        os.path.join(home_dir, ".local/bin/opl-fleet-core"),
     ):
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            os.execv(str(candidate), [str(candidate), *raw])
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            os.execv(candidate, [candidate, *raw])
 
 
 if __name__ == "__main__":
     _try_exec_native_cli()
+
+import argparse
+import datetime as dt
+import json
+import platform
+import shutil
+import socket
+import subprocess
+from pathlib import Path
+from typing import Any
+
+if __name__ == "__main__":
     # Attach the repo .venv / cached uv site-packages before importing fleet_cli (typer).
     try:
         import opl_runtime as _opl_runtime  # noqa: F401
@@ -192,6 +202,13 @@ from fleet.fleet_telemetry import (
 
 from fleet.fleet_discover import (
     DISCOVERY_SCHEMA, discover_fleet_topology, sync_discovered_routes, approve_discovered_candidate,
+)
+
+from fleet.fleet_gpu import (
+    GPU_STATUS_SCHEMA, GPU_EVICT_SCHEMA, CAP_LEASE_SCHEMA, CAP_STATUS_SCHEMA,
+    gpu_status, gpu_evict, gpu_acquire, gpu_renew, gpu_release,
+    cap_status, cap_resolve, cap_acquire, cap_renew, cap_release,
+    fleet_gpu_command, fleet_cap_command,
 )
 
 from fleet.fleet_cli import (

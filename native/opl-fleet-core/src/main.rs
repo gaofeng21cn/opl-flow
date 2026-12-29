@@ -1,3 +1,4 @@
+mod gpu_arbiter;
 mod sqlite_ffi;
 
 use serde_json::{json, Map, Value};
@@ -76,6 +77,7 @@ enum FastCommand {
         status: Option<String>,
         since: Option<String>,
     },
+    Gpu(gpu_arbiter::GpuCommand),
 }
 
 fn now_utc_micros() -> i64 {
@@ -1556,6 +1558,7 @@ fn parse_fast_cli(args: &[String], home: &Path) -> Result<(RootOpts, FastCommand
                 _ => Err(DispatchOutcome::Fallback),
             }
         }
+        "gpu" | "cap" => Ok((root, FastCommand::Gpu(gpu_arbiter::parse_gpu_or_cap_cli(cmd, args, i)?))),
         _ => Err(DispatchOutcome::Fallback),
     }
 }
@@ -1645,7 +1648,7 @@ fn exec_fallback_to_python(raw_args: &[String]) -> ! {
     process::exit(1);
 }
 
-fn run_fast(raw_args: &[String]) -> Result<Value, DispatchOutcome> {
+fn run_fast(raw_args: &[String]) -> Result<(i32, Value), DispatchOutcome> {
     if matches!(
         env::var("OPL_FLEET_DISABLE_NATIVE")
             .unwrap_or_default()
@@ -1660,20 +1663,25 @@ fn run_fast(raw_args: &[String]) -> Result<Value, DispatchOutcome> {
     let (root_opts, cmd) = parse_fast_cli(raw_args, &home)?;
     match &cmd {
         FastCommand::WorkloadProbe { endpoints_json, timeout_ms } => {
-            return exec_workload_probe(endpoints_json, *timeout_ms).map_err(DispatchOutcome::FleetErr);
+            let val = exec_workload_probe(endpoints_json, *timeout_ms).map_err(DispatchOutcome::FleetErr)?;
+            return Ok((0, val));
         }
         FastCommand::WorkloadDrain { endpoint, timeout_ms, undrain } => {
-            return exec_workload_drain(endpoint, *timeout_ms, *undrain).map_err(DispatchOutcome::FleetErr);
+            let val = exec_workload_drain(endpoint, *timeout_ms, *undrain).map_err(DispatchOutcome::FleetErr)?;
+            return Ok((0, val));
         }
         FastCommand::WorkloadWol { mac, broadcast, port } => {
-            return exec_workload_wol(mac, broadcast, *port).map_err(DispatchOutcome::FleetErr);
+            let val = exec_workload_wol(mac, broadcast, *port).map_err(DispatchOutcome::FleetErr)?;
+            return Ok((0, val));
         }
         _ => {}
     }
-    let writes_state = matches!(
-        cmd,
-        FastCommand::LeaseRenew { .. } | FastCommand::LeaseRelease { .. } | FastCommand::LeaseReap { .. }
-    );
+    let writes_state = match &cmd {
+        FastCommand::LeaseRenew { .. } | FastCommand::LeaseRelease { .. } | FastCommand::LeaseReap { .. } => true,
+        FastCommand::Gpu(gcmd) => gpu_arbiter::gpu_command_writes_state(gcmd),
+        _ => false,
+    };
+    let has_custom_state_root = root_opts.state_root.is_some();
     let ctx = resolve_runtime_context(&root_opts, writes_state)?;
 
     match cmd {
@@ -1683,17 +1691,21 @@ fn run_fast(raw_args: &[String]) -> Result<Value, DispatchOutcome> {
             category,
             status,
             since,
-        } => exec_runs_query(
-            &ctx.state_root,
-            limit,
-            node.as_deref(),
-            category.as_deref(),
-            status.as_deref(),
-            since.as_deref(),
-        ),
+        } => {
+            let val = exec_runs_query(
+                &ctx.state_root,
+                limit,
+                node.as_deref(),
+                category.as_deref(),
+                status.as_deref(),
+                since.as_deref(),
+            )?;
+            Ok((0, val))
+        }
         FastCommand::LeaseShow { node_id } => {
             let ctrl = check_controller_guard(&ctx)?;
-            exec_lease_show(&ctx.state_root, &ctrl, node_id.as_deref())
+            let val = exec_lease_show(&ctx.state_root, &ctrl, node_id.as_deref())?;
+            Ok((0, val))
         }
         FastCommand::LeaseRenew {
             node_id,
@@ -1718,7 +1730,7 @@ fn run_fast(raw_args: &[String]) -> Result<Value, DispatchOutcome> {
                 None,
             )?;
             write_lease_cache_best_effort(&ctx.state_root, &ctrl);
-            Ok(res)
+            Ok((0, res))
         }
         FastCommand::LeaseRelease {
             node_id,
@@ -1739,20 +1751,24 @@ fn run_fast(raw_args: &[String]) -> Result<Value, DispatchOutcome> {
                 None,
             )?;
             write_lease_cache_best_effort(&ctx.state_root, &ctrl);
-            Ok(res)
+            Ok((0, res))
         }
         FastCommand::LeaseCacheSnapshot => {
             let ctrl = check_controller_guard(&ctx)?;
             let snap = exec_lease_show(&ctx.state_root, &ctrl, None)?;
             let cache_path = ctx.state_root.join("controller/lease_snapshot.json");
             write_atomic_json_0600(&cache_path, &snap).map_err(DispatchOutcome::FleetErr)?;
-            Ok(snap)
+            Ok((0, snap))
         }
         FastCommand::LeaseReap { node_id } => {
             let ctrl = check_controller_guard(&ctx)?;
             let res = exec_lease_reap(&ctx.state_root, &ctrl, node_id.as_deref(), None)?;
             write_lease_cache_best_effort(&ctx.state_root, &ctrl);
-            Ok(res)
+            Ok((0, res))
+        }
+        FastCommand::Gpu(gcmd) => {
+            let out = gpu_arbiter::exec_gpu_or_cap_command(&ctx, has_custom_state_root, gcmd)?;
+            Ok((out.code, out.body))
         }
         FastCommand::WorkloadProbe { .. } | FastCommand::WorkloadDrain { .. } | FastCommand::WorkloadWol { .. } => {
             Err(DispatchOutcome::Fallback)
@@ -1763,9 +1779,14 @@ fn run_fast(raw_args: &[String]) -> Result<Value, DispatchOutcome> {
 fn main() {
     let raw_args: Vec<String> = env::args().skip(1).collect();
     match run_fast(&raw_args) {
-        Ok(payload) => {
+        Ok((exit_code, payload)) => {
             match serde_json::to_string_pretty(&payload) {
-                Ok(rendered) => println!("{rendered}"),
+                Ok(rendered) => {
+                    println!("{rendered}");
+                    if exit_code != 0 {
+                        process::exit(exit_code);
+                    }
+                }
                 Err(e) => {
                     let ts = format_utc_micros(now_utc_micros(), false);
                     eprintln!("[{ts}] opl-fleet failed: {e}");

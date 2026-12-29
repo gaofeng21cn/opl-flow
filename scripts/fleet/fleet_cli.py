@@ -757,6 +757,8 @@ runner_app = _typer()
 lease_app = _typer()
 model_app = _typer("stage NAS model weights locally, inspect cache usage, or evict idle models")
 workload_app = _typer("deploy, sync, probe health, audit guardrails, or drive keepawake across compute workloads")
+gpu_app = _typer("inspect real-time GPU/VRAM telemetry, evict idle peers, or manage GPU leases")
+cap_app = _typer("acquire, renew, release, or inspect declarative AI capability endpoints")
 
 dispatch_app.add_typer(dispatch_group_app, name="group")
 for _name, _sub in (
@@ -764,6 +766,7 @@ for _name, _sub in (
     ("workspace", workspace_app), ("data-job", data_job_app), ("dispatch", dispatch_app),
     ("power", power_app), ("runner", runner_app), ("lease", lease_app),
     ("model", model_app), ("workload", workload_app),
+    ("gpu", gpu_app), ("cap", cap_app),
 ):
     cli_app.add_typer(_sub, name=_name)
 
@@ -1336,13 +1339,165 @@ def _cmd_workload_keepawake(
     return _ns(ctx, "workload", workload_action="keepawake")
 
 
+OnBusyChoice = Literal["failover", "wait", "reject"]
+
+
+@gpu_app.command("status", help="inspect GPU/VRAM telemetry across registered CUDA nodes (4s atomic snapshot by default)")
+def _cmd_gpu_status(
+    ctx: typer.Context,
+    node_id: Annotated[str | None, typer.Argument()] = None,
+    node: str | None = None,
+    fresh: Annotated[bool, typer.Option("--fresh", help="bypass snapshot cache and live-probe LAN endpoints")] = False,
+) -> argparse.Namespace:
+    return _ns(ctx, "gpu", gpu_action="status")
+
+
+@gpu_app.command("probe", help="live-probe GPU endpoints without writing cache")
+def _cmd_gpu_probe(
+    ctx: typer.Context,
+    node_id: Annotated[str | None, typer.Argument()] = None,
+    node: str | None = None,
+) -> argparse.Namespace:
+    return _ns(ctx, "gpu", gpu_action="probe", fresh=True)
+
+
+@gpu_app.command("evict", help="cooperatively unload confirmed-idle CUDA services on a target node")
+def _cmd_gpu_evict(
+    ctx: typer.Context,
+    node: ReqStr,
+    exclude: str | None = None,
+    force_idle_only: Annotated[bool, typer.Option("--force-idle-only")] = True,
+) -> argparse.Namespace:
+    return _ns(ctx, "gpu", gpu_action="evict")
+
+
+@gpu_app.command("acquire", help="acquire a unified GPU lease for a raw CUDA service workload")
+def _cmd_gpu_acquire(
+    ctx: typer.Context,
+    workload: ReqStr,
+    node: str = "auto",
+    min_vram_gb: int | None = None,
+    priority: int = 800,
+    ttl: int = 300,
+    owner_task: str | None = None,
+    on_busy: OnBusyChoice = "failover",
+    wait_timeout: int = 60,
+    include_on_demand: Annotated[bool, typer.Option("--include-on-demand/--no-include-on-demand")] = True,
+    allow_wake: Annotated[bool, typer.Option("--allow-wake")] = False,
+) -> argparse.Namespace:
+    return _ns(ctx, "gpu", gpu_action="acquire")
+
+
+@gpu_app.command("renew", help="renew an active GPU lease")
+def _cmd_gpu_renew(
+    ctx: typer.Context,
+    node: ReqStr,
+    lease_id: ReqStr,
+    generation: ReqInt,
+    nonce: ReqStr,
+    owner_task: ReqStr,
+    ttl_seconds: int = 300,
+) -> argparse.Namespace:
+    return _ns(ctx, "gpu", gpu_action="renew")
+
+
+@gpu_app.command("release", help="release an active GPU lease (sticky warm by default)")
+def _cmd_gpu_release(
+    ctx: typer.Context,
+    node: ReqStr,
+    lease_id: ReqStr,
+    generation: ReqInt,
+    nonce: ReqStr,
+    owner_task: ReqStr,
+    unload_self: Annotated[bool, typer.Option("--unload-self")] = False,
+) -> argparse.Namespace:
+    return _ns(ctx, "gpu", gpu_action="release")
+
+
+@cap_app.command("status", help="inspect capability routing scores and warm-affinity state")
+def _cmd_cap_status(
+    ctx: typer.Context,
+    capability: Annotated[str | None, typer.Argument()] = None,
+    fresh: Annotated[bool, typer.Option("--fresh")] = False,
+) -> argparse.Namespace:
+    return _ns(ctx, "cap", cap_action="status")
+
+
+@cap_app.command("resolve", help="read-only preview of best candidate node and endpoint for a capability")
+def _cmd_cap_resolve(
+    ctx: typer.Context,
+    capability: str,
+    node: str = "auto",
+    fresh: Annotated[bool, typer.Option("--fresh")] = False,
+) -> argparse.Namespace:
+    return _ns(ctx, "cap", cap_action="resolve")
+
+
+@cap_app.command("acquire", help="acquire a capability endpoint with warm-model affinity and cooperative idle eviction")
+def _cmd_cap_acquire(
+    ctx: typer.Context,
+    capability: str,
+    node: str = "auto",
+    on_busy: OnBusyChoice = "failover",
+    wait_timeout: int = 60,
+    priority: int = 800,
+    ttl: int = 300,
+    owner_task: str | None = None,
+    include_on_demand: Annotated[bool, typer.Option("--include-on-demand/--no-include-on-demand")] = True,
+    allow_wake: Annotated[bool, typer.Option("--allow-wake")] = False,
+) -> argparse.Namespace:
+    return _ns(ctx, "cap", cap_action="acquire")
+
+
+@cap_app.command("renew", help="renew an active capability lease")
+def _cmd_cap_renew(
+    ctx: typer.Context,
+    node: ReqStr,
+    lease_id: ReqStr,
+    generation: ReqInt,
+    nonce: ReqStr,
+    owner_task: ReqStr,
+    ttl_seconds: int = 300,
+) -> argparse.Namespace:
+    return _ns(ctx, "cap", cap_action="renew")
+
+
+@cap_app.command("release", help="release an active capability lease")
+def _cmd_cap_release(
+    ctx: typer.Context,
+    node: ReqStr,
+    lease_id: ReqStr,
+    generation: ReqInt,
+    nonce: ReqStr,
+    owner_task: ReqStr,
+    unload_self: Annotated[bool, typer.Option("--unload-self")] = False,
+) -> argparse.Namespace:
+    return _ns(ctx, "cap", cap_action="release")
+
+
 @cli_app.command("record", hidden=True)
 def _cmd_record(ctx: typer.Context, state_root: ReqPath, payload_b64: ReqStr) -> argparse.Namespace:
     return _ns(ctx, "record")
 
 
+def _reject_deprecated_gpu_cap_flags(raw: list[str]) -> None:
+    idx = 0
+    while idx < len(raw) and raw[idx].startswith("-"):
+        if "=" not in raw[idx] and raw[idx] in {"--instance", "--instance-pointer", "--routes", "--state-root"}:
+            idx += 1
+        idx += 1
+    if idx < len(raw) and raw[idx] in {"gpu", "cap"}:
+        for tok in raw[idx + 1 :]:
+            flag = tok.split("=", 1)[0]
+            if flag in {"--json", "--allow-interactive"}:
+                raise FleetError(
+                    f"deprecated option {flag} is forbidden; opl-fleet emits native JSON by default"
+                )
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     raw = list(sys.argv[1:] if argv is None else argv)
+    _reject_deprecated_gpu_cap_flags(raw)
     try:
         parsed = cli_app(raw, prog_name="opl-fleet", standalone_mode=False)
     except typer.Exit as exc:
@@ -1379,6 +1534,8 @@ def writes_instance_state(args: argparse.Namespace) -> bool:
         "dispatch": ("dispatch_action", {"acquire", "execute", "release", "run", "complete"}),
         "lease": ("lease_action", {"acquire", "renew", "release", "reap"}),
         "runner": ("runner_action", {"start", "stop", "renew"}),
+        "gpu": ("gpu_action", {"acquire", "renew", "release", "evict"}),
+        "cap": ("cap_action", {"acquire", "renew", "release"}),
     }
     if args.action == "run":
         return not getattr(args, "dry_run", False)
@@ -1624,6 +1781,12 @@ def _main_in_context(args: argparse.Namespace) -> int:
     if args.action == "workload":
         from . import fleet_workload
         return fleet_workload.fleet_workload_command(args)
+    if args.action == "gpu":
+        from . import fleet_gpu
+        return fleet_gpu.fleet_gpu_command(args)
+    if args.action == "cap":
+        from . import fleet_gpu
+        return fleet_gpu.fleet_cap_command(args)
     if args.action == "lease":
         if args.lease_action == "show":
             return fleet_lease_show(args)
