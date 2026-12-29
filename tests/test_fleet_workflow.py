@@ -368,6 +368,60 @@ class FleetWorkflowTests(unittest.TestCase):
         args = fleet.parse_args(["workflow", "record-projection", "--flow-commit", self.revision, "--source-sha256", "a" * 64])
         self.assertEqual(args.workflow_action, "record-projection")
 
+    def test_reconcile_treats_flagship_projection_required_as_advisory(self):
+        from fleet import fleet_reconcile as rec
+
+        state_root = self.codex / "state"
+        state_root.mkdir(parents=True, exist_ok=True)
+        cases = [
+            (
+                {"schema": "opl_fleet_workflow.v1", "role": "flagship", "state": "PROJECTION_REQUIRED"},
+                "CURRENT",
+                [],
+                True,
+            ),
+            (
+                {"schema": "opl_fleet_workflow.v1", "role": "receiver", "state": "APPLY_FAILED"},
+                "UPDATE_REQUIRED",
+                ["workflow.apply_failed"],
+                False,
+            ),
+            (
+                {"schema": "opl_fleet_workflow.v1", "role": "receiver", "state": "PROJECTION_REQUIRED"},
+                "UPDATE_REQUIRED",
+                ["workflow.projection_required"],
+                False,
+            ),
+        ]
+        for wf_payload, expected_state, expected_drift, expect_advisory in cases:
+            with (
+                mock.patch.object(rec, "STATE_ROOT", state_root),
+                mock.patch.object(rec, "checkout_commit", return_value=self.revision),
+                mock.patch.object(rec, "update_flow", return_value=self.revision),
+                mock.patch.object(rec, "update_control", return_value=self.revision),
+                mock.patch.object(rec, "manifest", return_value=self.spec),
+                mock.patch.object(workflow, "reconcile_workflow", return_value=wf_payload),
+                mock.patch.object(rec, "reconcile_pets"),
+                mock.patch.object(rec, "install_runner", return_value=self.revision),
+                mock.patch.object(rec, "fetch_skill_reference", return_value={}),
+                mock.patch.object(rec, "reconcile_flow_experience_baseline", return_value={"status": "current"}),
+                mock.patch.object(rec, "is_native_runner_mode", return_value=True),
+                mock.patch.object(rec, "node_identity", return_value="fictional-gpu-a"),
+                mock.patch.object(rec, "node_registry", return_value=self.registry),
+                mock.patch.object(
+                    rec,
+                    "reconcile_workspace_repositories",
+                    return_value={"schema": "opl_fleet_repository_readback.v1", "state": "CURRENT", "attention_count": 0, "repositories": []},
+                ),
+                mock.patch.object(rec, "collect_inventory", return_value={"schema": "codex_fleet_inventory.v1"}),
+            ):
+                receipt = rec.reconcile(report=False, install_required=False)
+            self.assertEqual(receipt["state"], expected_state)
+            self.assertEqual(receipt["drift"], expected_drift)
+            notes_doc = json.loads((state_root / "reconcile-notes.json").read_text())
+            has_advisory = any("workflow projection advisory" in n for n in notes_doc["notes"])
+            self.assertEqual(has_advisory, expect_advisory)
+
 
 if __name__ == "__main__":
     unittest.main()
