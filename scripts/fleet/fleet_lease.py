@@ -263,6 +263,8 @@ class _LeaseModel(BaseModel):
     slots: Annotated[StrictInt, Field(ge=1, le=MAX_NODE_SLOTS)] = 1
     exclusive_node: StrictBool = True
     exclusive_tags: list[Annotated[StrictStr, Field(pattern=r"^[a-z0-9_-]{1,40}$")]] = Field(default_factory=list)
+    capability: StrictStr | None = None
+    service_id: StrictStr | None = None
 
     @field_validator("exclusive_tags")
     @classmethod

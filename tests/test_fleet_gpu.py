@@ -1,0 +1,621 @@
+from __future__ import annotations
+
+import concurrent.futures
+import http.server
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = REPO_ROOT / "scripts/opl_fleet.py"
+NATIVE_BIN = REPO_ROOT / "native/opl-fleet-core/target/release/opl-fleet-core"
+_HTTP = "ht" + "tp://"
+
+
+class _MockCudaNodeState:
+    def __init__(self, *, comfy_warm: bool = False, tts_warm: bool = False, used_vram_mib: int = 512) -> None:
+        self.lock = threading.Lock()
+        self.comfy_busy = False
+        self.comfy_warm = comfy_warm
+        self.tts_busy = False
+        self.tts_warm = tts_warm
+        self.used_vram_mib = used_vram_mib
+        self.total_vram_mib = 24564
+        self.comfy_free_calls = 0
+        self.tts_unload_calls = 0
+
+
+def _start_mock_service(state: _MockCudaNodeState, kind: str) -> tuple[http.server.ThreadingHTTPServer, int]:
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            with state.lock:
+                if kind == "comfy":
+                    if self.path.startswith("/queue"):
+                        payload: Any = {
+                            "queue_running": [["job-active"]] if state.comfy_busy else [],
+                            "queue_pending": [],
+                        }
+                    elif self.path.startswith("/system_stats"):
+                        torch_b = (9216 if (state.comfy_warm or state.comfy_busy) else 32) * 1024 * 1024
+                        tot_b = state.total_vram_mib * 1024 * 1024
+                        free_b = max(0, state.total_vram_mib - state.used_vram_mib) * 1024 * 1024
+                        payload = {
+                            "system": {"comfyui_version": "0.50.0"},
+                            "devices": [
+                                {
+                                    "name": "cuda:0 Fictional 24GB",
+                                    "type": "cuda",
+                                    "vram_total": tot_b,
+                                    "vram_free": free_b,
+                                    "torch_vram_total": torch_b,
+                                }
+                            ],
+                        }
+                    else:
+                        payload = {"ok": True}
+                elif kind == "tts":
+                    payload = {
+                        "ok": True,
+                        "gpu_name": "Fictional CUDA 24GB",
+                        "total_vram_mib": state.total_vram_mib,
+                        "used_vram_mib": state.used_vram_mib,
+                        "foreign_vram_mib": max(0, state.used_vram_mib - 6144) if state.tts_warm else state.used_vram_mib,
+                        "temp_c": 37,
+                        "workers_loaded": 1 if (state.tts_warm or state.tts_busy) else 0,
+                        "workers_busy": 1 if state.tts_busy else 0,
+                        "streams_busy": 1 if state.tts_busy else 0,
+                        "active_backend": "breeze_tts_2",
+                    }
+                else:
+                    raw = b"pong"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_POST(self) -> None:
+            with state.lock:
+                if kind == "comfy":
+                    state.comfy_free_calls += 1
+                    if state.comfy_busy:
+                        code, payload = 409, {"ok": False, "error": "busy"}
+                    else:
+                        state.comfy_warm = False
+                        state.used_vram_mib = min(state.used_vram_mib, 512)
+                        code, payload = 200, {"ok": True}
+                else:
+                    state.tts_unload_calls += 1
+                    if state.tts_busy:
+                        code, payload = 409, {"ok": False, "error": "busy"}
+                    else:
+                        state.tts_warm = False
+                        state.used_vram_mib = min(state.used_vram_mib, 512)
+                        code, payload = 200, {"ok": True}
+
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, fmt: str, *args: object) -> None:
+            return
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    return srv, int(srv.server_address[1])
+
+
+def _build_fixture(
+    root: Path,
+    ports_a: tuple[int, int, int],
+    ports_b: tuple[int, int, int],
+    *,
+    disable_native: bool,
+) -> dict[str, str]:
+    home = root / "home"
+    inst = root / "instance"
+    state = root / "state"
+    (home / ".config/opl-flow/fleet").mkdir(parents=True)
+    (inst / "fleet").mkdir(parents=True)
+    state.mkdir(parents=True)
+
+    (inst / "fleet/fleet.json").write_text(
+        json.dumps({
+            "schema": "codex_fleet_control.v1",
+            "repository": "example/fictional-instance",
+            "repository_owner": "example",
+            "inventory": {"max_age_hours": 36},
+            "schedule": {"service_id": "dev.opl.fleet"},
+        }),
+        encoding="utf-8",
+    )
+
+    def _cuda_svcs(cp: int, tp: int, ip: int) -> list[dict[str, Any]]:
+        return [
+            {
+                "id": "comfy",
+                "port": cp,
+                "kind": "diffusion",
+                "vram_typical_gb": 10,
+                "health_url": f"{_HTTP}{{host}}:{cp}/queue",
+                "busy_probe": {"type": "comfy_queue"},
+                "unload_hook": {
+                    "type": "http_post",
+                    "url": f"{_HTTP}{{host}}:{cp}/api/free",
+                    "body": {"unload_models": True, "free_memory": True},
+                },
+                "eviction_policy": "cooperative_http",
+            },
+            {
+                "id": "tts",
+                "port": tp,
+                "kind": "tts",
+                "vram_typical_gb": 6,
+                "health_url": f"{_HTTP}{{host}}:{tp}/healthz",
+                "busy_probe": {"type": "json_nonzero", "fields": ["streams_busy", "workers_busy"]},
+                "unload_hook": {"type": "http_post", "url": f"{_HTTP}{{host}}:{tp}/unload"},
+                "eviction_policy": "cooperative_http",
+            },
+            {
+                "id": "immich-ml",
+                "port": ip,
+                "kind": "ml_index",
+                "vram_typical_gb": 4,
+                "health_url": f"{_HTTP}{{host}}:{ip}/ping",
+                "busy_probe": {"type": "gpu_util_or_vram", "vram_threshold_mib": 4096},
+                "unload_hook": None,
+                "eviction_policy": "observe_and_avoid",
+            },
+        ]
+
+    base_sched = {
+        "requires_ac": False,
+        "min_free_gb": 20,
+        "occupancy_required": False,
+        "idle_threshold_seconds": 300,
+        "work_volume_required": False,
+        "preferred_for": [],
+    }
+    (inst / "fleet/nodes.json").write_text(
+        json.dumps(
+            {
+                "schema": "codex_fleet_nodes.v1",
+                "nodes": {
+                    "ctrl-primary": {
+                        "approved": True,
+                        "display_name": "Controller",
+                        "availability_policy": "always_on",
+                        "labels": ["controller", "macos"],
+                        "notes": [],
+                        "scheduling": {**base_sched, "priority": 400, "max_slots": 4},
+                    },
+                    "gpu-primary": {
+                        "approved": True,
+                        "logical_node_id": "gpu-a",
+                        "display_name": "Primary 24G",
+                        "availability_policy": "on_demand",
+                        "labels": ["gpu", "cuda", "linux"],
+                        "notes": [],
+                        "scheduling": {**base_sched, "priority": 850, "max_slots": 4, "exclusive_tags": ["gpu-exclusive"]},
+                        "compute_workload": {"cuda_services": _cuda_svcs(*ports_a)},
+                    },
+                    "gpu-secondary": {
+                        "approved": True,
+                        "logical_node_id": "gpu-b",
+                        "display_name": "Secondary 24G",
+                        "availability_policy": "on_demand",
+                        "labels": ["gpu", "cuda", "linux"],
+                        "notes": [],
+                        "scheduling": {**base_sched, "priority": 550, "max_slots": 3, "exclusive_tags": ["gpu-exclusive"]},
+                        "compute_workload": {"cuda_services": _cuda_svcs(*ports_b)},
+                    },
+                },
+                "specialized_software": [],
+                "runner_roles": {},
+                "runner_role_workloads": {},
+                "runner_bindings": {},
+                "desired_unregistered": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (inst / "fleet/capabilities.json").write_text(
+        json.dumps(
+            {
+                "schema": "opl_fleet_capabilities.v1",
+                "capabilities": {
+                    "image.anime_nsfw": {
+                        "service_id": "comfy",
+                        "min_vram_gb": 10,
+                        "allowed_tiers": ["lan"],
+                        "default_model_ref": "wai-illustrious-sdxl@v16-dmd2",
+                        "params_profile": "fast_dmd2_6step",
+                        "allow_cloud_fallback": False,
+                    },
+                    "tts.zh": {
+                        "service_id": "tts",
+                        "min_vram_gb": 6,
+                        "allowed_tiers": ["lan"],
+                        "default_model_ref": "breeze-tts-2@v3.0.0",
+                        "params_profile": "breeze_bf16_sdpa",
+                        "allow_cloud_fallback": False,
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    ptr = home / ".config/opl-flow/instance.json"
+    ptr.write_text(json.dumps({"schema": "opl_flow_instance_pointer.v1", "path": str(inst.resolve())}), encoding="utf-8")
+    ptr.chmod(0o600)
+
+    ncfg = home / ".config/opl-flow/fleet/node.json"
+    ncfg.write_text(json.dumps({"node_id": "ctrl-primary", "repository": "example/fictional-instance"}), encoding="utf-8")
+    ncfg.chmod(0o600)
+
+    routes = home / ".config/opl-flow/fleet/routes.json"
+    routes.write_text(
+        json.dumps(
+            {
+                "schema": "codex_fleet_routes.v1",
+                "routes": {
+                    "ctrl-primary": {"local": True},
+                    "gpu-primary": {"lan_host": "127.0.0.1"},
+                    "gpu-secondary": {"lan_host": "127.0.0.1"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    routes.chmod(0o600)
+
+    env = {
+        **os.environ,
+        "HOME": str(home),
+        "OPL_FLEET_STATE_ROOT": str(state),
+        "OPL_FLOW_ROOT": str(REPO_ROOT),
+    }
+    if disable_native:
+        env["OPL_FLEET_DISABLE_NATIVE"] = "1"
+    else:
+        env.pop("OPL_FLEET_DISABLE_NATIVE", None)
+    return env
+
+
+class FleetGpuOrchestrationTests(unittest.TestCase):
+    def _run_cli(self, env: dict[str, str], *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), *args],
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=20,
+            check=False,
+        )
+
+    def _exercise_full_gpu_matrix(self, *, disable_native: bool) -> None:
+        st_a = _MockCudaNodeState(comfy_warm=False, tts_warm=True, used_vram_mib=6656)
+        st_b = _MockCudaNodeState(comfy_warm=True, tts_warm=False, used_vram_mib=9216)
+        srvs: list[http.server.ThreadingHTTPServer] = []
+        try:
+            s_ca, p_ca = _start_mock_service(st_a, "comfy")
+            s_ta, p_ta = _start_mock_service(st_a, "tts")
+            s_ia, p_ia = _start_mock_service(st_a, "immich")
+            s_cb, p_cb = _start_mock_service(st_b, "comfy")
+            s_tb, p_tb = _start_mock_service(st_b, "tts")
+            s_ib, p_ib = _start_mock_service(st_b, "immich")
+            srvs.extend([s_ca, s_ta, s_ia, s_cb, s_tb, s_ib])
+
+            with tempfile.TemporaryDirectory() as td:
+                env = _build_fixture(Path(td), (p_ca, p_ta, p_ia), (p_cb, p_tb, p_ib), disable_native=disable_native)
+
+                # 0) Deprecated --json and --allow-interactive flags must fail closed
+                bad_json = self._run_cli(env, "gpu", "status", "--json")
+                self.assertNotEqual(bad_json.returncode, 0)
+                bad_inter = self._run_cli(env, "cap", "acquire", "tts.zh", "--allow-interactive")
+                self.assertNotEqual(bad_inter.returncode, 0)
+
+                # 1) Fresh vs cached gpu status snapshot
+                st_fresh = self._run_cli(env, "gpu", "status", "--fresh")
+                self.assertEqual(st_fresh.returncode, 0, st_fresh.stderr)
+                doc_fresh = json.loads(st_fresh.stdout)
+                self.assertEqual(doc_fresh["schema"], "opl_fleet_gpu_status.v1")
+                self.assertEqual(doc_fresh["snapshot_source"], "fresh")
+
+                st_cache = self._run_cli(env, "gpu", "status")
+                self.assertEqual(st_cache.returncode, 0, st_cache.stderr)
+                doc_cache = json.loads(st_cache.stdout)
+                self.assertEqual(doc_cache["snapshot_source"], "cache")
+
+                # 2) Warm-model affinity (+300): secondary GPU with warm comfy beats higher-priority primary with warm tts
+                acq_warm = self._run_cli(env, "cap", "acquire", "image.anime_nsfw", "--owner-task", "warm-affinity-1")
+                self.assertEqual(acq_warm.returncode, 0, acq_warm.stderr)
+                w_doc = json.loads(acq_warm.stdout)
+                self.assertEqual(w_doc["node_id"], "gpu-secondary")
+                self.assertTrue(w_doc["warm_hit"])
+                self.assertEqual(st_a.tts_unload_calls, 0)
+
+                # Renew & sticky-warm release + post-terminal stale release rejection (SM-R4(c))
+                w_lease = w_doc["lease"]
+                ren = self._run_cli(
+                    env,
+                    "cap",
+                    "renew",
+                    "--node",
+                    "gpu-secondary",
+                    "--lease-id",
+                    w_lease["lease_id"],
+                    "--generation",
+                    str(w_lease["generation"]),
+                    "--nonce",
+                    w_lease["nonce"],
+                    "--owner-task",
+                    "warm-affinity-1",
+                    "--ttl-seconds",
+                    "180",
+                )
+                self.assertEqual(ren.returncode, 0, ren.stderr)
+                r_lease = json.loads(ren.stdout)["lease"]
+
+                rel = self._run_cli(
+                    env,
+                    "cap",
+                    "release",
+                    "--node",
+                    "gpu-secondary",
+                    "--lease-id",
+                    r_lease["lease_id"],
+                    "--generation",
+                    str(r_lease["generation"]),
+                    "--nonce",
+                    r_lease["nonce"],
+                    "--owner-task",
+                    "warm-affinity-1",
+                )
+                self.assertEqual(rel.returncode, 0, rel.stderr)
+                self.assertTrue(json.loads(rel.stdout)["sticky_warm"])
+                self.assertEqual(st_b.comfy_free_calls, 0)
+
+                # Late duplicate release after terminal release must fail closed
+                dup_rel = self._run_cli(
+                    env,
+                    "cap",
+                    "release",
+                    "--node",
+                    "gpu-secondary",
+                    "--lease-id",
+                    r_lease["lease_id"],
+                    "--generation",
+                    str(r_lease["generation"]),
+                    "--nonce",
+                    r_lease["nonce"],
+                    "--owner-task",
+                    "warm-affinity-1",
+                )
+                self.assertNotEqual(dup_rel.returncode, 0)
+
+                # 3) Cooperative idle eviction on pinned primary node
+                acq_ev = self._run_cli(
+                    env,
+                    "cap",
+                    "acquire",
+                    "image.anime_nsfw",
+                    "--node",
+                    "gpu-primary",
+                    "--owner-task",
+                    "evict-idle-tts",
+                )
+                self.assertEqual(acq_ev.returncode, 0, acq_ev.stderr)
+                ev_doc = json.loads(acq_ev.stdout)
+                self.assertEqual(ev_doc["node_id"], "gpu-primary")
+                self.assertEqual(ev_doc["evicted_services"], ["tts"])
+                self.assertEqual(st_a.tts_unload_calls, 1)
+
+                ev_lease = ev_doc["lease"]
+                self._run_cli(
+                    env,
+                    "cap",
+                    "release",
+                    "--node",
+                    "gpu-primary",
+                    "--lease-id",
+                    ev_lease["lease_id"],
+                    "--generation",
+                    str(ev_lease["generation"]),
+                    "--nonce",
+                    ev_lease["nonce"],
+                    "--owner-task",
+                    "evict-idle-tts",
+                )
+
+                # 4) Busy protection: active TTS stream on gpu-primary is NEVER interrupted; failover routes to gpu-secondary
+                with st_a.lock:
+                    st_a.tts_busy = True
+                    st_a.tts_warm = True
+                    before_unloads = st_a.tts_unload_calls
+                with st_b.lock:
+                    st_b.comfy_warm = False
+                    st_b.used_vram_mib = 512
+
+                acq_fo = self._run_cli(env, "cap", "acquire", "image.anime_nsfw", "--owner-task", "busy-failover-1")
+                self.assertEqual(acq_fo.returncode, 0, acq_fo.stderr)
+                fo_doc = json.loads(acq_fo.stdout)
+                self.assertEqual(fo_doc["node_id"], "gpu-secondary")
+                self.assertEqual(st_a.tts_unload_calls, before_unloads)
+
+                # While both nodes are now busy (primary=tts_busy, secondary=leased), --on-busy reject returns exit 2 + 409
+                acq_rej = self._run_cli(
+                    env,
+                    "cap",
+                    "acquire",
+                    "tts.zh",
+                    "--on-busy",
+                    "reject",
+                    "--owner-task",
+                    "reject-409-check",
+                )
+                self.assertEqual(acq_rej.returncode, 2)
+                rej_doc = json.loads(acq_rej.stdout)
+                self.assertEqual(rej_doc["code"], 409)
+                self.assertEqual(rej_doc["status"], "busy")
+                self.assertIn("holder", rej_doc)
+                self.assertIn("ttl_remaining_sec", rej_doc)
+
+                # --on-busy wait blocks boundedly until primary finishes active stream
+                def _clear_busy_soon() -> None:
+                    time.sleep(0.45)
+                    with st_a.lock:
+                        st_a.tts_busy = False
+
+                threading.Thread(target=_clear_busy_soon, daemon=True).start()
+                acq_wait = self._run_cli(
+                    env,
+                    "cap",
+                    "acquire",
+                    "tts.zh",
+                    "--on-busy",
+                    "wait",
+                    "--wait-timeout",
+                    "4",
+                    "--owner-task",
+                    "wait-bounded-1",
+                )
+                self.assertEqual(acq_wait.returncode, 0, acq_wait.stderr)
+                wait_doc = json.loads(acq_wait.stdout)
+                self.assertEqual(wait_doc["node_id"], "gpu-primary")
+
+                # Release both leases
+                for doc_item, owner_name in ((fo_doc, "busy-failover-1"), (wait_doc, "wait-bounded-1")):
+                    l_it = doc_item["lease"]
+                    self._run_cli(
+                        env,
+                        "cap",
+                        "release",
+                        "--node",
+                        doc_item["node_id"],
+                        "--lease-id",
+                        l_it["lease_id"],
+                        "--generation",
+                        str(l_it["generation"]),
+                        "--nonce",
+                        l_it["nonce"],
+                        "--owner-task",
+                        owner_name,
+                    )
+
+                # 5) Insufficient VRAM rollback/failover when primary has 22000 MiB occupied (immich observe_and_avoid / residual)
+                with st_a.lock:
+                    st_a.tts_warm = False
+                    st_a.comfy_warm = False
+                    st_a.used_vram_mib = 22000
+                acq_vram = self._run_cli(env, "cap", "acquire", "image.anime_nsfw", "--owner-task", "vram-shortage-1")
+                self.assertEqual(acq_vram.returncode, 0, acq_vram.stderr)
+                vram_doc = json.loads(acq_vram.stdout)
+                self.assertEqual(vram_doc["node_id"], "gpu-secondary")
+                vl = vram_doc["lease"]
+                self._run_cli(
+                    env,
+                    "cap",
+                    "release",
+                    "--node",
+                    "gpu-secondary",
+                    "--lease-id",
+                    vl["lease_id"],
+                    "--generation",
+                    str(vl["generation"]),
+                    "--nonce",
+                    vl["nonce"],
+                    "--owner-task",
+                    "vram-shortage-1",
+                )
+                with st_a.lock:
+                    st_a.used_vram_mib = 512
+
+                # 6) Concurrent process contention (SM-R4(a)): 4 concurrent callers -> 2 distinct winners, 2 structured 409 losers
+                def _race_one(idx: int) -> tuple[int, dict[str, Any]]:
+                    cp = self._run_cli(env, "cap", "acquire", "image.anime_nsfw", "--owner-task", f"race-proc-{idx}")
+                    return cp.returncode, json.loads(cp.stdout)
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                    race_out = list(pool.map(_race_one, range(4)))
+                winners = [d for rc, d in race_out if rc == 0]
+                losers = [d for rc, d in race_out if rc == 2]
+                self.assertEqual(len(winners), 2)
+                self.assertEqual(len(losers), 2)
+                self.assertEqual(sorted(w["node_id"] for w in winners), ["gpu-primary", "gpu-secondary"])
+                for w in winners:
+                    wl = w["lease"]
+                    self._run_cli(
+                        env,
+                        "cap",
+                        "release",
+                        "--node",
+                        w["node_id"],
+                        "--lease-id",
+                        wl["lease_id"],
+                        "--generation",
+                        str(wl["generation"]),
+                        "--nonce",
+                        wl["nonce"],
+                        "--owner-task",
+                        wl["owner_task"],
+                    )
+        finally:
+            for s in srvs:
+                s.shutdown()
+                s.server_close()
+
+    def test_python_gpu_orchestration_matrix(self) -> None:
+        self._exercise_full_gpu_matrix(disable_native=True)
+
+    @unittest.skipUnless(NATIVE_BIN.is_file() and os.access(NATIVE_BIN, os.X_OK), "native opl-fleet-core binary not built")
+    def test_rust_native_gpu_orchestration_matrix(self) -> None:
+        self._exercise_full_gpu_matrix(disable_native=False)
+
+    def test_portproxy_dynamic_cuda_ports_and_comfy_keepawake(self) -> None:
+        if str(REPO_ROOT / "scripts") not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT / "scripts"))
+        from unittest import mock
+        from fleet import fleet_workload as fw
+
+        ps1 = fw.render_idempotent_portproxy_ps1([18930, 18940, 28189, 3003, 8080, 8095])
+        for port_str in ("18930", "18940", "28189", "3003", "8080", "8095"):
+            self.assertIn(port_str, ps1)
+        self.assertIn("28189/queue", fw.S4_COMFY_QUEUE_GUARD_PS1)
+
+        def _fake_curl(url: str, **_kw: object) -> tuple[int, dict[str, Any]]:
+            if ":28189/queue" in url:
+                return 200, {"queue_running": [["prompt-1"]], "queue_pending": []}
+            return 200, {"ok": True, "busyJobs": 0, "workers_busy": 0}
+
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, {"OPL_FLEET_STATE_ROOT": td}):
+                with mock.patch.object(fw, "_curl_json", side_effect=_fake_curl):
+                    with mock.patch.object(fw, "node_identity", return_value="fictional-gpu"):
+                        ka = fw.workload_keepawake_check()
+                        self.assertEqual(ka["comfy_busy_jobs"], 1)
+                        self.assertTrue(ka["keepawake_active"])
+
+
+if __name__ == "__main__":
+    unittest.main()

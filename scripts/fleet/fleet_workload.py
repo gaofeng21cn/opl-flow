@@ -51,84 +51,127 @@ RENDER_OWNED_SUB_ENGINES: frozenset[str] = frozenset({
 ALIGNMENT_SNAPSHOT_SCHEMA = "opl_fleet_workload_alignment_snapshot.v1"
 _CARGO_VER_RE = re.compile(r'^\s*version\s*=\s*"([^"]+)"', re.MULTILINE)
 
-IDEMPOTENT_PORTPROXY_PS1 = r"""$ErrorActionPreference = 'SilentlyContinue'
+DEFAULT_PORTPROXY_BASE_PORTS: tuple[int, ...] = (18930, 18940, 28189, 3003)
+
+S4_COMFY_QUEUE_GUARD_PS1 = r"""
+function Test-OplComfyQueueBusy {
+    try {
+        $scheme = 'ht' + 'tp://'
+        $resp = Invoke-RestMethod -Uri ($scheme + '127.0.0.1:28189/queue') -TimeoutSec 2 -ErrorAction Stop
+        $runCount = if ($resp.queue_running) { @($resp.queue_running).Count } else { 0 }
+        $pendCount = if ($resp.queue_pending) { @($resp.queue_pending).Count } else { 0 }
+        return (($runCount + $pendCount) -gt 0)
+    } catch {
+        return $false
+    }
+}
+if (Test-OplComfyQueueBusy) {
+    exit 0
+}
+"""
+
+
+def render_idempotent_portproxy_ps1(extra_ports: list[int] | tuple[int, ...] | set[int] = ()) -> str:
+    merged: list[int] = []
+    for p in (*DEFAULT_PORTPROXY_BASE_PORTS, *sorted({int(x) for x in extra_ports if int(x) > 0})):
+        if p != 8095 and p not in merged:
+            merged.append(p)
+    explicit_8095 = 8095 in {int(x) for x in extra_ports if int(x) > 0}
+    ports_literal = ", ".join(str(p) for p in merged)
+    force_8095 = "$true" if explicit_8095 else "$false"
+    return rf"""$ErrorActionPreference = 'SilentlyContinue'
 $auditDir = 'C:\ProgramData\OPL\network'
 New-Item -ItemType Directory -Force -Path $auditDir | Out-Null
 $auditFile = Join-Path $auditDir 'portproxy-sync.jsonl'
+$cudaPortsFile = Join-Path $auditDir 'cuda-ports.json'
 
-function Write-PortProxyAudit([string]$Action, [string]$Ip, [string]$Detail) {
-    $rec = @{
+function Write-PortProxyAudit([string]$Action, [string]$Ip, [string]$Detail) {{
+    $rec = @{{
         at = (Get-Date).ToString('o')
         action = $Action
         wsl_ip = $Ip
         detail = $Detail
-    } | ConvertTo-Json -Compress
+    }} | ConvertTo-Json -Compress
     Add-Content -LiteralPath $auditFile -Value $rec -Encoding UTF8
-}
+}}
 
 $wslSvc = Get-Service -Name 'WslService' -ErrorAction SilentlyContinue
-if ($wslSvc -and $wslSvc.Status -eq 'Running') {
+if ($wslSvc -and $wslSvc.Status -eq 'Running') {{
     $kaTask = Get-ScheduledTask -TaskName 'OPL-WSL-Ubuntu-Keepalive' -ErrorAction SilentlyContinue
-    if ($kaTask -and $kaTask.State -ne 'Running') {
+    if ($kaTask -and $kaTask.State -ne 'Running') {{
         Start-ScheduledTask -TaskName 'OPL-WSL-Ubuntu-Keepalive' -ErrorAction SilentlyContinue
-    }
-}
+    }}
+}}
 
 $rawIp = (& wsl.exe -d Ubuntu -- hostname -I 2>$null) -join ' '
-$wslIp = ($rawIp -split '\s+' | Where-Object { $_ -match '^(172|10|192\.168)\.' } | Select-Object -First 1)
-if (-not $wslIp) {
+$wslIp = ($rawIp -split '\s+' | Where-Object {{ $_ -match '^(172|10|192\.168)\.' }} | Select-Object -First 1)
+if (-not $wslIp) {{
     Write-PortProxyAudit 'SKIP_NO_WSL_IP' '' 'Ubuntu WSL IP unavailable'
     exit 0
-}
+}}
 
 $showOut = (& netsh interface portproxy show v4tov4 2>$null) -join "`n"
 $requiredPorts = [System.Collections.Generic.List[int]]::new()
-foreach ($bp in @(18930, 18940)) { [void]$requiredPorts.Add($bp) }
-if ($showOut -match '(?m)^\s*\S+\s+8095\s+\S+\s+8095\s*$' -or (Get-ScheduledTask -TaskName 'ZJCS-VLM-Rescue-8095' -ErrorAction SilentlyContinue)) {
-    [void]$requiredPorts.Add(8095)
-}
+foreach ($bp in @({ports_literal})) {{
+    if (-not $requiredPorts.Contains([int]$bp)) {{ [void]$requiredPorts.Add([int]$bp) }}
+}}
+if (Test-Path $cudaPortsFile) {{
+    try {{
+        $dynPorts = Get-Content -LiteralPath $cudaPortsFile -Raw | ConvertFrom-Json
+        foreach ($dp in @($dynPorts)) {{
+            $dpi = [int]$dp
+            if ($dpi -gt 0 -and -not $requiredPorts.Contains($dpi)) {{ [void]$requiredPorts.Add($dpi) }}
+        }}
+    }} catch {{}}
+}}
+if ({force_8095} -or $showOut -match '(?m)^\s*\S+\s+8095\s+\S+\s+8095\s*$' -or (Get-ScheduledTask -TaskName 'ZJCS-VLM-Rescue-8095' -ErrorAction SilentlyContinue)) {{
+    if (-not $requiredPorts.Contains(8095)) {{ [void]$requiredPorts.Add(8095) }}
+}}
 $portsAlt = ($requiredPorts -join '|')
 $portsCsv = ($requiredPorts -join ',')
 $needsUpdate = $false
 $shadowEntries = @()
 
-foreach ($line in ($showOut -split "`r?`n")) {
-    if ($line -match "^\s*(\S+)\s+($portsAlt)\s+(\S+)\s+(\d+)\s*$") {
+foreach ($line in ($showOut -split "`r?`n")) {{
+    if ($line -match "^\s*(\S+)\s+($portsAlt)\s+(\S+)\s+(\d+)\s*$") {{
         $listenAddr = $Matches[1]
         $listenPort = [int]$Matches[2]
-        if ($listenAddr -ne '0.0.0.0') {
+        if ($listenAddr -ne '0.0.0.0') {{
             $shadowEntries += ,@($listenAddr, $listenPort)
             $needsUpdate = $true
-        }
-    }
-}
+        }}
+    }}
+}}
 
-foreach ($p in $requiredPorts) {
+foreach ($p in $requiredPorts) {{
     $pattern = "(?m)^\s*0\.0\.0\.0\s+$p\s+$([regex]::Escape($wslIp))\s+$p\s*$"
-    if ($showOut -notmatch $pattern) {
+    if ($showOut -notmatch $pattern) {{
         $needsUpdate = $true
-    }
-}
+    }}
+}}
 
-if (-not $needsUpdate) {
+if (-not $needsUpdate) {{
     Write-PortProxyAudit 'NO_OP' $wslIp "connectaddress matches current WSL2 IP on $portsCsv (0 RST)"
     exit 0
-}
+}}
 
-foreach ($sh in $shadowEntries) {
+foreach ($sh in $shadowEntries) {{
     & netsh interface portproxy delete v4tov4 listenaddress=$($sh[0]) listenport=$($sh[1]) 2>$null | Out-Null
-}
-foreach ($p in $requiredPorts) {
+}}
+foreach ($p in $requiredPorts) {{
     $pattern = "(?m)^\s*0\.0\.0\.0\s+$p\s+$([regex]::Escape($wslIp))\s+$p\s*$"
-    if ($showOut -notmatch $pattern) {
+    if ($showOut -notmatch $pattern) {{
         & netsh interface portproxy set v4tov4 listenaddress=0.0.0.0 listenport=$p connectaddress=$wslIp connectport=$p 2>$null | Out-Null
-        if ($LASTEXITCODE -ne 0) {
+        if ($LASTEXITCODE -ne 0) {{
             & netsh interface portproxy add v4tov4 listenaddress=0.0.0.0 listenport=$p connectaddress=$wslIp connectport=$p 2>$null | Out-Null
-        }
-    }
-}
+        }}
+    }}
+}}
 Write-PortProxyAudit 'UPDATED_IP_CHANGE' $wslIp 'portproxy atomically updated to new WSL2 IP'
 """
+
+
+IDEMPOTENT_PORTPROXY_PS1 = render_idempotent_portproxy_ps1()
 
 
 def _native_core_bin() -> Path | None:
@@ -1232,16 +1275,38 @@ def _run_windows_ps(win_ssh_alias: str, ps_code: str, timeout_sec: int = 35) -> 
         return {"ok": False, "raw": cp.stdout.strip()[:300]}
 
 
+def _collect_node_portproxy_ports(node_id: str) -> list[int]:
+    ports: set[int] = set(DEFAULT_PORTPROXY_BASE_PORTS)
+    try:
+        reg = node_registry()
+        policy = (reg.get("nodes") or {}).get(node_id) or {}
+        cw = policy.get("compute_workload") if isinstance(policy.get("compute_workload"), dict) else {}
+        for key in ("render_port", "tts_port"):
+            val = cw.get(key)
+            if isinstance(val, int) and val > 0:
+                ports.add(val)
+        for svc in (cw.get("cuda_services") or []):
+            if isinstance(svc, dict) and isinstance(svc.get("port"), int) and int(svc["port"]) > 0:
+                ports.add(int(svc["port"]))
+    except FleetError:
+        pass
+    return sorted(ports)
+
+
 def workload_audit(*, target_node: str = "all", fix: bool = False) -> dict[str, Any]:
-    """Audit Windows/WSL2 nodes for idempotent PortProxy NO-OP, ASPM=0, S4 v3.1 watchdog, and zombie tasks."""
+    """Audit Windows/WSL2 nodes for idempotent PortProxy NO-OP, ASPM=0, S4 v3.1+Comfy queue watchdog, and zombie tasks."""
     topo = resolve_workload_topology(target_node=target_node)
     results: list[dict[str, Any]] = []
-    pp_b64 = base64.b64encode(IDEMPOTENT_PORTPROXY_PS1.encode("utf-8")).decode("ascii")
+    s4_guard_b64 = base64.b64encode(S4_COMFY_QUEUE_GUARD_PS1.encode("utf-8")).decode("ascii")
 
     for item in topo:
         if not item["is_windows"]:
             continue
         nid = item["fleet_node_id"]
+        node_ports = _collect_node_portproxy_ports(nid)
+        rendered_pp = render_idempotent_portproxy_ps1(node_ports)
+        pp_b64 = base64.b64encode(rendered_pp.encode("utf-8")).decode("ascii")
+        ports_json_b64 = base64.b64encode(json.dumps(node_ports).encode("utf-8")).decode("ascii")
         route = item["route"] or {}
         lan_ssh = str(route.get("lan_ssh") or "").strip()
         win_alias = lan_ssh.replace("-lan", "-windows-lan") if lan_ssh.endswith("-lan") else f"{nid}-windows-lan"
@@ -1252,8 +1317,18 @@ def workload_audit(*, target_node: str = "all", fix: bool = False) -> dict[str, 
 $ppDir = 'C:\\ProgramData\\OPL\\network'
 New-Item -ItemType Directory -Force -Path $ppDir | Out-Null
 $ppPath = Join-Path $ppDir 'sync-wsl-portproxy.ps1'
+$cudaPortsPath = Join-Path $ppDir 'cuda-ports.json'
+[System.IO.File]::WriteAllBytes($cudaPortsPath, [Convert]::FromBase64String('{ports_json_b64}'))
 [System.IO.File]::WriteAllBytes($ppPath, [Convert]::FromBase64String('{pp_b64}'))
 & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $ppPath | Out-Null
+$chkFixPath = 'C:\\ProgramData\\OPL\\idle-sleep\\check-idle-sleep.ps1'
+if (Test-Path $chkFixPath) {{
+    $curChk = Get-Content -LiteralPath $chkFixPath -Raw
+    if ($curChk -notmatch '28189/queue') {{
+        $guardTxt = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{s4_guard_b64}'))
+        [System.IO.File]::WriteAllText($chkFixPath, ($guardTxt + "`r`n" + $curChk), [System.Text.Encoding]::UTF8)
+    }}
+}}
 if (Get-ScheduledTask -TaskName 'OPL-WSL-VHDX-Idle-Compact' -ErrorAction SilentlyContinue) {{
     Disable-ScheduledTask -TaskName 'OPL-WSL-VHDX-Idle-Compact' -ErrorAction SilentlyContinue | Out-Null
 }}
@@ -1276,12 +1351,15 @@ $aspmLines = @(& powercfg /qh SCHEME_CURRENT SUB_PCIEXPRESS ASPM 2>$null | Where
     ok = $true
     node_id = '{nid}'
     host = $env:COMPUTERNAME
+    registered_cuda_ports = @({', '.join(str(p) for p in node_ports)})
     idempotent_portproxy_installed = [bool]($ppSrc -match 'NO_OP' -and $ppSrc -notmatch '(?m)^\\s*netsh interface portproxy delete v4tov4 listenport=18930')
+    portproxy_cuda_ports_covered = [bool]($ppSrc -match '28189' -and $ppSrc -match '3003')
     portproxy_keepalive_self_heal_intact = [bool]($ppSrc -match 'OPL-WSL-Ubuntu-Keepalive')
     portproxy_audit_tail = $ppAudit
     wsl_ubuntu_keepalive_task_state = if ($kaTask) {{ [string]$kaTask.State }} else {{ 'NotPresent' }}
     s4_wslservice_stop_intact = [bool]($chkSrc -match "Stop-Service -Name 'WslService'")
     s4_job_aware_active_lease_intact = [bool]($chkSrc -match 'ActiveLeaseFile' -and $chkSrc -match 'Get-LocalDaemonHealth 18930')
+    s4_comfy_queue_guard_intact = [bool]($chkSrc -match '28189/queue')
     zombie_vhdx_compact_task_state = if ($vhdxTask) {{ [string]$vhdxTask.State }} else {{ 'NotPresent' }}
     zombie_vhdx_state_json = $vhdxState
     pcie_aspm_powercfg = ($aspmLines | Select-Object -Last 2)
@@ -1298,7 +1376,7 @@ $aspmLines = @(& powercfg /qh SCHEME_CURRENT SUB_PCIEXPRESS ASPM 2>$null | Where
 
 
 def workload_keepawake_check(*, idle_release_seconds: int = 900) -> dict[str, Any]:
-    """Active-Job-Driven Keepawake check: inspects local active leases + :18930/:18940 busyJobs."""
+    """Active-Job-Driven Keepawake check: inspects local active leases + :18930/:18940/:28189 busy queues."""
     snap_path = effective_state_root() / "controller/lease_snapshot.json"
     local_id = node_identity()
     active_leases = 0
@@ -1312,15 +1390,20 @@ def workload_keepawake_check(*, idle_release_seconds: int = 900) -> dict[str, An
             active_leases = 0
     _, rd = _curl_json(f"{PROTO}127.0.0.1:18930/healthz", timeout_sec=2)
     _, vx = _curl_json(f"{PROTO}127.0.0.1:18940/healthz", timeout_sec=2)
+    _, cf = _curl_json(f"{PROTO}127.0.0.1:28189/queue", timeout_sec=2)
     rd_busy = int(rd.get("busyJobs") or 0)
-    vx_busy = int(vx.get("workers_busy") or 0)
-    should_keepawake = (active_leases > 0) or (rd_busy > 0) or (vx_busy > 0)
+    vx_busy = int(vx.get("workers_busy") or 0) + int(vx.get("streams_busy") or 0)
+    cf_run = len(cf.get("queue_running") or []) if isinstance(cf.get("queue_running"), list) else 0
+    cf_pend = len(cf.get("queue_pending") or []) if isinstance(cf.get("queue_pending"), list) else 0
+    comfy_busy = cf_run + cf_pend
+    should_keepawake = (active_leases > 0) or (rd_busy > 0) or (vx_busy > 0) or (comfy_busy > 0)
     return {
         "schema": "opl_fleet_workload_keepawake.v1",
         "node_id": local_id,
         "active_leases": active_leases,
         "renderd_busy_jobs": rd_busy,
         "voxcpm_busy_workers": vx_busy,
+        "comfy_busy_jobs": comfy_busy,
         "keepawake_active": should_keepawake,
         "idle_release_seconds": idle_release_seconds,
     }

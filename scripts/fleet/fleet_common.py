@@ -298,6 +298,8 @@ LEASE_OPTIONAL_FIELDS = {
     "slots",
     "exclusive_node",
     "exclusive_tags",
+    "capability",
+    "service_id",
 }
 
 RECEIPT_FIELDS = {
