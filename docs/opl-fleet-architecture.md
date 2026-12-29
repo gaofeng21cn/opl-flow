@@ -85,7 +85,7 @@ during consolidation. Dispatch keeps group admission and attempt tracking in
 | Surface | Modules / Commands | External consumers (72 repos) | Status |
 | --- | --- | --- | --- |
 | Runner Pool & Execution | `run`, `select`, `runs`, `run-record` | `opl-fleet-bridge`, `opl-instance-gaofeng` | **Active core** (invest & harden) |
-| Power & Exclusive Locks | `power` (WoL/S4), `lease` (GPU/node locks) | `opl-autocast(.prod)`, `opl-ops-content-matrix(.prod)`, `opl-fleet-bridge`, `opl-instance-gaofeng`, `opl-image-lab` | **Active core** (invest & harden) |
+| Power & Exclusive Locks | `power` (WoL/S4), `lease` (GPU/node locks) | `opl-autocast(.prod)`, `opl-ops-content-matrix(.prod)`, `opl-fleet-bridge`, `opl-instance-gaofeng`, `opl-image-lab` | **Active core** (invest & harden; see [Fleet GPU orchestration SSOT](fleet-gpu-orchestration-ssot.md)) |
 | Workload & Node Ops | `workload`, `discover`, `doctor`, `reconcile`, `workflow`, `flagship`, `analytics`, `matrix` | `opl-ops-content-matrix(.prod)`, `opl-fleet-bridge`, `opl-instance-gaofeng`, `opl-ops-medopl` | **Active core** (freeze observability expansion) |
 | Flow Continuity Bridge | `dispatch run`, `dispatch complete`, `dispatch group`, `workspace` | `opl-flow` internal bridges & multi-carrier tests | **Active** with per-group admission and minimal attempt records |
 | Standalone queue and attempt management | Former `queue` and `attempt` command groups | **0 external repos** | **Removed** |
