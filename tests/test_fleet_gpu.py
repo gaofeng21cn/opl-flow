@@ -1133,6 +1133,21 @@ class FleetGpuOrchestrationTests(unittest.TestCase):
     def test_rust_native_p4_1_elastic_directives(self) -> None:
         self._exercise_p4_1_elastic_directives(disable_native=False)
 
+    def test_gpu_snapshot_path_matches_rust_core_default_and_custom_state_root(self) -> None:
+        from fleet import fleet_gpu as fg
+
+        cleaned = {k: v for k, v in os.environ.items() if k not in {"OPL_FLEET_GPU_SNAPSHOT_PATH", "OPL_FLEET_STATE_ROOT"}}
+        with unittest.mock.patch.dict(os.environ, cleaned, clear=True):
+            self.assertEqual(
+                fg.gpu_snapshot_path(),
+                Path.home() / ".local/state/opl-fleet/gpu_status_snapshot.json",
+            )
+            custom = Path("/tmp/opl-custom-snap-root")
+            self.assertEqual(
+                fg.gpu_snapshot_path(state_root=custom),
+                custom / "gpu_status_snapshot.json",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
