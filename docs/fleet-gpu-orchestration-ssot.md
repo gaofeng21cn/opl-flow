@@ -269,7 +269,7 @@ opl-fleet run --prefer gpu [--tier auto|lan|hpc|colab] [--min-vram-gb N] -- <com
 | :--- | :--- | :--- |
 | **1. 算力节点（`Nodes` · `⌘1`）**<br><sub>对标 Machines</sub> | 按 **Tier 0 / 1 / 2 / 3** 分组列出全部注册节点（`WS-M5`、`WS-4090`、`WS-3090`、`WS-M4MAX`、`FengGao Lab HPC`、`Google Colab`）；列表显示电源态圆点（`online` / `sleeping` / `offline`）与迷你显存条；右侧详情展示芯片/显存硬件规格、实时 CPU/内存/GPU 利用率与温度、**按 AI 服务分段的显存归属条**、当前租约与倒计时 | 唤醒（WoL）、一键释放该卡空闲显存、强制新鲜刷新（`⌘R`）、复制 SSH / 打开终端 |
 | **2. AI 服务（`Services` · `⌘2`）**<br><sub>对标 Containers</sub> | 按逻辑能力别名组织（`image.anime_nsfw`、`image.realistic_nsfw`、`image.edit_nsfw`、`tts.zh`、`llm.rp_local`、`immich-ml`、`photo.restore`）；展示部署节点矩阵、实时状态胶囊（`unloaded` / `warm_idle · 倒计时` / `busy`）、当前租约归属与绑定端点 | 探活测试、礼貌卸载（**仅空闲时可点；忙中自动禁用并提示原因**） |
-| **3. 模型与版本（`Models & Versions` · `⌘3`）**<br><sub>对标 Images</sub> | 直读 `models.lock.json` + `opl-fleet model sync --check` + `workload health`：矩阵式展示「逻辑能力 → 锁定模型版本（如 `WAI v16 + DMD2` / `Chroma1-HD FP8`）→ 运行时版本（ComfyUI / PyTorch / `opl_idle_unload` / Immich ML）→ 各节点对齐态（已对齐 / 漂移 / 可清理旧版）→ 上游新版本角标」 | 同步缺失节点、一键清理废弃权重（二次确认）、检查上游更新（内联进度 + 日志抽屉） |
+| **3. 模型与版本（`Models & Versions` · `⌘3`）**<br><sub>对标 Images</sub> | 直读 `models.lock.json` + `opl-fleet model sync --check` + `workload health`：矩阵式展示「逻辑能力 → 锁定模型版本（如 `WAI v16 + DMD2` / `Diving ILXL Real Asian v7`）→ 运行时版本（ComfyUI / PyTorch / `opl_idle_unload` / Immich ML）→ 各节点对齐态（已对齐 / 漂移 / 可清理旧版）→ 上游新版本角标」 | 同步缺失节点、一键清理废弃权重（二次确认）、检查上游更新（内联进度 + 日志抽屉） |
 | **4. 租约与任务流（`Activity & Leases` · `⌘4`）**<br><sub>对标 Logs/Stats</sub> | 顶部为**实时活跃租约表**（节点、占用方/任务、能力、优先级、已占时长、剩余 TTL、互斥标签）；下方为**最近调度流水**（直读 `opl-fleet-core runs`，标明热模命中 vs 协作驱逐、目标卡、调度耗时 ms、终态，支持 `.searchable` 按节点/状态/关键词检索） | 排查卡显存、安全手动归还过期/孤儿租约 |
 
 ### 产品级界面成熟度验收红线（macOS Apple HIG / OrbStack 标准）
