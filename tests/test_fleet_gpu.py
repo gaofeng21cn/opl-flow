@@ -602,6 +602,9 @@ class FleetGpuOrchestrationTests(unittest.TestCase):
         for port_str in ("18930", "18940", "28189", "3003", "8080", "8095"):
             self.assertIn(port_str, ps1)
         self.assertIn("28189/queue", fw.S4_COMFY_QUEUE_GUARD_PS1)
+        self.assertIn("idle-state.json", fw.S4_COMFY_QUEUE_GUARD_PS1)
+        self.assertIn("idle_minutes = 0", fw.S4_COMFY_QUEUE_GUARD_PS1)
+        self.assertIn("active ComfyUI queue (28189)", fw.S4_COMFY_QUEUE_GUARD_PS1)
 
         def _fake_curl(url: str, **_kw: object) -> tuple[int, dict[str, Any]]:
             if ":28189/queue" in url:

@@ -286,6 +286,14 @@ class FleetWorkloadTests(unittest.TestCase):
         self.assertIn("($portsAlt)", IDEMPOTENT_PORTPROXY_PS1)
         self.assertIn("$portsCsv", IDEMPOTENT_PORTPROXY_PS1)
 
+        import inspect
+        from fleet.fleet_workload import workload_audit
+        src = inspect.getsource(workload_audit)
+        self.assertIn("-LogonType S4U", src)
+        self.assertIn("/bin/sleep infinity", src)
+        self.assertIn("-RestartCount 3", src)
+        self.assertIn("wsl_ubuntu_keepalive_logon_type", src)
+
     def test_authoritative_ref_alignment_state_machine_and_optional_caps(self) -> None:
         if str(REPO_ROOT / "scripts") not in sys.path:
             sys.path.insert(0, str(REPO_ROOT / "scripts"))

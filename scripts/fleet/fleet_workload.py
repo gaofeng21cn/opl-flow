@@ -66,6 +66,17 @@ function Test-OplComfyQueueBusy {
     }
 }
 if (Test-OplComfyQueueBusy) {
+    $guardStatePath = 'C:\ProgramData\OPL\idle-sleep\idle-state.json'
+    try {
+        $guardDir = Split-Path -Parent $guardStatePath
+        if ($guardDir -and -not (Test-Path $guardDir)) { New-Item -ItemType Directory -Force -Path $guardDir | Out-Null }
+        $guardJson = @{
+            updated_at = (Get-Date).ToString('o')
+            idle_minutes = 0
+            reason = 'active ComfyUI queue (28189)'
+        } | ConvertTo-Json -Compress
+        [System.IO.File]::WriteAllText($guardStatePath, $guardJson, (New-Object System.Text.UTF8Encoding($false)))
+    } catch {}
     exit 0
 }
 """
@@ -1429,10 +1440,28 @@ $cudaPortsPath = Join-Path $ppDir 'cuda-ports.json'
 $chkFixPath = 'C:\\ProgramData\\OPL\\idle-sleep\\check-idle-sleep.ps1'
 if (Test-Path $chkFixPath) {{
     $curChk = Get-Content -LiteralPath $chkFixPath -Raw
-    if ($curChk -notmatch '28189/queue') {{
+    if ($curChk -notmatch 'active ComfyUI queue \\(28189\\)') {{
+        $strippedChk = [regex]::Replace($curChk, '(?s)function Test-OplComfyQueueBusy\\s*\\{{.*?exit 0\\s*\\}}\\s*', '')
         $guardTxt = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{s4_guard_b64}'))
-        [System.IO.File]::WriteAllText($chkFixPath, ($guardTxt + "`r`n" + $curChk), [System.Text.Encoding]::UTF8)
+        [System.IO.File]::WriteAllText($chkFixPath, ($guardTxt + "`r`n" + $strippedChk.TrimStart()), [System.Text.Encoding]::UTF8)
     }}
+}}
+$kaFixTask = Get-ScheduledTask -TaskName 'OPL-WSL-Ubuntu-Keepalive' -ErrorAction SilentlyContinue
+$kaFixUser = if ($kaFixTask -and $kaFixTask.Principal.UserId) {{ [string]$kaFixTask.Principal.UserId }} else {{ 'gaofe' }}
+$kaFixExec = if ($kaFixTask -and $kaFixTask.Actions -and $kaFixTask.Actions.Count -gt 0) {{ [string]$kaFixTask.Actions[0].Execute }} else {{ '' }}
+$kaNeedsUpgrade = (-not $kaFixTask) -or ($kaFixTask.Principal.LogonType -ne 'S4U') -or ([int]$kaFixTask.Settings.RestartCount -lt 3) -or ($kaFixExec -notmatch 'wsl\\.exe$')
+if ($kaNeedsUpgrade) {{
+    if ($kaFixTask) {{ Stop-ScheduledTask -TaskName 'OPL-WSL-Ubuntu-Keepalive' -ErrorAction SilentlyContinue | Out-Null }}
+    $kaAct = New-ScheduledTaskAction -Execute 'C:\\Windows\\System32\\wsl.exe' -Argument '-d Ubuntu --exec /bin/sleep infinity'
+    $kaTrigs = @((New-ScheduledTaskTrigger -AtStartup), (New-ScheduledTaskTrigger -AtLogon -User $kaFixUser))
+    $kaPrin = New-ScheduledTaskPrincipal -UserId $kaFixUser -LogonType S4U -RunLevel Limited
+    $kaSet = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+    Register-ScheduledTask -TaskName 'OPL-WSL-Ubuntu-Keepalive' -Action $kaAct -Trigger $kaTrigs -Principal $kaPrin -Settings $kaSet -Force | Out-Null
+}}
+$kaFixAfter = Get-ScheduledTask -TaskName 'OPL-WSL-Ubuntu-Keepalive' -ErrorAction SilentlyContinue
+if ($kaFixAfter -and $kaFixAfter.State -ne 'Running') {{
+    Start-ScheduledTask -TaskName 'OPL-WSL-Ubuntu-Keepalive' -ErrorAction SilentlyContinue | Out-Null
+    Start-Sleep -Seconds 2
 }}
 if (Get-ScheduledTask -TaskName 'OPL-WSL-VHDX-Idle-Compact' -ErrorAction SilentlyContinue) {{
     Disable-ScheduledTask -TaskName 'OPL-WSL-VHDX-Idle-Compact' -ErrorAction SilentlyContinue | Out-Null
@@ -1462,9 +1491,10 @@ $aspmLines = @(& powercfg /qh SCHEME_CURRENT SUB_PCIEXPRESS ASPM 2>$null | Where
     portproxy_keepalive_self_heal_intact = [bool]($ppSrc -match 'OPL-WSL-Ubuntu-Keepalive')
     portproxy_audit_tail = $ppAudit
     wsl_ubuntu_keepalive_task_state = if ($kaTask) {{ [string]$kaTask.State }} else {{ 'NotPresent' }}
+    wsl_ubuntu_keepalive_logon_type = if ($kaTask) {{ [string]$kaTask.Principal.LogonType }} else {{ 'NotPresent' }}
     s4_wslservice_stop_intact = [bool]($chkSrc -match "Stop-Service -Name 'WslService'")
     s4_job_aware_active_lease_intact = [bool]($chkSrc -match 'ActiveLeaseFile' -and $chkSrc -match 'Get-LocalDaemonHealth 18930')
-    s4_comfy_queue_guard_intact = [bool]($chkSrc -match '28189/queue')
+    s4_comfy_queue_guard_intact = [bool]($chkSrc -match '28189/queue' -and $chkSrc -match 'active ComfyUI queue \\(28189\\)')
     zombie_vhdx_compact_task_state = if ($vhdxTask) {{ [string]$vhdxTask.State }} else {{ 'NotPresent' }}
     zombie_vhdx_state_json = $vhdxState
     pcie_aspm_powercfg = ($aspmLines | Select-Object -Last 2)
