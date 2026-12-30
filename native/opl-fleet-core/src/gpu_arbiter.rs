@@ -5620,8 +5620,12 @@ mod tests {
         .ok()
         .unwrap();
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let budget_ms = if cfg!(debug_assertions) { 50.0 } else { 10.0 };
         assert_eq!(dem.code, 0);
-        assert!(elapsed_ms < 10.0, "gpu demand took {elapsed_ms:.2}ms (>10ms budget)");
+        assert!(
+            elapsed_ms < budget_ms,
+            "gpu demand took {elapsed_ms:.2}ms (>{budget_ms:.1}ms budget)"
+        );
         assert_eq!(dem.body["yield_requested"], true);
         assert_eq!(dem.body["yield_mode"], "scale_down_to_one");
         assert_eq!(dem.body["target_max_cards"], 1);
