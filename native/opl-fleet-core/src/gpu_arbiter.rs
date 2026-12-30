@@ -578,10 +578,10 @@ fn default_capabilities_map() -> Map<String, Value> {
         },
         "image.realistic_nsfw": {
             "service_id": "comfy",
-            "min_vram_gb": 12,
+            "min_vram_gb": 10,
             "allowed_tiers": ["lan", "local"],
-            "default_model_ref": "chroma1-hd@v1",
-            "params_profile": "chroma_realistic",
+            "default_model_ref": "diving-illustrious-real-asian@v7",
+            "params_profile": "illustrious_real_asian",
             "allow_cloud_fallback": false
         },
         "image.edit_nsfw": {
