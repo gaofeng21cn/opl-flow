@@ -406,11 +406,304 @@ def infer_lease_capability_and_service(rec: dict[str, Any]) -> tuple[str | None,
             svc = "tts"
         elif cap.startswith("llm."):
             svc = "rp-llm"
+    if svc is None and isinstance(rec.get("owner_task"), str):
+        owner_lc = rec["owner_task"].lower()
+        if any(k in owner_lc for k in ("tts", "voice", "voxcpm")):
+            svc = "tts"
+        elif any(k in owner_lc for k in ("comfy", "image", "chroma")):
+            svc = "comfy"
+        elif any(k in owner_lc for k in ("rp-llm", "tavern-llm")):
+            svc = "rp-llm"
     return cap, svc
 
 
 def _gpu_demand_path(state_root: Path) -> Path:
     return state_root / "controller" / "gpu_demand.json"
+
+
+def _load_cached_snapshot_nodes_for_state_root(state_root: Path) -> list[dict[str, Any]]:
+    candidates: list[Path] = []
+    explicit = os.environ.get("OPL_FLEET_GPU_SNAPSHOT_PATH", "").strip()
+    if explicit:
+        candidates.append(Path(explicit).expanduser())
+    candidates.append(state_root / "gpu_status_snapshot.json")
+    home_str = os.environ.get("HOME", "").strip()
+    if home_str:
+        candidates.append(Path(home_str) / ".local/state/opl-fleet/gpu_status_snapshot.json")
+    for p in candidates:
+        if not p.is_file():
+            continue
+        try:
+            doc = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(doc, dict) and doc.get("schema") == GPU_STATUS_SCHEMA:
+            nodes = doc.get("nodes")
+            if isinstance(nodes, list):
+                return [n for n in nodes if isinstance(n, dict)]
+    return []
+
+
+def _compute_demand_and_directives(
+    state_root: Path,
+    *,
+    specs: list[dict[str, Any]] | None = None,
+    snap_nodes: list[dict[str, Any]] | None = None,
+    snap_leased_nodes: set[str] | None = None,
+    active_records: list[dict[str, Any]],
+    tickets: list[dict[str, Any]],
+    now: dt.datetime,
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    eff_snap = snap_nodes if snap_nodes is not None else _load_cached_snapshot_nodes_for_state_root(state_root)
+    node_prio_map: dict[str, int] = {}
+    logical_to_node: dict[str, str] = {}
+    if specs:
+        for sp in specs:
+            nid = str(sp.get("node_id") or "")
+            lid = str(sp.get("logical_node_id") or nid)
+            if nid:
+                node_prio_map[nid] = int(sp.get("priority") if sp.get("priority") is not None else 500)
+                logical_to_node[nid] = nid
+                if lid:
+                    logical_to_node[lid] = nid
+    for sn in eff_snap:
+        nid = str(sn.get("node_id") or "")
+        if nid:
+            node_prio_map.setdefault(nid, int(sn.get("priority") if sn.get("priority") is not None else 500))
+            logical_to_node.setdefault(nid, nid)
+            lid = str(sn.get("logical_node_id") or "")
+            if lid:
+                logical_to_node.setdefault(lid, nid)
+
+    leased_nodes_set: set[str] = set()
+    holders_by_svc: dict[str, dict[str, dict[str, Any]]] = {}
+    for rec in active_records:
+        if not isinstance(rec, dict) or lease_is_expired(rec, now=now):
+            continue
+        if not (bool(rec.get("exclusive_node", True)) or "gpu-exclusive" in (rec.get("exclusive_tags") or [])):
+            continue
+        nid = str(rec.get("node_id") or "")
+        if not nid:
+            continue
+        leased_nodes_set.add(nid)
+        _, svc_id = infer_lease_capability_and_service(rec)
+        if not svc_id:
+            continue
+        lease_prio = int(rec.get("priority") if rec.get("priority") is not None else 500)
+        lease_wc = str(rec.get("workload_class") or "foreground")
+        is_bg = lease_prio < 500 or lease_wc == "background"
+        node_prio = node_prio_map.get(nid, 500)
+        svc_busy = True
+        for sn in eff_snap:
+            if str(sn.get("node_id") or "") == nid:
+                for s_item in sn.get("services") or []:
+                    if isinstance(s_item, dict) and s_item.get("id") == svc_id:
+                        svc_busy = bool(s_item.get("busy")) or s_item.get("state") == "busy"
+                        break
+                break
+        svc_map = holders_by_svc.setdefault(svc_id, {})
+        if nid in svc_map:
+            cur = svc_map[nid]
+            cur["lease_prio"] = min(int(cur["lease_prio"]), lease_prio)
+            cur["is_bg"] = bool(cur["is_bg"]) or is_bg
+            cur["svc_busy"] = bool(cur["svc_busy"]) and svc_busy
+        else:
+            svc_map[nid] = {
+                "node_id": nid,
+                "lease_prio": lease_prio,
+                "is_bg": is_bg,
+                "node_prio": node_prio,
+                "svc_busy": svc_busy,
+            }
+
+    online_node_ids: list[str] = []
+    seen_online: set[str] = set()
+    if eff_snap:
+        for sn in eff_snap:
+            nid = str(sn.get("node_id") or "")
+            if nid and (sn.get("power_state") == "online" or nid in leased_nodes_set):
+                if nid not in seen_online:
+                    seen_online.add(nid)
+                    online_node_ids.append(nid)
+    elif specs:
+        for sp in specs:
+            nid = str(sp.get("node_id") or "")
+            if nid and (nid in leased_nodes_set or sp.get("offline_state") != "sleeping"):
+                if nid not in seen_online:
+                    seen_online.add(nid)
+                    online_node_ids.append(nid)
+    for ln in sorted(leased_nodes_set):
+        if ln not in seen_online:
+            seen_online.add(ln)
+            online_node_ids.append(ln)
+
+    free_online_gpu_count = 0
+    for nid in online_node_ids:
+        if nid in leased_nodes_set:
+            continue
+        externally_busy = False
+        for sn in eff_snap:
+            if str(sn.get("node_id") or "") == nid:
+                if snap_leased_nodes is not None:
+                    snap_had_lease = nid in snap_leased_nodes
+                else:
+                    snap_had_lease = bool(sn.get("active_leases"))
+                externally_busy = (not snap_had_lease) and (_node_busy_reason(sn) is not None)
+                break
+        if not externally_busy:
+            free_online_gpu_count += 1
+
+    waiting_services = sorted(
+        {str(t.get("service_id") or "") for t in tickets if isinstance(t, dict) and t.get("service_id")}
+    )
+    waiting_capabilities = sorted(
+        {
+            str(t.get("capability") or t.get("service_id") or "")
+            for t in tickets
+            if isinstance(t, dict) and t.get("service_id")
+        }
+    )
+
+    def _resolve_req_node(raw_req: Any) -> str | None:
+        s = str(raw_req or "").strip()
+        if not s or s.lower() == "auto":
+            return None
+        if s in logical_to_node:
+            return logical_to_node[s]
+        try:
+            norm = normalize_node_id(s)
+        except FleetError:
+            return None
+        return logical_to_node.get(norm, norm)
+
+    directives: dict[str, dict[str, Any]] = {}
+    for svc_id in sorted(holders_by_svc):
+        cards = list(holders_by_svc[svc_id].values())
+        held_cards = len(cards)
+        if held_cards == 0 or not tickets:
+            continue
+        held_set = {str(c["node_id"]) for c in cards}
+        cross_tickets: list[dict[str, Any]] = []
+        pinned_targets: set[str] = set()
+        for t in tickets:
+            if not isinstance(t, dict):
+                continue
+            t_svc = str(t.get("service_id") or "")
+            if not t_svc or t_svc == svc_id:
+                continue
+            t_held = len(holders_by_svc.get(t_svc, {}))
+            req_norm = _resolve_req_node(t.get("requested_node"))
+            pins_our_card = bool(req_norm and req_norm in held_set)
+            if t_held == 0 or pins_our_card:
+                if req_norm and req_norm in held_set:
+                    pinned_targets.add(req_norm)
+                cross_tickets.append(t)
+        if not cross_tickets:
+            continue
+
+        def _wait_meta(sub: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
+            ws = sorted({str(x.get("service_id") or "") for x in sub if x.get("service_id")})
+            wc = sorted(
+                {str(x.get("capability") or x.get("service_id") or "") for x in sub if x.get("service_id")}
+            )
+            return ws, wc
+
+        if held_cards >= 2:
+            sorted_cards = sorted(
+                cards,
+                key=lambda c: (
+                    c["node_id"] not in pinned_targets,
+                    bool(c["svc_busy"]),
+                    int(c["node_prio"]),
+                    str(c["node_id"]),
+                ),
+            )
+            yield_count = held_cards - 1
+            yield_nodes = [str(c["node_id"]) for c in sorted_cards[:yield_count]]
+            retain_nodes = [str(c["node_id"]) for c in sorted_cards[yield_count:]]
+            ws, wc = _wait_meta(cross_tickets)
+            directives[svc_id] = {
+                "service_id": svc_id,
+                "held_cards": held_cards,
+                "held_nodes": retain_nodes + yield_nodes,
+                "target_max_cards": 1,
+                "yield_nodes": yield_nodes,
+                "retain_nodes": retain_nodes,
+                "yield_mode": "scale_down_to_one",
+                "yield_reason": "cross_service_demand_scale_down_to_one",
+                "waiting_services": ws,
+                "waiting_capabilities": wc,
+            }
+        elif held_cards == 1:
+            card = cards[0]
+            if bool(card["is_bg"]):
+                fg_sub: list[dict[str, Any]] = []
+                pinned_here = False
+                for t in cross_tickets:
+                    t_prio = int(t.get("priority") if t.get("priority") is not None else 500)
+                    if t_prio < 500 or t_prio <= int(card["lease_prio"]):
+                        continue
+                    req_norm = _resolve_req_node(t.get("requested_node"))
+                    if req_norm == card["node_id"]:
+                        pinned_here = True
+                        fg_sub.append(t)
+                    elif req_norm is None:
+                        fg_sub.append(t)
+                if fg_sub and (free_online_gpu_count == 0 or pinned_here):
+                    ws, wc = _wait_meta(fg_sub)
+                    directives[svc_id] = {
+                        "service_id": svc_id,
+                        "held_cards": 1,
+                        "held_nodes": [str(card["node_id"])],
+                        "target_max_cards": 0,
+                        "yield_nodes": [str(card["node_id"])],
+                        "retain_nodes": [],
+                        "yield_mode": "single_card_turn_yield",
+                        "yield_reason": "single_online_gpu_higher_priority_turn_yield",
+                        "waiting_services": ws,
+                        "waiting_capabilities": wc,
+                    }
+
+    primary_dir = next(iter(directives.values()), None)
+    doc: dict[str, Any] = {
+        "schema": GPU_DEMAND_SCHEMA,
+        "observed_at": now.astimezone(dt.timezone.utc).isoformat(),
+        "active": bool(tickets),
+        "online_gpu_count": len(online_node_ids),
+        "free_online_gpu_count": free_online_gpu_count,
+        "waiting_services": waiting_services,
+        "waiting_capabilities": waiting_capabilities,
+        "target_max_cards": primary_dir["target_max_cards"] if primary_dir else None,
+        "yield_nodes": list(primary_dir["yield_nodes"]) if primary_dir else [],
+        "yield_mode": primary_dir["yield_mode"] if primary_dir else None,
+        "directives": directives,
+        "tickets": tickets,
+    }
+    return doc, directives
+
+
+def _sync_demand_doc_already_locked(
+    state_root: Path,
+    active_records: list[dict[str, Any]],
+    tickets: list[dict[str, Any]],
+    now: dt.datetime,
+    *,
+    specs: list[dict[str, Any]] | None = None,
+    snap_nodes: list[dict[str, Any]] | None = None,
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    doc, directives = _compute_demand_and_directives(
+        state_root,
+        specs=specs,
+        snap_nodes=snap_nodes,
+        active_records=active_records,
+        tickets=tickets,
+        now=now,
+    )
+    try:
+        atomic_json(_gpu_demand_path(state_root), doc, mode=0o600, ensure_ascii=False)
+    except OSError:
+        pass
+    return doc, directives
 
 
 def _load_active_demand_tickets_locked(state_root: Path, now: dt.datetime) -> list[dict[str, Any]]:
@@ -442,19 +735,12 @@ def _load_active_demand_tickets_locked(state_root: Path, now: dt.datetime) -> li
             pruned = True
     if pruned:
         try:
-            atomic_json(path, {"schema": GPU_DEMAND_SCHEMA, "tickets": active}, mode=0o600, ensure_ascii=False)
-        except OSError:
-            pass
+            store = read_lease_store(state_root=state_root)
+            recs = node_leases_from_store(store, now=now_utc, active_only=True)
+        except Exception:
+            recs = []
+        _sync_demand_doc_already_locked(state_root, recs, active, now_utc)
     return active
-
-
-def _save_demand_tickets_locked(state_root: Path, tickets: list[dict[str, Any]]) -> None:
-    atomic_json(
-        _gpu_demand_path(state_root),
-        {"schema": GPU_DEMAND_SCHEMA, "tickets": tickets},
-        mode=0o600,
-        ensure_ascii=False,
-    )
 
 
 def _upsert_demand_ticket(
@@ -488,9 +774,11 @@ def _upsert_demand_ticket(
             }
         )
         try:
-            _save_demand_tickets_locked(state_root, tickets)
-        except OSError:
-            pass
+            store = read_lease_store(state_root=state_root)
+            recs = node_leases_from_store(store, now=now_dt, active_only=True)
+        except Exception:
+            recs = []
+        _sync_demand_doc_already_locked(state_root, recs, tickets, now_dt)
 
 
 def _remove_demand_ticket(state_root: Path, ticket_id: str) -> None:
@@ -500,19 +788,54 @@ def _remove_demand_ticket(state_root: Path, ticket_id: str) -> None:
         kept = [t for t in tickets if t.get("ticket_id") != ticket_id]
         if len(kept) != len(tickets):
             try:
-                _save_demand_tickets_locked(state_root, kept)
-            except OSError:
-                pass
+                store = read_lease_store(state_root=state_root)
+                recs = node_leases_from_store(store, now=now_dt, active_only=True)
+            except Exception:
+                recs = []
+            _sync_demand_doc_already_locked(state_root, recs, kept, now_dt)
 
 
-def _summarize_balance_zone(tickets: list[dict[str, Any]]) -> dict[str, Any]:
-    waiting_services = sorted(
-        {str(t.get("service_id") or "") for t in tickets if isinstance(t, dict) and t.get("service_id")}
+def _summarize_balance_zone(
+    tickets: list[dict[str, Any]],
+    *,
+    state_root: Path | None = None,
+    nodes: list[dict[str, Any]] | None = None,
+    snap_leased_nodes: set[str] | None = None,
+    now: dt.datetime | None = None,
+) -> dict[str, Any]:
+    sr, _ = _active_state_root(state_root)
+    eff_now = now or utc_now()
+    eff_nodes = nodes or []
+    synthetic_records: list[dict[str, Any]] = []
+    for n in eff_nodes:
+        if not isinstance(n, dict):
+            continue
+        nid = str(n.get("node_id") or "")
+        if not nid:
+            continue
+        for l_item in n.get("active_leases") or []:
+            if isinstance(l_item, dict):
+                synthetic_records.append({"node_id": nid, **l_item})
+    demand_doc, _ = _compute_demand_and_directives(
+        sr,
+        snap_nodes=eff_nodes,
+        snap_leased_nodes=snap_leased_nodes,
+        active_records=synthetic_records,
+        tickets=tickets,
+        now=eff_now,
     )
+    waiting_services = list(demand_doc.get("waiting_services") or [])
     return {
         "active": bool(waiting_services),
         "reserved_lanes": len(waiting_services),
         "waiting_services": waiting_services,
+        "waiting_capabilities": list(demand_doc.get("waiting_capabilities") or []),
+        "online_gpu_count": int(demand_doc.get("online_gpu_count") or 0),
+        "free_online_gpu_count": int(demand_doc.get("free_online_gpu_count") or 0),
+        "target_max_cards": demand_doc.get("target_max_cards"),
+        "yield_nodes": list(demand_doc.get("yield_nodes") or []),
+        "yield_mode": demand_doc.get("yield_mode"),
+        "directives": dict(demand_doc.get("directives") or {}),
     }
 
 
@@ -946,7 +1269,9 @@ def _build_fresh_gpu_status(*, state_root: Path | None = None, persist: bool = T
         "snapshot_source": "fresh",
         "snapshot_age_ms": 0,
         "waiting_demand": demand_tickets,
-        "balance_zone": _summarize_balance_zone(demand_tickets),
+        "balance_zone": _summarize_balance_zone(
+            demand_tickets, state_root=state_root, nodes=nodes_out, now=now_dt
+        ),
         "nodes": nodes_out,
     }
     if persist:
@@ -977,11 +1302,21 @@ def gpu_status(
                 age_sec = max(0.0, (now_dt - obs_dt).total_seconds())
                 if age_sec <= ttl_sec:
                     live_leases, demand_tickets = _leases_and_demand_locked_snapshot(state_root=state_root, now=now_dt)
+                    snap_leased_nodes: set[str] = set()
                     for n in cached.get("nodes") or []:
                         if isinstance(n, dict) and n.get("node_id"):
-                            n["active_leases"] = live_leases.get(str(n["node_id"]), [])
+                            nid = str(n["node_id"])
+                            if n.get("active_leases"):
+                                snap_leased_nodes.add(nid)
+                            n["active_leases"] = live_leases.get(nid, [])
                     cached["waiting_demand"] = demand_tickets
-                    cached["balance_zone"] = _summarize_balance_zone(demand_tickets)
+                    cached["balance_zone"] = _summarize_balance_zone(
+                        demand_tickets,
+                        state_root=state_root,
+                        nodes=list(cached.get("nodes") or []),
+                        snap_leased_nodes=snap_leased_nodes,
+                        now=now_dt,
+                    )
                     cached["snapshot_source"] = "cache"
                     cached["snapshot_age_ms"] = int(age_sec * 1000)
                     doc = cached
@@ -1001,6 +1336,51 @@ def gpu_status(
                 if n.get("node_id") == target or n.get("logical_node_id") == target
             ],
         }
+    return doc
+
+
+def gpu_demand(
+    *,
+    service_id: str | None = None,
+    state_root: Path | None = None,
+) -> dict[str, Any]:
+    ctrl = controller_guard()
+    sr, _ = _active_state_root(state_root)
+    now_dt = utc_now()
+    try:
+        specs = discover_cuda_nodes()
+    except FleetError:
+        specs = []
+    snap_path = gpu_snapshot_path(state_root=sr)
+    snap_nodes: list[dict[str, Any]] | None = None
+    if snap_path.is_file():
+        try:
+            raw_snap = json.loads(snap_path.read_text(encoding="utf-8"))
+            if isinstance(raw_snap, dict) and isinstance(raw_snap.get("nodes"), list):
+                snap_nodes = [n for n in raw_snap["nodes"] if isinstance(n, dict)]
+        except (OSError, ValueError):
+            snap_nodes = None
+    with lease_lock(state_root=sr, exclusive=True):
+        store = read_lease_store(state_root=sr)
+        active_recs = node_leases_from_store(store, now=now_dt, active_only=True)
+        tickets = _load_active_demand_tickets_locked(sr, now_dt)
+    doc, directives = _compute_demand_and_directives(
+        sr,
+        specs=specs,
+        snap_nodes=snap_nodes,
+        active_records=active_recs,
+        tickets=tickets,
+        now=now_dt,
+    )
+    doc["controller"] = ctrl
+    if service_id:
+        svc_dir = directives.get(service_id)
+        doc["service_id"] = service_id
+        doc["yield_requested"] = svc_dir is not None
+        doc["target_max_cards"] = svc_dir["target_max_cards"] if svc_dir else None
+        doc["yield_nodes"] = list(svc_dir["yield_nodes"]) if svc_dir else []
+        doc["yield_mode"] = svc_dir["yield_mode"] if svc_dir else None
+        doc["directive"] = svc_dir
     return doc
 
 
@@ -1320,6 +1700,16 @@ def _commit_gpu_lease_record(
         store["leases"] = project_primary_leases(records)
         audit_lease(store, event="acquire", lease=validated, now=now_dt, reason="gpu-arbiter-admitted")
         write_lease_store(store, state_root=state_root)
+        rem_tickets = _load_active_demand_tickets_locked(state_root, now_dt)
+        if self_ticket_id:
+            rem_tickets = [t for t in rem_tickets if t.get("ticket_id") != self_ticket_id]
+        if rem_tickets or _gpu_demand_path(state_root).is_file():
+            _sync_demand_doc_already_locked(
+                state_root,
+                node_leases_from_store(store, now=now_dt, active_only=True),
+                rem_tickets,
+                now_dt,
+            )
     return validated
 
 
@@ -1850,6 +2240,10 @@ def gpu_renew(
     eff_ttl = max(5, min(86_400, int(ttl_seconds)))
     observed = utc_now()
     sr, _ = _active_state_root(state_root)
+    try:
+        specs = discover_cuda_nodes()
+    except FleetError:
+        specs = []
     with lease_lock(state_root=sr, exclusive=True):
         store = read_lease_store(state_root=sr)
         store["schema"] = LEASE_SCHEMA_V3
@@ -1872,7 +2266,23 @@ def gpu_renew(
         _, lease_svc = infer_lease_capability_and_service(current)
         is_bg = lease_prio < 500 or lease_wc == "background"
         tickets = _load_active_demand_tickets_locked(sr, observed)
-        yield_req = is_bg and _has_higher_priority_demand_for_renew(tickets, lease_svc, lease_prio)
+        active_recs = node_leases_from_store(store, now=observed, active_only=True)
+        demand_doc, directives = _compute_demand_and_directives(
+            sr,
+            specs=specs,
+            active_records=active_recs,
+            tickets=tickets,
+            now=observed,
+        )
+        if tickets or _gpu_demand_path(sr).is_file():
+            try:
+                atomic_json(_gpu_demand_path(sr), demand_doc, mode=0o600, ensure_ascii=False)
+            except OSError:
+                pass
+        svc_dir = directives.get(lease_svc) if lease_svc else None
+        this_node_yield = bool(svc_dir and target_node in (svc_dir.get("yield_nodes") or []))
+        legacy_bg_yield = is_bg and _has_higher_priority_demand_for_renew(tickets, lease_svc, lease_prio)
+        yield_req = legacy_bg_yield or this_node_yield
         if yield_req:
             eff_ttl = min(eff_ttl, RENEW_YIELD_CAP_SECS)
         store["generation"] += 1
@@ -1900,10 +2310,18 @@ def gpu_renew(
         "action": "renew",
         "controller": ctrl,
         "yield_requested": yield_req,
+        "this_node_yield_recommended": this_node_yield,
+        "target_max_cards": svc_dir["target_max_cards"] if svc_dir else None,
+        "yield_nodes": list(svc_dir["yield_nodes"]) if svc_dir else [],
+        "yield_mode": svc_dir["yield_mode"] if svc_dir else None,
         "lease": renewed,
     }
     if yield_req:
-        out["yield_reason"] = "balance_zone_higher_priority_demand"
+        out["yield_reason"] = (
+            "balance_zone_higher_priority_demand"
+            if legacy_bg_yield
+            else str((svc_dir or {}).get("yield_reason") or "balance_zone_higher_priority_demand")
+        )
         out["capped_ttl_seconds"] = eff_ttl
     return out
 
@@ -1951,6 +2369,14 @@ def gpu_release(
         store["generation"] += 1
         audit_lease(store, event="release", lease=current, now=observed, reason="gpu-owner-released")
         write_lease_store(store, state_root=sr)
+        tickets = _load_active_demand_tickets_locked(sr, observed)
+        if tickets or _gpu_demand_path(sr).is_file():
+            _sync_demand_doc_already_locked(
+                sr,
+                node_leases_from_store(store, now=observed, active_only=True),
+                tickets,
+                observed,
+            )
 
     unloaded_self = False
     if unload_self and rel_svc and not other_same_active:
@@ -2079,6 +2505,13 @@ def fleet_gpu_command(args: argparse.Namespace) -> int:
             node_id=getattr(args, "node_id", None) or getattr(args, "node", None),
             fresh=bool(getattr(args, "fresh", False) or act == "probe"),
             probe_only=(act == "probe"),
+            state_root=sr,
+        )
+        print(json.dumps(doc, ensure_ascii=False, indent=2, sort_keys=True))
+        return 0
+    if act == "demand":
+        doc = gpu_demand(
+            service_id=getattr(args, "service", None) or getattr(args, "service_id", None),
             state_root=sr,
         )
         print(json.dumps(doc, ensure_ascii=False, indent=2, sort_keys=True))

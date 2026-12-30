@@ -861,6 +861,176 @@ class FleetGpuOrchestrationTests(unittest.TestCase):
     def test_rust_native_balance_zone_and_partial_wake(self) -> None:
         self._exercise_balance_zone(disable_native=False)
 
+    def _exercise_p4_1_elastic_directives(self, *, disable_native: bool) -> None:
+        st_a = _MockCudaNodeState(comfy_warm=False, tts_warm=False, used_vram_mib=512)
+        st_b = _MockCudaNodeState(comfy_warm=False, tts_warm=False, used_vram_mib=512)
+        srvs: list[http.server.ThreadingHTTPServer] = []
+        try:
+            s_ca, p_ca = _start_mock_service(st_a, "comfy")
+            s_ta, p_ta = _start_mock_service(st_a, "tts")
+            s_ia, p_ia = _start_mock_service(st_a, "immich")
+            s_cb, p_cb = _start_mock_service(st_b, "comfy")
+            s_tb, p_tb = _start_mock_service(st_b, "tts")
+            s_ib, p_ib = _start_mock_service(st_b, "immich")
+            srvs.extend([s_ca, s_ta, s_ia, s_cb, s_tb, s_ib])
+            with tempfile.TemporaryDirectory() as td:
+                env = _build_fixture(Path(td), (p_ca, p_ta, p_ia), (p_cb, p_tb, p_ib), disable_native=disable_native)
+                state_root = Path(env["OPL_FLEET_STATE_ROOT"])
+                if str(REPO_ROOT / "scripts") not in sys.path:
+                    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+                from fleet import fleet_gpu as fg
+
+                # 1. Background TTS holds 2/2 online GPUs; cross-service demand triggers scale_down_to_one -> gpu-secondary.
+                bg1 = json.loads(
+                    self._run_cli(env, "cap", "acquire", "tts.zh", "--priority", "450", "--owner-task", "p4-bg-1").stdout
+                )
+                bg2 = json.loads(
+                    self._run_cli(env, "cap", "acquire", "tts.zh", "--priority", "450", "--owner-task", "p4-bg-2").stdout
+                )
+                self.assertEqual(bg1["node_id"], "gpu-primary")
+                self.assertEqual(bg2["node_id"], "gpu-secondary")
+
+                fg._upsert_demand_ticket(
+                    state_root,
+                    ticket_id="p4-wait-comfy",
+                    capability="image.anime_nsfw",
+                    service_id="comfy",
+                    owner_task="p4-fg-img",
+                    priority=850,
+                    requested_node="auto",
+                    ttl_seconds=45,
+                )
+
+                dem_cp = self._run_cli(env, "gpu", "demand", "--service", "tts")
+                self.assertEqual(dem_cp.returncode, 0, dem_cp.stderr)
+                dem_doc = json.loads(dem_cp.stdout)
+                self.assertEqual(dem_doc["schema"], "opl_fleet_gpu_demand.v1")
+                self.assertTrue(dem_doc["yield_requested"])
+                self.assertEqual(dem_doc["yield_mode"], "scale_down_to_one")
+                self.assertEqual(dem_doc["target_max_cards"], 1)
+                self.assertEqual(dem_doc["yield_nodes"], ["gpu-secondary"])
+                self.assertEqual(dem_doc["directives"]["tts"]["retain_nodes"], ["gpu-primary"])
+
+                # Disk gpu_demand.json and gpu status balance_zone must expose identical directive fields.
+                disk_doc = json.loads((state_root / "controller" / "gpu_demand.json").read_text(encoding="utf-8"))
+                self.assertEqual(disk_doc["yield_mode"], "scale_down_to_one")
+                self.assertEqual(disk_doc["target_max_cards"], 1)
+                self.assertEqual(disk_doc["yield_nodes"], ["gpu-secondary"])
+
+                st_doc = json.loads(self._run_cli(env, "gpu", "status").stdout)
+                self.assertEqual(st_doc["balance_zone"]["yield_mode"], "scale_down_to_one")
+                self.assertEqual(st_doc["balance_zone"]["target_max_cards"], 1)
+                self.assertEqual(st_doc["balance_zone"]["yield_nodes"], ["gpu-secondary"])
+
+                # Renew on secondary carries explicit scale_down_to_one + this_node_yield_recommended.
+                l2 = bg2["lease"]
+                ren2 = json.loads(
+                    self._run_cli(
+                        env,
+                        "cap",
+                        "renew",
+                        "--node",
+                        "gpu-secondary",
+                        "--lease-id",
+                        l2["lease_id"],
+                        "--generation",
+                        str(l2["generation"]),
+                        "--nonce",
+                        l2["nonce"],
+                        "--owner-task",
+                        "p4-bg-2",
+                        "--ttl-seconds",
+                        "180",
+                    ).stdout
+                )
+                self.assertTrue(ren2["yield_requested"])
+                self.assertTrue(ren2["this_node_yield_recommended"])
+                self.assertEqual(ren2["yield_mode"], "scale_down_to_one")
+                self.assertEqual(ren2["target_max_cards"], 1)
+                self.assertEqual(ren2["yield_nodes"], ["gpu-secondary"])
+
+                # Releasing secondary drops TTS 2 -> 1; free_online_gpu_count == 1 prevents 1 -> 0 over-yield!
+                l2r = ren2["lease"]
+                self._run_cli(
+                    env,
+                    "cap",
+                    "release",
+                    "--node",
+                    "gpu-secondary",
+                    "--lease-id",
+                    l2r["lease_id"],
+                    "--generation",
+                    str(l2r["generation"]),
+                    "--nonce",
+                    l2r["nonce"],
+                    "--owner-task",
+                    "p4-bg-2",
+                    "--unload-self",
+                )
+                dem_after = json.loads(self._run_cli(env, "gpu", "demand", "--service", "tts").stdout)
+                self.assertEqual(dem_after["free_online_gpu_count"], 1)
+                self.assertFalse(dem_after["yield_requested"])
+                self.assertIsNone(dem_after["yield_mode"])
+
+                fg._remove_demand_ticket(state_root, "p4-wait-comfy")
+                l1 = bg1["lease"]
+                self._run_cli(
+                    env,
+                    "cap",
+                    "release",
+                    "--node",
+                    "gpu-primary",
+                    "--lease-id",
+                    l1["lease_id"],
+                    "--generation",
+                    str(l1["generation"]),
+                    "--nonce",
+                    l1["nonce"],
+                    "--owner-task",
+                    "p4-bg-1",
+                )
+
+            # 2. Single online GPU scenario (gpu-secondary sleeping): sole background card gets single_card_turn_yield.
+            with tempfile.TemporaryDirectory() as td_sole:
+                env_sole = _build_fixture(Path(td_sole), (p_ca, p_ta, p_ia), (0, 0, 0), disable_native=disable_native)
+                sr_sole = Path(env_sole["OPL_FLEET_STATE_ROOT"])
+                from fleet import fleet_gpu as fg
+
+                bg_sole = json.loads(
+                    self._run_cli(
+                        env_sole, "cap", "acquire", "tts.zh", "--priority", "450", "--owner-task", "p4-sole-bg"
+                    ).stdout
+                )
+                self.assertEqual(bg_sole["node_id"], "gpu-primary")
+                fg._upsert_demand_ticket(
+                    sr_sole,
+                    ticket_id="p4-sole-fg",
+                    capability="image.realistic_nsfw",
+                    service_id="comfy",
+                    owner_task="p4-sole-waiter",
+                    priority=850,
+                    requested_node="auto",
+                    ttl_seconds=45,
+                )
+                dem_sole = json.loads(self._run_cli(env_sole, "gpu", "demand", "--service", "tts").stdout)
+                self.assertEqual(dem_sole["online_gpu_count"], 1)
+                self.assertEqual(dem_sole["free_online_gpu_count"], 0)
+                self.assertTrue(dem_sole["yield_requested"])
+                self.assertEqual(dem_sole["yield_mode"], "single_card_turn_yield")
+                self.assertEqual(dem_sole["target_max_cards"], 0)
+                self.assertEqual(dem_sole["yield_nodes"], ["gpu-primary"])
+        finally:
+            for s in srvs:
+                s.shutdown()
+                s.server_close()
+
+    def test_python_p4_1_elastic_directives(self) -> None:
+        self._exercise_p4_1_elastic_directives(disable_native=True)
+
+    @unittest.skipUnless(NATIVE_BIN.is_file() and os.access(NATIVE_BIN, os.X_OK), "native opl-fleet-core binary not built")
+    def test_rust_native_p4_1_elastic_directives(self) -> None:
+        self._exercise_p4_1_elastic_directives(disable_native=False)
+
 
 if __name__ == "__main__":
     unittest.main()

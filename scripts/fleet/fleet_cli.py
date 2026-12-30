@@ -1412,6 +1412,14 @@ def _cmd_gpu_probe(
     return _ns(ctx, "gpu", gpu_action="probe", fresh=True)
 
 
+@gpu_app.command("demand", help="read ultra-lightweight cross-service GPU demand ledger and elastic yield directives (<10ms)")
+def _cmd_gpu_demand(
+    ctx: typer.Context,
+    service: Annotated[str | None, typer.Option("--service", help="optional holder service_id filter for top-level yield fields")] = None,
+) -> argparse.Namespace:
+    return _ns(ctx, "gpu", gpu_action="demand")
+
+
 @gpu_app.command("evict", help="cooperatively unload confirmed-idle CUDA services on a target node")
 def _cmd_gpu_evict(
     ctx: typer.Context,

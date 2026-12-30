@@ -34,7 +34,7 @@ def _try_exec_native_cli() -> None:
     fast_ok = (
         cmd == "runs"
         or (cmd == "lease" and sub in {"show", "renew", "release", "reap"})
-        or (cmd == "gpu" and sub in {"status", "probe", "acquire", "renew", "release", "evict"})
+        or (cmd == "gpu" and sub in {"status", "probe", "demand", "acquire", "renew", "release", "evict"})
         or (cmd == "cap" and sub in {"status", "resolve", "acquire", "renew", "release"})
     )
     if not fast_ok:
@@ -213,8 +213,8 @@ from fleet.fleet_burst_adapters import (
 )
 
 from fleet.fleet_gpu import (
-    GPU_STATUS_SCHEMA, GPU_EVICT_SCHEMA, CAP_LEASE_SCHEMA, CAP_STATUS_SCHEMA,
-    gpu_status, gpu_evict, gpu_acquire, gpu_renew, gpu_release,
+    GPU_STATUS_SCHEMA, GPU_EVICT_SCHEMA, CAP_LEASE_SCHEMA, CAP_STATUS_SCHEMA, GPU_DEMAND_SCHEMA,
+    gpu_status, gpu_demand, gpu_evict, gpu_acquire, gpu_renew, gpu_release,
     cap_status, cap_resolve, cap_acquire, cap_renew, cap_release,
     fleet_gpu_command, fleet_cap_command,
 )
