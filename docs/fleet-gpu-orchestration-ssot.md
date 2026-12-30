@@ -2,9 +2,9 @@
 
 Owner: `OPL Flow`
 Purpose: `fleet_gpu_vram_orchestration_ssot`
-Version: `v2.1`
+Version: `v2.2`
 State: `active_target_architecture_ssot`
-Machine boundary: 本文是跨仓库异构算力、GPU/VRAM 统一编排、能力与模型版本治理、Rust 热路径性能架构，以及双形态桌面台（Tailscale 菜单栏 + OrbStack 原生主窗）与移动端全景透视的唯一权威设计文档（SSOT）。文中明确区分**已落地基线（Track A / 现有组件）**与**待实施目标态（Phase 1 / Phase 2 / Phase 3）**。
+Machine boundary: 本文是跨仓库异构算力、GPU/VRAM 统一编排、弹性满速与跨服务自动避让、能力与模型版本治理、Rust 热路径性能架构，以及双形态桌面台（Tailscale 菜单栏 + OrbStack 原生主窗）与移动端全景透视的唯一权威设计文档（SSOT）。文中明确区分**已落地基线（Track A / Phase 1–3 / PR `#149`）**与**待实施目标态（Phase 4 弹性缩容与零饿死闭环）**。
 
 ## 1. 定位、四层异构算力网格与强制红线
 
@@ -30,6 +30,7 @@ Machine boundary: 本文是跨仓库异构算力、GPU/VRAM 统一编排、能�
 3. **禁止违规云端审核回落**：涉及私有/NSFW 业务的工作负载（如 `opl-tavern-lab` 场景插画）严禁回落至公网审核生图 API，严格限定在 Tier 0 / Tier 1 私有硬件执行。
 4. **原生 JSON 契约**：`opl-fleet` 默认直接输出 JSON，**不接受 `--json` 或 `--allow-interactive` 等已废弃参数**。
 5. **严守分层边界**：严禁把 Tier 2（HPC Slurm）或 Tier 3（Colab）强行塞进毫秒级常驻 HTTP 代理层，或绕过其配额、鉴权与安全红线。
+6. **区分“快慢”与“阻断”（弹性满速 + 跨服务零饿死）**：无人竞争时单服务可弹性拉满全部可用 CUDA 卡吞吐；一旦有其他未运行服务申请资源，正在多卡或高并发运行的弹性服务必须自动收缩至 **1 卡 / 1 实例** 并释放多余卡（连同 `--unload-self` 归零显存），严禁为追求单服务极限性能而阻断其他服务；仅 1 张在线卡且无空闲卡可换时，后台服务须在当前原子切片结束时（`<=15s`）礼貌让渡 1 回合给前台交互请求——允许变慢，严禁直接报错饿死。
 
 ---
 
@@ -63,9 +64,11 @@ opl-fleet gpu evict   --node <id> [--exclude <service_id>] [--force-idle-only]
 - `wait`（配合 `--wait-timeout`，默认有界 `<=60s`）：礼貌等待当前短任务完成，严禁无限挂起。
 - `reject`：立即返回结构化 `409` / JSON 繁忙结果，携带当前占用者 `holder` 与预计剩余租约 `ttl_remaining_sec`。
 
-#### 动态平衡区与弹性退让保底（Demand Tickets & Elastic Yield）
+#### 动态平衡区、单实例保底与弹性自动避让协议（Elastic Scale-Down & Zero-Starvation，v2.2）
 
-无人竞争时，后台批处理任务（如 `priority < 500` 的 AutoCast TTS）可以弹性吃满 `N/N` 全卡；一旦出现跨服务需求竞争，仲裁器通过 `<state_root>/controller/gpu_demand.json`（`opl_fleet_gpu_demand.v1`，在 `leases.lock` 内原子读写并自动清理过期票据）建立**动态平衡区**，确保“快慢弹性可调，绝不堵塞饿死”：
+无人竞争时，后台批处理任务（如 `priority < 500` 的 AutoCast TTS）可以弹性吃满 `N/N` 全卡；一旦出现跨服务需求竞争，仲裁器通过 `<state_root>/controller/gpu_demand.json`（`opl_fleet_gpu_demand.v1`，在 `leases.lock` 内原子读写并自动清理过期票据）建立**动态平衡区**，确保“无竞争拉满、有竞争收缩至 1 卡/1 实例、单卡时切片间隙礼让，绝不阻断饿死”：
+
+##### 已落地基础（PR `#149`）
 
 1. **需求票据登记**：`--on-busy wait` 首次遇满载时登记自身票据（退出/拿卡/超时立即释放）；高优先级前台请求（`priority >= 500`）在 `--on-busy reject|failover` 因低优先级后台租约全占被拒时，自动写入 `25s` 短 TTL 的 `yield-hint:{service_id}` 票据。
 2. **双规则弹性准入门控**（`acquire` 选卡前与 `leases.lock` 写锁内双重校验，防止并发 TOCTOU）：
@@ -74,6 +77,28 @@ opl-fleet gpu evict   --node <id> [--exclude <service_id>] [--force-idle-only]
 3. **续租协作退让（绝不中断运行中推理）**：后台租约调用 `cap renew` / `gpu renew` 且存在更高优先级跨服务等待票据时，仍返回 `ok: true` 保障当前切片完成，但 TTL 自动封顶 `<= 30s` 并附带 `yield_requested: true`、`yield_reason: "balance_zone_higher_priority_demand"`、`capped_ttl_seconds`。
 4. **并发唤醒（`allow_wake` 修复）**：部分卡繁忙且另有休眠可唤醒节点时，不再因 `busy_holders` 非空而跳过唤醒——`--on-busy wait` 会立即非阻塞广播 UDP WoL 魔术包，同时轮询忙卡退让与休眠卡上线，谁先就绪谁先接单。
 5. **可观测性**：`gpu status` / `cap status` 输出 `waiting_demand` 与 `balance_zone: {active, reserved_lanes, waiting_services}`。
+
+##### v2.2 完整避让闭环规范（目标态 · Phase 4）
+
+1. **两层弹性硬边界**：
+   - **单卡内（Per-GPU）**：共享 CUDA 卡严格单服务单 Fleet 租约实例；**彻底关闭并移除 `opl-autocast` 的 `daemon-slot-*`（`local_coexec_only=True`）私有免租约旁路**，严禁隐身占显存。
+   - **集群内（Across N GPUs）**：无跨服务竞争时单服务可弹性吃满 `N/N` 全卡；一旦出现任意未运行服务的等待票据，持有 `>=2` 张卡的服务必须自动收缩至 `target_max_cards = 1`。
+2. **仲裁器显式收缩指令（`opl-flow` Rust `gpu_arbiter.rs` + Python `fleet_gpu.py`）**：
+   - `gpu_demand.json` 与 `cap renew` / `gpu renew` 响应新增显式退让字段：`target_max_cards`（`1` 或 `0`）、`yield_nodes: [<建议优先退让的 node_id>]`、`yield_mode: "scale_down_to_one" | "single_card_turn_yield"`。
+   - 触发条件覆盖两类场景：① 任意已持 `>=2` 张在线卡的弹性服务遇跨服务未运行需求票据 → 下发 `scale_down_to_one`（保留 1 卡底线，优先指定退让副卡或最早空闲卡）；② 仅 1 张在线卡且另有高优先级前台需求票据（`priority >= 500`）且无其他可立刻接单的在线空闲卡 → 下发 `single_card_turn_yield`（当前原子切片结束后让渡 1 回合）。
+   - 新增极轻只读查询 `opl-fleet-core gpu demand`（`<10 ms`）并稳定 `<state_root>/controller/gpu_demand.json` 格式，允许消费端在每个分片间隙 `<1 ms` 感知退让信号（无需干等 `60s` 续租周期）。
+3. **多卡消费端分片间隙主动收缩与礼让（`opl-autocast` `fleet_cuda_pool.py`）**：
+   - 删除对共享 CUDA 节点的 `daemon-slot-*` 无租约降级口子（租约失败按 Fail-Closed 跳过或等待）。
+   - `_renew_loop` 监听 `yield_requested` / `yield_nodes`，立即将退让节点标为 `draining`，禁止向其派发新分片。
+   - **分片级动态重排与释放**：每个原子分片（3–15s）完成或派发前 `<1 ms` 检查 `gpu_demand.json` / `draining`：
+     - `scale_down_to_one`（持有 `>=2` 卡）：停发新分片至退让卡 → 待当前在算原子分片结束（绝不强杀）→ 立即执行 `opl-fleet cap release --unload-self` 归零该卡 TTS 显存 → 剩余未跑分片自动动态重排到保留的 1 张卡继续稳跑（仅降速、不报错）；
+     - `single_card_turn_yield`（仅持有 1 张唯一在线卡且前台高优票据等待）：当前原子分片结束即 `cap release --unload-self` 礼让 1 回合，待需求票据清空或有界等待后自动重新拿卡继续跑；
+     - 无跨服务竞争后，下一批次/弹性探测自动扩回 `N/N` 全卡满速。
+4. **全生图/交互消费端统一接通等待退让（`app/opl-image-lab`、`app/qwen-image-edit-nsfw`、`app/opl-tavern-lab`）**：
+   - `opl-image-lab` 与 `qwen-image-edit-nsfw` 的默认策略从 `on_busy="failover"` 升级为 **`on_busy="wait"`（`--wait-timeout 45 --allow-wake`）**，通过登记 `gpu_demand.json` 触发 AutoCast 几秒内缩容腾卡并同步唤醒休眠卡；仅超时 `45s` 仍不可用才切本地 Mac MPS（若允许）或返回含占用者与剩余 TTL 的清晰人话提示。
+   - `opl-tavern-lab` 保持 Stage 1 瞬时拿空闲卡 → Stage 2 `on_busy="wait"`（`45s`，触发 AutoCast 退让 + 并发 WoL）→ Stage 3 本地 Mac MPS 兜底的三段式不阻断链路，并补充端到端回归测试。
+5. **控制台避让可视化（`app/opl-fleet-bridge`）**：
+   - 在 `FleetGPUConsoleStore.swift` 与 `FleetConsoleViews.swift` 的 Tab 1（`Nodes`）与 Tab 4（`Activity & Leases`）解析并展示 `balance_zone` / `waiting_demand` 实时横幅与胶囊（例如：`动态避让中 · tts 正在从 2 卡缩容至 1 卡礼让 image.anime_nsfw`）。
 
 #### 原语 2 · 批处理/弹性突发计算作业（类似 `docker run --rm` 跑完即毁）
 
@@ -297,7 +322,7 @@ opl-fleet run --prefer gpu [--tier auto|lan|hpc|colab] [--min-vram-gb N] -- <com
 
 按**基础层 → 注册表 → 业务消费端**严格依赖顺序逐仓 PR 落地（每仓走分支 → 本地验证 → CI 全绿 `CLEAN` → 合入 `main`）：
 
-### Phase 1 · P0 · 统一仲裁、Rust 热路径与三主力仓瘦身（立即执行）
+### Phase 1 · P0 · 统一仲裁、Rust 热路径与三主力仓瘦身（已完成 · 已合入 `main`）
 
 | 顺序 | 仓库 | 现状问题 | 具体改造范围 | 验收标准 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -307,7 +332,7 @@ opl-fleet run --prefer gpu [--tier auto|lan|hpc|colab] [--min-vram-gb N] -- <com
 | **B4** | `app/opl-tavern-lab` | `scripts/tavern/fleet_lifecycle.py` 维护重复的候选发现、租约与对端 TTS 卸载胶水 | **瘦身** `fleet_lifecycle.py`、`scripts/image_bridge.py`、`scripts/tavern/provider_local_llm.py`，统一委托 `opl-fleet cap` 处理生图能力与 `llm.rp_local`；仅保留 Mac MPS 本地兜底、RP 业务提示与零云端 NSFW 红线；合入后执行 `opl pack link .` | 与 `opl-image-lab` / `opl-autocast` 并发无 OOM、无 409 误杀、切离 27B 自动释放 |
 | **B5** | `opl-autocast`（联动 `opl-ops-content-matrix`） | `runtime/workbench/scripts/fleet_cuda_pool.py` 遇 `foreign_vram > 3072 MiB` 直接判 `gpu_vram_busy` 跳过，且默认 `OPL_TTS_UNLOAD_ON_CLOSE=0` | 重构 `fleet_cuda_pool.py` 将选卡、租约与对端清场委托给 `opl-fleet cap acquire/release tts.zh`；保留 TTS 领域分片与同步逻辑，协同 L1 `180s` TTL 释放 | 空闲 ComfyUI 驻留时自动礼貌清场并拿到算力；忙中则顺延副卡 |
 
-### Phase 2 · P1 · 双屏可视化与声明式模型版本同步
+### Phase 2 · P1 · 双屏可视化与声明式模型版本同步（已完成 · 已合入 `main`）
 
 | 顺序 | 仓库 | 具体改造范围 | 验收标准 |
 | :--- | :--- | :--- | :--- |
@@ -315,12 +340,22 @@ opl-fleet run --prefer gpu [--tier auto|lan|hpc|colab] [--min-vram-gb N] -- <com
 | **P2-2** | `opl-instance-gaofeng` | 在 `operations/tools/status-private-telemetry/opl-fleet-status-telemetry.py` 附带只读 GPU 服务/租约胶囊与可选 `hpc.fenggaolab.org/agent/status.json` 空闲卡摘要，补齐 `test_opl_fleet_status_telemetry.py` | 零新增守护进程，`status.medopl.com/fleet` 加密私有空间可见谁在用卡 |
 | **P2-3** | `opl-flow` | 落地 `opl-fleet model sync [--check|--apply|--prune-deprecated]`（局域网/NAS 优先分发 + 字节/SHA-256 原子核验）、`opl-fleet model check-updates` 周常只读雷达，并扩展 `workload audit/health` 覆盖 ComfyUI / Immich 基线 | 改一行清单即可无重复下载完成全舰队模型对齐并清理旧版 |
 
-### Phase 3 · P2 · 科研集群/云端突发 Adapter 与长尾仓收编
+### Phase 3 · P2 · 科研集群/云端突发 Adapter 与长尾仓收编（已完成 · 已合入 `main`）
 
 | 顺序 | 仓库 | 具体改造范围 | 验收标准 |
 | :--- | :--- | :--- | :--- |
 | **P3-1** | `opl-flow` | 为 `opl-fleet run` 接入 **Tier 2 HPC Slurm Batch Adapter**（`--tier hpc`，预检 `/agent/status.json`、BatchMode SSH、1-GPU 起步 `sbatch`、自动拉回产物）与 **Tier 3 Google Colab CLI Adapter**（`--tier colab`，封装官方 `google-colab-cli` 的 `colab run --gpu ...` 一次性执行） | `opl-fleet run --prefer gpu --min-vram-gb 40` 可平滑溢出至 HPC 或 Colab 且跑完即释 |
 | **P3-2** | `app/opl-photo-restore`、`app/qwen-image-edit-nsfw` | 将长尾自研消费仓迁入 `opl-fleet cap` / `opl-fleet run`，移除任何硬编码端点或直连逻辑 | 全部核心与长尾仓统一收口至 OPL Fleet |
+
+### Phase 4 · P0 · 弹性满速与跨服务零阻断自动避让闭环（v2.2 新增 · 立即执行）
+
+| 顺序 | 仓库 | 现状断点 | 具体改造范围 | 验收标准 |
+| :--- | :--- | :--- | :--- | :--- |
+| **P4-1** | `opl-flow` | `gpu_arbiter.rs` / `fleet_gpu.py` 已在 PR `#149` 实现 `gpu_demand.json` 与 `yield_requested`，但缺显式 `target_max_cards` / `yield_nodes` / `yield_mode` 与极轻 `gpu demand` 子命令 | 扩展 `native/opl-fleet-core/src/gpu_arbiter.rs` 与 `scripts/fleet/fleet_gpu.py`：输出 `target_max_cards`、`yield_nodes`、`yield_mode`（`scale_down_to_one` / `single_card_turn_yield`）；新增 `opl-fleet-core gpu demand`（`<10 ms` 只读）；完善多卡收缩与单卡回合礼让规则；补齐 Rust 与 Python 对抗单测 | 并发多卡持仓遇跨服务票据稳定产出 `target_max_cards=1` 与退让节点；单卡唯一在线遇前台高优票据产出 `single_card_turn_yield`；单测与 `verify.sh core` 全绿 |
+| **P4-2** | `opl-autocast` | `_renew_loop` 未读 `yield_requested`；分片派发不看 `gpu_demand.json`；仍保留 `daemon-slot-*` 私有免租约降级旁路 | 重构 `runtime/workbench/scripts/fleet_cuda_pool.py`：删除共享 CUDA `daemon-slot-*` 无租约旁路（Fail-Closed）；`_renew_loop` 监听 `yield_requested`/`yield_nodes` 标 `draining`；每个原子分片间隙 `<1 ms` 查 `gpu_demand.json`，实现 `2→1` 停发 + 等当片结束 + `cap release --unload-self` + 余片重排至保留卡，及单卡 `single_card_turn_yield` 礼让 1 回合后自动续跑；需求清空后自动扩回全卡；补齐对抗回归单测 | 真机双卡满跑 TTS 时遇生图请求，数秒内平滑缩至 1 卡继续不报错，释放卡显存归零供生图成功出图；无竞争时可重新拉满双卡 |
+| **P4-3** | `app/opl-image-lab`、`app/qwen-image-edit-nsfw` | 默认 `on_busy="failover"`，双卡忙时直接报错，不给 AutoCast 缩容让渡的机会 | 将 `scripts/fleet_gpu_lease.py`（及对应调用）默认策略改为 `on_busy="wait"`（`--wait-timeout 45 --allow-wake`）；保留 Fail-Closed 与清晰人话错误（含占用者与剩余 TTL）；补齐单测 | 双卡满载 TTS 时发起生图不再瞬间报错，自动排队触发 AutoCast 缩容并拿卡出图 |
+| **P4-4** | `app/opl-tavern-lab` | 已有 Stage 2 `on_busy="wait"`，需与 v2.2 `yield_mode` / `demand` 契约对齐复验 | 核对并加固 `scripts/tavern/fleet_lifecycle.py` 与 `scripts/image_bridge.py` 的 Stage 1 → Stage 2（`wait 45s` + 并发 WoL）→ Stage 3（Mac MPS 兜底）三段式链路；补齐端到端回归测试；合入后执行 `opl pack link .` | AutoCast 双卡满载下酒馆点生图稳拿腾出的卡成功出图；单测全绿 |
+| **P4-5** | `app/opl-fleet-bridge` | 控制台尚不展示 `balance_zone` / `waiting_demand` 实时避让状态 | 在 `FleetGPUConsoleStore.swift` 与 `FleetConsoleViews.swift` 的 Tab 1（`Nodes`）与 Tab 4（`Activity & Leases`）解析并渲染实时动态避让横幅与胶囊（严守零隐私泄露、`.monospacedDigit()`、Light/Dark 双主题一致） | Swift XCTest 通过 + 离屏 Light/Dark 渲染确认避让横幅清晰无截断 |
 
 ---
 
@@ -336,7 +371,8 @@ opl-fleet run --prefer gpu [--tier auto|lan|hpc|colab] [--min-vram-gb N] -- <com
    - L1 空闲自释 TTL：内置 `<=180s` 无请求自动卸载权重机制，保证仲裁器断联时也能归零显存。
 4. **拓扑与清单入册**：上线时同步登记至 `opl-instance-gaofeng/fleet/nodes.json`（`cuda_services`）、`capabilities.json` 与 `models.lock.json`，自动纳入 PortProxy、S4 看门狗、双屏观测与模型同步。
 5. **明确优先级与非阻塞语义**：交互前台 `priority >= 800`、`ttl <= 300s`；后台批处理 `priority <= 500` 且支持让渡；默认 `failover` 防死阻塞，容量冲突必须 Fail-Closed（严禁无租约裸跑共享 CUDA 节点）。
-6. **三类对抗回归必测**：并发 `acquire` 争抢互斥与故障转移；空闲对端协作驱逐成功、忙中对端绝不被打断；进程崩溃 / `SIGTERM` 后租约自动过期 + L1 空闲 TTL 归零显存。
+6. **四类对抗回归必测**：并发 `acquire` 争抢互斥与故障转移；空闲对端协作驱逐成功、忙中对端绝不被打断；进程崩溃 / `SIGTERM` 后租约自动过期 + L1 空闲 TTL 归零显存；**多卡满载弹性缩容 `2→1` 零阻断 + 单卡分片间隙礼让零饿死**。
+7. **弹性多卡退让与单卡礼让义务**：任何会同时占用 `>=2` 张卡或长时批量占卡的自研服务，必须在每个原子工作单元之间监听 `gpu_demand.json` / `yield_requested`；遇跨服务需求时自动收缩至 `1` 卡（`--unload-self` 归零腾出卡显存），在仅 1 张在线卡场景下于切片间隙礼让前台交互，严禁以私有免租约旁路绕开仲裁或长期霸占全卡。
 
 ---
 

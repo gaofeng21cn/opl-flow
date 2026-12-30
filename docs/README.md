@@ -17,7 +17,7 @@ documentation explains those authorities.
 | [New machine setup](new-machine-codex-setup.md) | Install, initialize, update, and verify a machine |
 | [AntiGravity setup](antigravity-setup.md) | Inspect and configure the AntiGravity baseline and multi-carrier Auto router |
 | [Fleet architecture](opl-fleet-architecture.md) | Distributed execution, continuity contracts, read-only workspace inventory, and consumer boundaries |
-| [Fleet GPU orchestration SSOT](fleet-gpu-orchestration-ssot.md) | v2.1 canonical contract: 4-tier heterogeneous compute mesh, Docker-like `cap`/`run` primitives, Rust hot-path performance design, Tailscale popover + OrbStack-style macOS Fleet Console + Status observability, model version governance, 3-phase migration roadmap, and mandatory GPU onboarding rules |
+| [Fleet GPU orchestration SSOT](fleet-gpu-orchestration-ssot.md) | v2.2 canonical contract: 4-tier heterogeneous compute mesh, Docker-like `cap`/`run` primitives, elastic scale-down & zero-starvation yield (`gpu_demand.json`), Rust hot-path performance design, Tailscale popover + OrbStack-style macOS Fleet Console + Status observability, model version governance, 4-phase roadmap, and mandatory GPU onboarding rules |
 | [Fleet observation](fleet-agent-cockpit-architecture.md) | Agent, Gateway, Cockpit, and provider protocol boundaries |
 | [Browser routing](browser-tool-routing.md) | Select an operation tool from session and interaction requirements |
 
