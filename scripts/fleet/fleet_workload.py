@@ -1372,10 +1372,17 @@ def workload_sync(
 
 def _run_windows_ps(win_ssh_alias: str, ps_code: str, timeout_sec: int = 35) -> dict[str, Any]:
     wrapped = "$ProgressPreference = 'SilentlyContinue'; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8;\n" + ps_code
-    enc = base64.b64encode(wrapped.encode("utf-16le")).decode("ascii")
+    payload_b64 = base64.b64encode(wrapped.encode("utf-8")).decode("ascii")
+    # Pass base64 script via stdin to bypass Windows cmd.exe 8191-char command line limit without temp files
+    loader_cmd = (
+        'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command '
+        '"$b=[Console]::In.ReadToEnd().Trim(); '
+        'if($b){Invoke-Expression ([System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b)))}"'
+    )
     ssh_bin = shutil.which("ssh") or "/usr/bin/ssh"
     cp = subprocess.run(
-        [ssh_bin, "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", win_ssh_alias, f"powershell.exe -NoProfile -NonInteractive -EncodedCommand {enc}"],
+        [ssh_bin, "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", win_ssh_alias, loader_cmd],
+        input=payload_b64,
         text=True,
         encoding="utf-8",
         errors="replace",
@@ -1440,10 +1447,18 @@ $cudaPortsPath = Join-Path $ppDir 'cuda-ports.json'
 $chkFixPath = 'C:\\ProgramData\\OPL\\idle-sleep\\check-idle-sleep.ps1'
 if (Test-Path $chkFixPath) {{
     $curChk = Get-Content -LiteralPath $chkFixPath -Raw
-    if ($curChk -notmatch 'active ComfyUI queue \\(28189\\)') {{
-        $strippedChk = [regex]::Replace($curChk, '(?s)function Test-OplComfyQueueBusy\\s*\\{{.*?exit 0\\s*\\}}\\s*', '')
-        $guardTxt = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{s4_guard_b64}'))
-        [System.IO.File]::WriteAllText($chkFixPath, ($guardTxt + "`r`n" + $strippedChk.TrimStart()), [System.Text.Encoding]::UTF8)
+    $guardTxt = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{s4_guard_b64}'))
+    $guardBeforeParam = [bool]($curChk -match '(?s)^\\s*function Test-OplComfyQueueBusy.*\\bparam\\s*\\(')
+    if (($curChk -notmatch 'active ComfyUI queue \\(28189\\)') -or $guardBeforeParam) {{
+        $strippedChk = [regex]::Replace($curChk, '(?s)function Test-OplComfyQueueBusy\\s*\\{{.*?exit 0\\s*\\}}\\s*', '').TrimStart()
+        $chkAst = [System.Management.Automation.Language.Parser]::ParseInput($strippedChk, [ref]$null, [ref]$null)
+        if ($chkAst.ParamBlock) {{
+            $endOff = $chkAst.ParamBlock.Extent.EndOffset
+            $newChk = $strippedChk.Substring(0, $endOff) + "`r`n`r`n" + $guardTxt.Trim() + "`r`n`r`n" + $strippedChk.Substring($endOff).TrimStart()
+        }} else {{
+            $newChk = $guardTxt.Trim() + "`r`n`r`n" + $strippedChk
+        }}
+        [System.IO.File]::WriteAllText($chkFixPath, $newChk, (New-Object System.Text.UTF8Encoding($true)))
     }}
 }}
 $kaFixTask = Get-ScheduledTask -TaskName 'OPL-WSL-Ubuntu-Keepalive' -ErrorAction SilentlyContinue
@@ -1474,9 +1489,12 @@ $ppSrc = if (Test-Path $ppPath) {{ Get-Content -LiteralPath $ppPath -Raw }} else
 if (Test-Path $ppPath) {{
     & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $ppPath | Out-Null
 }}
-$ppAudit = if (Test-Path 'C:\\ProgramData\\OPL\\network\\portproxy-sync.jsonl') {{ @(Get-Content 'C:\\ProgramData\\OPL\\network\\portproxy-sync.jsonl' -Tail 3) }} else {{ @() }}
+$ppAudit = if (Test-Path 'C:\\ProgramData\\OPL\\network\\portproxy-sync.jsonl') {{ @(Get-Content 'C:\\ProgramData\\OPL\\network\\portproxy-sync.jsonl' -Tail 3 | ForEach-Object {{ [string]$_ }}) }} else {{ @() }}
 $chkPath = 'C:\\ProgramData\\OPL\\idle-sleep\\check-idle-sleep.ps1'
 $chkSrc = if (Test-Path $chkPath) {{ Get-Content -LiteralPath $chkPath -Raw }} else {{ '' }}
+$chkParseErrs = $null
+if ($chkSrc) {{ [void][System.Management.Automation.Language.Parser]::ParseInput($chkSrc, [ref]$null, [ref]$chkParseErrs) }}
+$chkSyntaxErrCount = if ($chkParseErrs) {{ @($chkParseErrs).Count }} else {{ 0 }}
 $vhdxTask = Get-ScheduledTask -TaskName 'OPL-WSL-VHDX-Idle-Compact' -ErrorAction SilentlyContinue
 $kaTask = Get-ScheduledTask -TaskName 'OPL-WSL-Ubuntu-Keepalive' -ErrorAction SilentlyContinue
 $vhdxState = if (Test-Path 'C:\\ProgramData\\OPL\\vhdx-compact\\state.json') {{ Get-Content 'C:\\ProgramData\\OPL\\vhdx-compact\\state.json' -Raw | ConvertFrom-Json }} else {{ $null }}
@@ -1494,7 +1512,8 @@ $aspmLines = @(& powercfg /qh SCHEME_CURRENT SUB_PCIEXPRESS ASPM 2>$null | Where
     wsl_ubuntu_keepalive_logon_type = if ($kaTask) {{ [string]$kaTask.Principal.LogonType }} else {{ 'NotPresent' }}
     s4_wslservice_stop_intact = [bool]($chkSrc -match "Stop-Service -Name 'WslService'")
     s4_job_aware_active_lease_intact = [bool]($chkSrc -match 'ActiveLeaseFile' -and $chkSrc -match 'Get-LocalDaemonHealth 18930')
-    s4_comfy_queue_guard_intact = [bool]($chkSrc -match '28189/queue' -and $chkSrc -match 'active ComfyUI queue \\(28189\\)')
+    s4_comfy_queue_guard_intact = [bool]($chkSrc -match '28189/queue' -and $chkSrc -match 'active ComfyUI queue \\(28189\\)' -and $chkSyntaxErrCount -eq 0)
+    check_idle_ps1_syntax_errs = $chkSyntaxErrCount
     zombie_vhdx_compact_task_state = if ($vhdxTask) {{ [string]$vhdxTask.State }} else {{ 'NotPresent' }}
     zombie_vhdx_state_json = $vhdxState
     pcie_aspm_powercfg = ($aspmLines | Select-Object -Last 2)
