@@ -82,7 +82,7 @@ def gpu_snapshot_path(*, state_root: Path | None = None) -> Path:
     env_snap = os.environ.get("OPL_FLEET_GPU_SNAPSHOT_PATH", "").strip()
     if env_snap:
         return Path(env_snap).expanduser()
-    return (sr / "controller/gpu_status_snapshot.json") if is_custom else (Path.home() / ".local/state/opl-fleet/host/gpu_status_snapshot.json")
+    return (sr / "gpu_status_snapshot.json") if is_custom else (Path.home() / ".local/state/opl-fleet/gpu_status_snapshot.json")
 
 
 def gpu_demand_path(state_root: Path | None = None) -> Path:
