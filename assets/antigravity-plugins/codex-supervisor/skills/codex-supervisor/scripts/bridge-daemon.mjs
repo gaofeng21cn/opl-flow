@@ -662,11 +662,58 @@ function findCodexBin() {
   return "codex";
 }
 
+const TRUNCATED_MARKER = "\n...[truncated ";
+const TRUNCATED_SUFFIX_RE = /\n\.\.\.\[truncated (\d+) chars; see thread log file for full text\]$/;
+const TRUNCATED_SUFFIX_HEADROOM = 160;
+
 function truncateText(text, max = MAX_INLINE_TEXT) {
   if (typeof text !== "string") return "";
   if (text.length <= max) return text;
   const omitted = text.length - max;
   return `${text.slice(0, max)}\n...[truncated ${omitted} chars; see thread log file for full text]`;
+}
+
+function isTruncatedValue(raw, max, upstreamTruncated) {
+  if (upstreamTruncated === true) return true;
+  if (typeof raw === "string" && raw.length > max) return true;
+  if (upstreamTruncated === undefined && typeof raw === "string" && raw.includes(TRUNCATED_MARKER)) return true;
+  return false;
+}
+
+function truncateInlineOnce(raw, max, upstreamTruncated) {
+  const text = typeof raw === "string" ? raw : String(raw || "");
+  if (
+    (upstreamTruncated === true || (upstreamTruncated === undefined && text.includes(TRUNCATED_MARKER))) &&
+    text.length <= max + TRUNCATED_SUFFIX_HEADROOM
+  ) {
+    return text;
+  }
+  return truncateText(text, max);
+}
+
+function extractInlineOriginLen(raw, upstreamTruncated) {
+  const text = typeof raw === "string" ? raw : String(raw || "");
+  if (upstreamTruncated === true || upstreamTruncated === undefined) {
+    const m = text.match(TRUNCATED_SUFFIX_RE);
+    if (m) {
+      const omitted = Number(m[1]);
+      if (Number.isSafeInteger(omitted) && omitted > 0) {
+        return m.index + omitted;
+      }
+    }
+  }
+  return text.length;
+}
+
+function downgradeTruncatedText(text, max, origLen = null, wasTruncated = false) {
+  if (typeof text !== "string" || text.length === 0) return "";
+  const m = wasTruncated ? text.match(TRUNCATED_SUFFIX_RE) : null;
+  const body = m ? text.slice(0, m.index) : text;
+  const totalLen = typeof origLen === "number" && origLen >= body.length ? origLen : body.length;
+  if (totalLen <= max) return body;
+  const prefix = body.slice(0, max);
+  const omitted = totalLen - prefix.length;
+  return `${prefix}\n...[truncated ${omitted} chars; see thread log file for full text]`;
 }
 
 function normalizeSandboxPolicy(val) {
@@ -1287,17 +1334,29 @@ function isLowPriorityEvictableKind(kind) {
 function buildCompactNotifData(normKind, data) {
   const out = {};
   if (normKind === "supervisor_message") {
-    out.message = truncateText(String(data?.message || ""), MAX_INLINE_TEXT);
-    if (data?.truncated) out.truncated = true;
+    const rawMsg = String(data?.message || "");
+    out.message = truncateInlineOnce(rawMsg, MAX_INLINE_TEXT, data?.truncated);
+    if (isTruncatedValue(rawMsg, MAX_INLINE_TEXT, data?.truncated)) out.truncated = true;
   } else if (normKind === "turn_completed" || normKind === "turn_interrupted") {
     if (data?.status) out.status = data.status;
-    if (data?.lastMessage) out.message = truncateText(String(data.lastMessage), MAX_INLINE_TEXT);
+    if (data?.lastMessage) {
+      const rawMsg = String(data.lastMessage);
+      out.message = truncateInlineOnce(rawMsg, MAX_INLINE_TEXT, data?.truncated);
+      if (isTruncatedValue(rawMsg, MAX_INLINE_TEXT, data?.truncated)) out.truncated = true;
+    }
     if (Array.isArray(data?.turnFiles) && data.turnFiles.length > 0) out.files = data.turnFiles.slice(0, 20);
     if (data?.turnCommandsCount) out.turnCommandsCount = data.turnCommandsCount;
   } else if (normKind === "turn_error" || normKind === "daemon_error") {
     const errVal = data?.error?.message || data?.error || data?.message || "Unknown error";
-    out.error = truncateText(String(typeof errVal === "string" ? errVal : JSON.stringify(errVal)), 1200);
-    if (data?.lastMessage) out.message = truncateText(String(data.lastMessage), MAX_INLINE_TEXT);
+    const rawErr = String(typeof errVal === "string" ? errVal : JSON.stringify(errVal));
+    out.error = truncateText(rawErr, 1200);
+    let truncated = rawErr.length > 1200;
+    if (data?.lastMessage) {
+      const rawMsg = String(data.lastMessage);
+      out.message = truncateInlineOnce(rawMsg, MAX_INLINE_TEXT, data?.truncated);
+      if (isTruncatedValue(rawMsg, MAX_INLINE_TEXT, data?.truncated)) truncated = true;
+    }
+    if (truncated) out.truncated = true;
   } else if (normKind === "turn_watchdog") {
     out.timeoutReason = data?.timeoutReason === "max_wait" ? "max_wait" : "stall";
     out.observedAt = data?.observedAt || new Date().toISOString();
@@ -1405,12 +1464,39 @@ function enforceGlobalNotifCap(now = Date.now(), nowMono = performance.now(), fr
   }
 }
 
+function extractCompactNotifOriginMeta(normKind, data) {
+  const meta = { messageOrigLen: null, messageTruncated: false, errorOrigLen: null, errorTruncated: false };
+  if (normKind === "supervisor_message") {
+    const rawMsg = String(data?.message || "");
+    meta.messageOrigLen = extractInlineOriginLen(rawMsg, data?.truncated);
+    meta.messageTruncated = isTruncatedValue(rawMsg, MAX_INLINE_TEXT, data?.truncated);
+  } else if (normKind === "turn_completed" || normKind === "turn_interrupted") {
+    if (data?.lastMessage) {
+      const rawMsg = String(data.lastMessage);
+      meta.messageOrigLen = extractInlineOriginLen(rawMsg, data?.truncated);
+      meta.messageTruncated = isTruncatedValue(rawMsg, MAX_INLINE_TEXT, data?.truncated);
+    }
+  } else if (normKind === "turn_error" || normKind === "daemon_error") {
+    const errVal = data?.error?.message || data?.error || data?.message || "Unknown error";
+    const rawErr = String(typeof errVal === "string" ? errVal : JSON.stringify(errVal));
+    meta.errorOrigLen = rawErr.length;
+    meta.errorTruncated = rawErr.length > 1200;
+    if (data?.lastMessage) {
+      const rawMsg = String(data.lastMessage);
+      meta.messageOrigLen = extractInlineOriginLen(rawMsg, data?.truncated);
+      meta.messageTruncated = isTruncatedValue(rawMsg, MAX_INLINE_TEXT, data?.truncated);
+    }
+  }
+  return meta;
+}
+
 function enqueueHookNotification(st, ev) {
   if (!HOOK_NOTIFICATION_KINDS.has(ev.kind)) return null;
   const now = Date.now();
   const nowMono = performance.now();
   const freedThreads = new Set();
   const normKind = normalizeNotificationKind(ev.kind, ev.data);
+  const originMeta = extractCompactNotifOriginMeta(normKind, ev.data);
   const item = {
     notifId: `${INSTANCE_ID}:n${nextNotifId++}`,
     seq: ev.seq,
@@ -1420,6 +1506,10 @@ function enqueueHookNotification(st, ev) {
     turnId: ev.turnId || null,
     ownerGen: st.ownerGen,
     data: buildCompactNotifData(normKind, ev.data),
+    messageOrigLen: originMeta.messageOrigLen,
+    messageTruncated: originMeta.messageTruncated,
+    errorOrigLen: originMeta.errorOrigLen,
+    errorTruncated: originMeta.errorTruncated,
     createdAtMs: now,
     leaseBatchId: null,
     leaseUntil: 0,
@@ -2278,10 +2368,12 @@ function cleanupWaiter(st, waiter) {
 function compactRequest(r) {
   const p = r.params || {};
   if (r.method === "item/tool/call" && p.tool === "message_supervisor") {
+    const rawSupMsg = String(r.supervisorMessage || "");
     return {
       reqId: r.reqId,
       tool: "message_supervisor",
-      message: truncateText(String(r.supervisorMessage || ""), MAX_INLINE_TEXT),
+      message: truncateText(rawSupMsg, MAX_INLINE_TEXT),
+      ...(rawSupMsg.length > MAX_INLINE_TEXT ? { truncated: true } : {}),
       ...(r.submitting ? { submitting: true } : {}),
     };
   }
@@ -2321,10 +2413,12 @@ function buildWaitPayload(st, { timedOut, timeoutReason = "max_wait", waitStartM
 
   const summarizeTerminal = (ev) => {
     const errVal = ev.data?.error?.message || ev.data?.error || (ev.kind === "daemon_error" ? ev.data?.message : null);
+    const truncated = Boolean(ev.data?.lastMessage && isTruncatedValue(ev.data.lastMessage, MAX_INLINE_TEXT, ev.data?.truncated));
     return {
       kind: ev.kind === "turn_completed" && ev.data?.status === "interrupted" ? "turn_interrupted" : ev.kind,
       turnId: ev.turnId || undefined,
       ...(ev.data?.lastMessage ? { message: ev.data.lastMessage } : {}),
+      ...(truncated ? { truncated: true } : {}),
       ...(errVal ? { error: errVal } : {}),
     };
   };
@@ -2361,6 +2455,12 @@ function buildWaitPayload(st, { timedOut, timeoutReason = "max_wait", waitStartM
     nextCursor: formatCursor(latestSeq),
   };
 
+  const markTruncated = () => {
+    out.truncated = true;
+    out.logPath = st.logPath;
+  };
+  const hasTruncatedSupMsg = () => supMsgEvs.some((e) => e.data?.truncated);
+
   if (wakeup === "approval_request" || wakeup === "user_input_request" || wakeup === "supervisor_question") {
     out.requests = pending;
     if (rendered) {
@@ -2380,14 +2480,16 @@ function buildWaitPayload(st, { timedOut, timeoutReason = "max_wait", waitStartM
         for (const e of terminalEvs) rendered.notifSeqs.add(e.seq);
       }
     }
+    if (pending.some((r) => r.truncated) || hasTruncatedSupMsg() || out.terminalEvents?.some((t) => t.truncated)) {
+      markTruncated();
+    }
   } else if (wakeup === "supervisor_message" && supMsgEvs.length > 0) {
     out.message = supMsgEvs.length === 1 ? supMsgEvs[0].data.message : supMsgEvs.map((e) => e.data.message).join("\n---\n");
     if (rendered) {
       for (const e of supMsgEvs) rendered.notifSeqs.add(e.seq);
     }
-    if (supMsgEvs.some((e) => e.data.truncated)) {
-      out.truncated = true;
-      out.logPath = st.logPath;
+    if (hasTruncatedSupMsg()) {
+      markTruncated();
     }
   } else if (wakeup === "turn_completed" && terminalEv) {
     const msg = terminalEv.data?.lastMessage || "";
@@ -2405,9 +2507,12 @@ function buildWaitPayload(st, { timedOut, timeoutReason = "max_wait", waitStartM
       out.earlierTerminalEvents = terminalEvs.slice(0, -1).map(summarizeTerminal);
     }
     if (terminalEv.data?.turnFiles?.length) out.files = terminalEv.data.turnFiles;
-    if (msg.includes("...[truncated ")) {
-      out.truncated = true;
-      out.logPath = st.logPath;
+    if (
+      (msg && isTruncatedValue(msg, MAX_INLINE_TEXT, terminalEv.data?.truncated)) ||
+      hasTruncatedSupMsg() ||
+      out.earlierTerminalEvents?.some((t) => t.truncated)
+    ) {
+      markTruncated();
     }
   } else if (wakeup === "turn_interrupted") {
     const msg = terminalEv?.data?.lastMessage || "";
@@ -2424,8 +2529,19 @@ function buildWaitPayload(st, { timedOut, timeoutReason = "max_wait", waitStartM
     if (terminalEvs.length > 1) {
       out.earlierTerminalEvents = terminalEvs.slice(0, -1).map(summarizeTerminal);
     }
+    if (
+      (msg && isTruncatedValue(msg, MAX_INLINE_TEXT, terminalEv?.data?.truncated)) ||
+      hasTruncatedSupMsg() ||
+      out.earlierTerminalEvents?.some((t) => t.truncated)
+    ) {
+      markTruncated();
+    }
   } else if ((wakeup === "turn_error" || wakeup === "daemon_error") && terminalEv) {
-    out.error = terminalEv.data?.error?.message || terminalEv.data?.error || st.lastError;
+    out.error =
+      terminalEv.data?.error?.message ||
+      terminalEv.data?.error ||
+      (terminalEv.kind === "daemon_error" ? terminalEv.data?.message : null) ||
+      st.lastError;
     if (terminalEv.data?.lastMessage) out.message = terminalEv.data.lastMessage;
     if (rendered) {
       for (const e of terminalEvs) rendered.notifSeqs.add(e.seq);
@@ -2439,14 +2555,24 @@ function buildWaitPayload(st, { timedOut, timeoutReason = "max_wait", waitStartM
     if (terminalEvs.length > 1) {
       out.earlierTerminalEvents = terminalEvs.slice(0, -1).map(summarizeTerminal);
     }
+    if (
+      (terminalEv.data?.lastMessage &&
+        isTruncatedValue(terminalEv.data.lastMessage, MAX_INLINE_TEXT, terminalEv.data?.truncated)) ||
+      hasTruncatedSupMsg() ||
+      out.earlierTerminalEvents?.some((t) => t.truncated)
+    ) {
+      out.truncated = true;
+    }
+    out.logPath = st.logPath;
+  } else if (wakeup === "turn_error" || wakeup === "daemon_error") {
+    out.error = st.lastError?.message || st.lastError || "Unknown error";
     out.logPath = st.logPath;
   } else if (wakeup === "agent_message" && msgEvs.length > 0) {
     const lastMsg = msgEvs[msgEvs.length - 1];
     out.message = msgEvs.length === 1 ? lastMsg.data.text : msgEvs.map((e) => e.data.text).join("\n---\n");
     if (lastMsg.data?.questions) out.questions = lastMsg.data.questions;
-    if (lastMsg.data?.truncated) {
-      out.truncated = true;
-      out.logPath = st.logPath;
+    if (msgEvs.some((e) => e.data?.truncated)) {
+      markTruncated();
     }
   } else if (wakeup === "plan_updated" && planEv) {
     out.plan = planEv.data;
@@ -2476,6 +2602,9 @@ function buildWaitPayload(st, { timedOut, timeoutReason = "max_wait", waitStartM
       out.requests = pending;
       if (rendered) {
         for (const r of pending) rendered.reqIds.add(r.reqId);
+      }
+      if (pending.some((r) => r.truncated)) {
+        markTruncated();
       }
     }
     if (st.lastMessage) out.message = truncateText(st.lastMessage, 600);
@@ -4878,11 +5007,13 @@ function processServerNotification(msg) {
     retireTurnWatchdogNotifs(st, turnId, Date.now(), performance.now(), { reschedule: false });
     cancelWatchdogTimers(st, "cancelled", { reschedule: false });
 
+    const lastMessageTruncated = typeof turnMessage === "string" && turnMessage.length > MAX_INLINE_TEXT;
     if (isFailed) {
       pushEvent(threadId, "critical", "turn_error", turnId, {
         status,
         error: st.lastError,
         lastMessage: truncateText(turnMessage, MAX_INLINE_TEXT),
+        truncated: lastMessageTruncated,
         turnFiles: turnFilesSnap,
         turnCommandsCount: turnCommandsCountSnap,
         logPath: st.logPath,
@@ -4891,6 +5022,7 @@ function processServerNotification(msg) {
       pushEvent(threadId, "critical", "turn_completed", turnId, {
         status,
         lastMessage: truncateText(turnMessage, MAX_INLINE_TEXT),
+        truncated: lastMessageTruncated,
         turnFiles: turnFilesSnap,
         turnCommandsCount: turnCommandsCountSnap,
         recentCommands: recentCommandsSnap,
@@ -5238,6 +5370,8 @@ function processServerRequest(msg, upstreamEntry, st) {
     const qEv = pushEvent(threadId, "critical", "supervisor_question", turnId, {
       reqId,
       message: truncateText(text, MAX_INLINE_TEXT),
+      truncated: text.length > MAX_INLINE_TEXT,
+      logPath: st.logPath,
     });
     qEntry.eventSeq = qEv.seq;
     return;
@@ -6758,8 +6892,12 @@ function handleInboxRead(body) {
                 seq: n.seq,
                 kind: n.kind,
                 turnId: n.turnId,
-                ...(n.data?.message ? { message: truncateText(n.data.message, 300) } : {}),
-                ...(n.data?.error ? { error: truncateText(n.data.error, 300) } : {}),
+                ...(n.data?.message
+                  ? { message: downgradeTruncatedText(n.data.message, 300, n.messageOrigLen, n.messageTruncated) }
+                  : {}),
+                ...(n.data?.error
+                  ? { error: downgradeTruncatedText(n.data.error, 300, n.errorOrigLen, n.errorTruncated) }
+                  : {}),
                 truncated: true,
                 logPath: q.st.logPath,
               };
