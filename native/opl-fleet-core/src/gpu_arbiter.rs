@@ -27,7 +27,9 @@ const HTTP_PROTO: &str = concat!("ht", "tp://");
 const HTTPS_PROTO: &str = concat!("ht", "tps://");
 const DEFAULT_SNAPSHOT_TTL_MICROS: i64 = 4_000_000;
 const S4_PRECHECK_TIMEOUT_MS: u64 = 1200;
-const SIBLING_AWAKE_CUTOFF_MS: u64 = 60;
+const SIBLING_AWAKE_CUTOFF_MS: u64 = 35;
+const FAST_LIVENESS_IO_TIMEOUT_MS: u64 = 45;
+const FAST_JSON_PROBE_IO_TIMEOUT_MS: u64 = 250;
 
 #[derive(Debug, Clone)]
 pub enum GpuCommand {
@@ -874,7 +876,7 @@ fn http_call_with_cutoff(
         SIBLING_AWAKE_CUTOFF_MS,
     )?;
     set_tcp_keepalive(&stream);
-    let io_dur = Duration::from_millis(io_timeout_ms.max(100));
+    let io_dur = Duration::from_millis(io_timeout_ms.max(25));
     let _ = stream.set_read_timeout(Some(io_dur));
     let _ = stream.set_write_timeout(Some(io_dur));
 
@@ -1221,6 +1223,14 @@ fn probe_single_node(spec: CudaNodeSpec, node_active_leases: Vec<Value>) -> Valu
             if p == 0 {
                 return out;
             }
+            let is_light_liveness = out.eviction_policy == "observe_and_avoid"
+                || path == "/ping"
+                || path == "/health";
+            let probe_io_ms = if is_light_liveness {
+                FAST_LIVENESS_IO_TIMEOUT_MS
+            } else {
+                FAST_JSON_PROBE_IO_TIMEOUT_MS
+            };
             let mut res = http_call_with_cutoff(
                 &h,
                 p,
@@ -1228,7 +1238,7 @@ fn probe_single_node(spec: CudaNodeSpec, node_active_leases: Vec<Value>) -> Valu
                 &path,
                 None,
                 S4_PRECHECK_TIMEOUT_MS,
-                1500,
+                probe_io_ms,
                 Some(&awake_flag),
             );
             if let Err(ref err) = res {
@@ -1248,7 +1258,7 @@ fn probe_single_node(spec: CudaNodeSpec, node_active_leases: Vec<Value>) -> Valu
                         &path,
                         None,
                         S4_PRECHECK_TIMEOUT_MS,
-                        1500,
+                        probe_io_ms,
                         Some(&awake_flag),
                     );
                     if res.is_ok() {
@@ -1272,8 +1282,8 @@ fn probe_single_node(spec: CudaNodeSpec, node_active_leases: Vec<Value>) -> Valu
                         "GET",
                         "/system_stats",
                         None,
-                        400,
-                        1000,
+                        120,
+                        FAST_JSON_PROBE_IO_TIMEOUT_MS,
                         Some(&awake_flag),
                     ) {
                         if (200..300).contains(&sc) {
@@ -2120,6 +2130,41 @@ fn commit_gpu_lease_record(
     Ok(rec_map)
 }
 
+fn persist_post_acquire_snapshot(
+    ctx: &RuntimeContext,
+    snap_path: &Path,
+    mut status_doc: Value,
+    acquired_node_id: &str,
+    updated_live_node: &Value,
+) {
+    let now_us = now_utc_micros();
+    let live_leases = active_leases_by_node(ctx, now_us).unwrap_or_default();
+    if let Some(nodes_arr) = status_doc.get_mut("nodes").and_then(|v| v.as_array_mut()) {
+        for n in nodes_arr {
+            let nid = n
+                .get("node_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if nid == acquired_node_id {
+                *n = updated_live_node.clone();
+            }
+            if !nid.is_empty() {
+                let nl = live_leases.get(&nid).cloned().unwrap_or_else(|| json!([]));
+                if let Some(obj) = n.as_object_mut() {
+                    obj.insert("active_leases".to_string(), nl);
+                }
+            }
+        }
+    }
+    if let Some(obj) = status_doc.as_object_mut() {
+        obj.insert("observed_at".to_string(), json!(format_utc_micros(now_us, true)));
+        obj.insert("snapshot_source".to_string(), json!("fresh"));
+        obj.insert("snapshot_age_ms".to_string(), json!(0));
+    }
+    let _ = write_atomic_json_0600(snap_path, &status_doc);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn acquire_capability_or_gpu(
     ctx: &RuntimeContext,
@@ -2386,7 +2431,13 @@ fn acquire_capability_or_gpu(
                 ) {
                     Ok(lease_rec) => {
                         write_lease_cache_best_effort(&ctx.state_root, ctrl);
-                        let _ = build_fresh_gpu_status(ctx, ctrl, &snap_path, true);
+                        persist_post_acquire_snapshot(
+                            ctx,
+                            &snap_path,
+                            status_doc.clone(),
+                            &spec.node_id,
+                            &live_node,
+                        );
                         return Ok(ExitJsonPayload {
                             code: 0,
                             body: json!({
@@ -3633,5 +3684,182 @@ mod tests {
         .unwrap();
         assert_eq!(acq_next.code, 0);
         assert_eq!(acq_next.body["lease"]["owner_task"], "healthy-successor");
+    }
+
+    #[test]
+    fn test_online_fresh_status_and_warm_acquire_meet_slo_with_portproxy_blackhole() {
+        let comfy_a = MockGpuServer::start(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(Mutex::new(8192)),
+            24564,
+        );
+        let tts_a = MockGpuServer::start(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(8192)),
+            24564,
+        );
+        // Simulate Windows iphlpsvc PortProxy -> WSL2 loopback-only port: accepts TCP
+        // immediately, then stalls without sending HTTP response bytes.
+        let blackhole_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let blackhole_port = blackhole_listener.local_addr().unwrap().port();
+        let _ = blackhole_listener.set_nonblocking(true);
+        let bh_stop = Arc::new(AtomicBool::new(false));
+        let bh_stop_c = Arc::clone(&bh_stop);
+        let bh_handle = thread::spawn(move || {
+            let mut held = Vec::new();
+            while !bh_stop_c.load(Ordering::Relaxed) {
+                match blackhole_listener.accept() {
+                    Ok((s, _)) => held.push(s),
+                    Err(_) => thread::sleep(Duration::from_millis(2)),
+                }
+            }
+        });
+
+        let closed_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+
+        let ctx = build_two_gpu_ctx("slo-bh", comfy_a.port, tts_a.port, 0, 0);
+        // Rewrite nodes.json with a single online GPU node carrying all 4 registered services,
+        // including closed rp-llm and blackhole immich-ml.
+        fs::write(
+            ctx.fleet_root.join("nodes.json"),
+            serde_json::to_vec_pretty(&json!({
+                "schema": "codex_fleet_nodes.v1",
+                "nodes": {
+                    "ctrl-local": {
+                        "approved": true,
+                        "labels": ["controller", "macos"],
+                        "scheduling": {"priority": 400, "max_slots": 4}
+                    },
+                    "gpu-primary": {
+                        "approved": true,
+                        "logical_node_id": "gpu-a",
+                        "display_name": "GPU Primary",
+                        "availability_policy": "on_demand",
+                        "labels": ["gpu", "cuda", "windows", "wsl"],
+                        "scheduling": {"priority": 850, "max_slots": 4, "exclusive_tags": ["gpu-exclusive"]},
+                        "compute_workload": {
+                            "cuda_services": [
+                                {
+                                    "id": "comfy",
+                                    "port": comfy_a.port,
+                                    "kind": "diffusion",
+                                    "vram_typical_gb": 10,
+                                    "health_url": format!("{HTTP_PROTO}{{host}}:{}/queue", comfy_a.port),
+                                    "busy_probe": { "type": "comfy_queue" },
+                                    "unload_hook": {
+                                        "type": "http_post",
+                                        "url": format!("{HTTP_PROTO}{{host}}:{}/api/free", comfy_a.port),
+                                        "body": { "unload_models": true, "free_memory": true }
+                                    },
+                                    "eviction_policy": "cooperative_http"
+                                },
+                                {
+                                    "id": "tts",
+                                    "port": tts_a.port,
+                                    "kind": "tts",
+                                    "vram_typical_gb": 6,
+                                    "health_url": format!("{HTTP_PROTO}{{host}}:{}/healthz", tts_a.port),
+                                    "busy_probe": { "type": "json_nonzero", "fields": ["streams_busy", "workers_busy"] },
+                                    "unload_hook": { "type": "http_post", "url": format!("{HTTP_PROTO}{{host}}:{}/unload", tts_a.port) },
+                                    "eviction_policy": "cooperative_http"
+                                },
+                                {
+                                    "id": "rp-llm",
+                                    "port": closed_port,
+                                    "kind": "llm",
+                                    "vram_typical_gb": 20,
+                                    "health_url": format!("{HTTP_PROTO}{{host}}:{closed_port}/health"),
+                                    "busy_probe": { "type": "systemd_active", "unit": "rp-llm.service" },
+                                    "unload_hook": { "type": "systemd_stop", "unit": "rp-llm.service" },
+                                    "eviction_policy": "systemd_stop"
+                                },
+                                {
+                                    "id": "immich-ml",
+                                    "port": blackhole_port,
+                                    "kind": "ml_index",
+                                    "vram_typical_gb": 4,
+                                    "health_url": format!("{HTTP_PROTO}{{host}}:{blackhole_port}/ping"),
+                                    "busy_probe": { "type": "gpu_util_or_vram", "vram_threshold_mib": 1024 },
+                                    "unload_hook": Value::Null,
+                                    "eviction_policy": "observe_and_avoid"
+                                }
+                            ]
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let t0 = Instant::now();
+        let st = exec_gpu_or_cap_command(
+            &ctx,
+            true,
+            GpuCommand::GpuStatus {
+                node_id: None,
+                fresh: true,
+                probe_only: false,
+            },
+        )
+        .ok()
+        .unwrap();
+        let fresh_ms = t0.elapsed().as_millis();
+        assert_eq!(st.code, 0);
+        assert_eq!(st.body["nodes"][0]["power_state"], "online");
+        assert!(
+            fresh_ms < 80,
+            "expected gpu status --fresh < 80ms with PortProxy blackhole, got {fresh_ms}ms"
+        );
+
+        let t1 = Instant::now();
+        let acq = exec_gpu_or_cap_command(
+            &ctx,
+            true,
+            GpuCommand::CapAcquire {
+                capability: "image.anime_nsfw".to_string(),
+                node_id: "auto".to_string(),
+                on_busy: "reject".to_string(),
+                wait_timeout_sec: 5,
+                priority: 850,
+                ttl_seconds: 60,
+                owner_task: Some("slo-warm-hit".to_string()),
+                include_on_demand: true,
+                allow_wake: false,
+            },
+        )
+        .ok()
+        .unwrap();
+        let acq_ms = t1.elapsed().as_millis();
+        assert_eq!(acq.code, 0);
+        assert_eq!(acq.body["warm_hit"], true);
+        assert!(
+            acq_ms < 120,
+            "expected cap acquire warm hit < 120ms with PortProxy blackhole, got {acq_ms}ms"
+        );
+
+        let snap_after = exec_gpu_or_cap_command(
+            &ctx,
+            true,
+            GpuCommand::GpuStatus {
+                node_id: None,
+                fresh: false,
+                probe_only: false,
+            },
+        )
+        .ok()
+        .unwrap();
+        assert_eq!(snap_after.body["snapshot_source"], "cache");
+        assert_eq!(
+            snap_after.body["nodes"][0]["active_leases"][0]["owner_task"],
+            "slo-warm-hit"
+        );
+
+        bh_stop.store(true, Ordering::Relaxed);
+        let _ = bh_handle.join();
     }
 }
