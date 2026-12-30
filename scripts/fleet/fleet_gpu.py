@@ -42,7 +42,7 @@ def default_capabilities_map() -> dict[str, dict[str, Any]]:
     return {
         "image.anime_nsfw": {"service_id": "comfy", "min_vram_gb": 10, "allowed_tiers": ["lan"], "default_model_ref": "wai-illustrious-sdxl@v16-dmd2", "params_profile": "fast_dmd2_6step", "allow_cloud_fallback": False},
         "image.realistic_nsfw": {"service_id": "comfy", "min_vram_gb": 12, "allowed_tiers": ["lan"], "default_model_ref": "diving-illustrious-real-asian@v7", "params_profile": "illustrious_euler_a_24step", "allow_cloud_fallback": False},
-        "image.edit_nsfw": {"service_id": "comfy", "min_vram_gb": 16, "allowed_tiers": ["lan"], "default_model_ref": "qwen-rapid-aio-nsfw@v23", "params_profile": "qwen_aio_edit_8step", "allow_cloud_fallback": False},
+        "image.edit_nsfw": {"service_id": "comfy", "min_vram_gb": 12, "allowed_tiers": ["lan", "local"], "default_model_ref": "qwen-image-2.1-turbo@int8", "params_profile": "qwen21_turbo_8step", "allow_cloud_fallback": False},
         "tts.zh": {"service_id": "tts", "min_vram_gb": 6, "allowed_tiers": ["lan", "local"], "default_model_ref": "breeze-tts-2@v3.0.0", "params_profile": "breeze_bf16_sdpa", "allow_cloud_fallback": True},
         "llm.rp_private": {"service_id": "rp-llm", "min_vram_gb": 18, "allowed_tiers": ["lan", "local"], "default_model_ref": "rp-local-27b@q4_k_m", "params_profile": "rp_ctx16k", "allow_cloud_fallback": False},
         "vision.photo_restore": {"service_id": "comfy", "min_vram_gb": 8, "allowed_tiers": ["lan", "local"], "default_model_ref": "codeformer-ddcolor@v1", "params_profile": "restore_2stage", "allow_cloud_fallback": False},
