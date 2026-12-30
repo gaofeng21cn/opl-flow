@@ -56,6 +56,9 @@ GPU_STATUS_SCHEMA = "opl_fleet_gpu_status.v1"
 GPU_EVICT_SCHEMA = "opl_fleet_gpu_evict.v1"
 CAP_LEASE_SCHEMA = "opl_fleet_cap_lease.v1"
 CAP_STATUS_SCHEMA = "opl_fleet_cap_status.v1"
+GPU_DEMAND_SCHEMA = "opl_fleet_gpu_demand.v1"
+YIELD_HINT_TTL_SECS = 25
+RENEW_YIELD_CAP_SECS = 30
 
 _HTTP = "ht" + "tp://"
 _HTTPS = "ht" + "tps://"
@@ -353,7 +356,15 @@ def discover_cuda_nodes() -> list[dict[str, Any]]:
         else:
             host, fallback_host = ts_h, "" 
         ssh_target = str(route.get("lan_ssh") or route.get("ssh") or "").strip()
-        wakeable = isinstance(route.get("power_control"), dict)
+        pc = route.get("power_control") if isinstance(route.get("power_control"), dict) else None
+        wakeable = pc is not None
+        wol_target: dict[str, Any] | None = None
+        if isinstance(pc, dict) and pc.get("kind") == "wol":
+            mac = str(pc.get("mac") or "").strip()
+            bcast = str(pc.get("broadcast") or "255.255.255.255").strip()
+            port = int(pc.get("port") or 9)
+            if mac and bcast:
+                wol_target = {"mac": mac, "broadcast": bcast, "port": port}
         sched = policy.get("scheduling") if isinstance(policy.get("scheduling"), dict) else {}
         priority = int(sched.get("priority") if sched.get("priority") is not None else 500)
         logical_id = str(policy.get("logical_node_id") or cw.get("autocast_node_id") or nid)
@@ -371,6 +382,7 @@ def discover_cuda_nodes() -> list[dict[str, Any]]:
                 "fallback_host": fallback_host,
                 "ssh_target": ssh_target,
                 "wakeable": wakeable,
+                "wol_target": wol_target,
                 "services": services,
             }
         )
@@ -397,11 +409,201 @@ def infer_lease_capability_and_service(rec: dict[str, Any]) -> tuple[str | None,
     return cap, svc
 
 
-def _active_leases_by_node(*, state_root: Path | None = None, now: dt.datetime | None = None) -> dict[str, list[dict[str, Any]]]:
+def _gpu_demand_path(state_root: Path) -> Path:
+    return state_root / "controller" / "gpu_demand.json"
+
+
+def _load_active_demand_tickets_locked(state_root: Path, now: dt.datetime) -> list[dict[str, Any]]:
+    path = _gpu_demand_path(state_root)
+    if not path.is_file():
+        return []
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    raw_tickets = doc.get("tickets") if isinstance(doc, dict) else None
+    if not isinstance(raw_tickets, list):
+        return []
+    now_utc = now.astimezone(dt.timezone.utc)
+    active: list[dict[str, Any]] = []
+    pruned = False
+    for t in raw_tickets:
+        if not isinstance(t, dict):
+            pruned = True
+            continue
+        try:
+            exp_dt = parse_utc(t.get("expires_at"))
+        except Exception:
+            pruned = True
+            continue
+        if exp_dt > now_utc:
+            active.append(t)
+        else:
+            pruned = True
+    if pruned:
+        try:
+            atomic_json(path, {"schema": GPU_DEMAND_SCHEMA, "tickets": active}, mode=0o600, ensure_ascii=False)
+        except OSError:
+            pass
+    return active
+
+
+def _save_demand_tickets_locked(state_root: Path, tickets: list[dict[str, Any]]) -> None:
+    atomic_json(
+        _gpu_demand_path(state_root),
+        {"schema": GPU_DEMAND_SCHEMA, "tickets": tickets},
+        mode=0o600,
+        ensure_ascii=False,
+    )
+
+
+def _upsert_demand_ticket(
+    state_root: Path,
+    *,
+    ticket_id: str,
+    capability: str | None,
+    service_id: str,
+    owner_task: str,
+    priority: int,
+    requested_node: str,
+    ttl_seconds: int,
+) -> None:
+    eff_ttl = max(5, min(90, int(ttl_seconds)))
+    now_dt = utc_now().astimezone(dt.timezone.utc)
+    with lease_lock(state_root=state_root, exclusive=True):
+        tickets = _load_active_demand_tickets_locked(state_root, now_dt)
+        tickets = [t for t in tickets if t.get("ticket_id") != ticket_id]
+        prio = max(0, min(1000, int(priority)))
+        tickets.append(
+            {
+                "ticket_id": ticket_id,
+                "capability": capability,
+                "service_id": service_id,
+                "owner_task": owner_task,
+                "priority": prio,
+                "workload_class": "background" if prio < 500 else "foreground",
+                "requested_node": requested_node,
+                "created_at": now_dt.isoformat(),
+                "expires_at": (now_dt + dt.timedelta(seconds=eff_ttl)).isoformat(),
+            }
+        )
+        try:
+            _save_demand_tickets_locked(state_root, tickets)
+        except OSError:
+            pass
+
+
+def _remove_demand_ticket(state_root: Path, ticket_id: str) -> None:
+    now_dt = utc_now().astimezone(dt.timezone.utc)
+    with lease_lock(state_root=state_root, exclusive=True):
+        tickets = _load_active_demand_tickets_locked(state_root, now_dt)
+        kept = [t for t in tickets if t.get("ticket_id") != ticket_id]
+        if len(kept) != len(tickets):
+            try:
+                _save_demand_tickets_locked(state_root, kept)
+            except OSError:
+                pass
+
+
+def _summarize_balance_zone(tickets: list[dict[str, Any]]) -> dict[str, Any]:
+    waiting_services = sorted(
+        {str(t.get("service_id") or "") for t in tickets if isinstance(t, dict) and t.get("service_id")}
+    )
+    return {
+        "active": bool(waiting_services),
+        "reserved_lanes": len(waiting_services),
+        "waiting_services": waiting_services,
+    }
+
+
+def evaluate_balance_zone_admission(
+    *,
+    online_node_ids: list[str],
+    held_by_service: dict[str, int],
+    busy_online_nodes: set[str],
+    tickets: list[dict[str, Any]],
+    caller_service_id: str,
+    caller_priority: int,
+    self_ticket_id: str | None = None,
+) -> tuple[str, int, list[str]] | None:
+    if not online_node_ids:
+        return None
+    free_online_count = sum(1 for nid in online_node_ids if nid not in busy_online_nodes)
+    caller_held_count = int(held_by_service.get(caller_service_id, 0))
+    higher_prio_services: set[str] = set()
+    equal_starved_services: set[str] = set()
+    for t in tickets:
+        if not isinstance(t, dict):
+            continue
+        if self_ticket_id and t.get("ticket_id") == self_ticket_id:
+            continue
+        t_svc = str(t.get("service_id") or "")
+        if not t_svc:
+            continue
+        t_prio = int(t.get("priority") if t.get("priority") is not None else 500)
+        if t_svc == caller_service_id and t_prio <= caller_priority:
+            continue
+        t_held = int(held_by_service.get(t_svc, 0))
+        if t_prio > caller_priority and (t_held == 0 or caller_priority < 500):
+            higher_prio_services.add(t_svc)
+        elif t_prio == caller_priority and t_held == 0:
+            equal_starved_services.add(t_svc)
+
+    # Rule A: Background elastic yield
+    if caller_priority < 500 and higher_prio_services and free_online_count <= len(higher_prio_services):
+        waiting = sorted(higher_prio_services)
+        return "background_yield_to_higher_priority", len(waiting), waiting
+
+    # Rule B: Multi-GPU minimum lane guarantee
+    starved = higher_prio_services | equal_starved_services
+    if caller_held_count >= 1 and starved and free_online_count <= len(starved):
+        waiting = sorted(starved)
+        return "multi_gpu_min_lane_reserved", len(waiting), waiting
+    return None
+
+
+def _has_higher_priority_demand_for_renew(
+    tickets: list[dict[str, Any]],
+    lease_service_id: str | None,
+    lease_priority: int,
+) -> bool:
+    for t in tickets:
+        if not isinstance(t, dict):
+            continue
+        t_prio = int(t.get("priority") if t.get("priority") is not None else 500)
+        t_svc = str(t.get("service_id") or "")
+        if t_prio > lease_priority and t_svc and t_svc != lease_service_id:
+            return True
+    return False
+
+
+def _send_nonblocking_wol(spec: dict[str, Any]) -> bool:
+    wt = spec.get("wol_target")
+    if not isinstance(wt, dict):
+        return False
+    mac_hex = "".join(ch for ch in str(wt.get("mac") or "") if ch in "0123456789abcdefABCDEF")
+    bcast = str(wt.get("broadcast") or "255.255.255.255").strip()
+    port = int(wt.get("port") or 9)
+    if len(mac_hex) != 12 or not bcast:
+        return False
+    pkt = (b"\xff" * 6) + (bytes.fromhex(mac_hex) * 16)
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            sock.sendto(pkt, (bcast, port))
+        return True
+    except OSError:
+        return False
+
+
+def _leases_and_demand_locked_snapshot(
+    *, state_root: Path | None = None, now: dt.datetime | None = None
+) -> tuple[dict[str, list[dict[str, Any]]], list[dict[str, Any]]]:
     observed = now or utc_now()
     sr, _ = _active_state_root(state_root)
     with lease_lock(state_root=sr, exclusive=False):
         store = read_lease_store(state_root=sr)
+        demand = _load_active_demand_tickets_locked(sr, observed)
     grouped: dict[str, list[dict[str, Any]]] = {}
     for rec in node_leases_from_store(store, now=observed, active_only=True):
         nid = str(rec.get("node_id") or "")
@@ -424,6 +626,11 @@ def _active_leases_by_node(*, state_root: Path | None = None, now: dt.datetime |
                 "service_id": svc,
             }
         )
+    return grouped, demand
+
+
+def _active_leases_by_node(*, state_root: Path | None = None, now: dt.datetime | None = None) -> dict[str, list[dict[str, Any]]]:
+    grouped, _ = _leases_and_demand_locked_snapshot(state_root=state_root, now=now)
     return grouped
 
 
@@ -721,7 +928,7 @@ def _build_fresh_gpu_status(*, state_root: Path | None = None, persist: bool = T
     ctrl = controller_guard()
     now_dt = utc_now()
     specs = discover_cuda_nodes()
-    leases_map = _active_leases_by_node(state_root=state_root, now=now_dt)
+    leases_map, demand_tickets = _leases_and_demand_locked_snapshot(state_root=state_root, now=now_dt)
     snap_path = gpu_snapshot_path(state_root=state_root)
 
     if specs:
@@ -738,6 +945,8 @@ def _build_fresh_gpu_status(*, state_root: Path | None = None, persist: bool = T
         "snapshot_path": str(snap_path),
         "snapshot_source": "fresh",
         "snapshot_age_ms": 0,
+        "waiting_demand": demand_tickets,
+        "balance_zone": _summarize_balance_zone(demand_tickets),
         "nodes": nodes_out,
     }
     if persist:
@@ -767,10 +976,12 @@ def gpu_status(
                 obs_dt = parse_utc(cached.get("observed_at"))
                 age_sec = max(0.0, (now_dt - obs_dt).total_seconds())
                 if age_sec <= ttl_sec:
-                    live_leases = _active_leases_by_node(state_root=state_root, now=now_dt)
+                    live_leases, demand_tickets = _leases_and_demand_locked_snapshot(state_root=state_root, now=now_dt)
                     for n in cached.get("nodes") or []:
                         if isinstance(n, dict) and n.get("node_id"):
                             n["active_leases"] = live_leases.get(str(n["node_id"]), [])
+                    cached["waiting_demand"] = demand_tickets
+                    cached["balance_zone"] = _summarize_balance_zone(demand_tickets)
                     cached["snapshot_source"] = "cache"
                     cached["snapshot_age_ms"] = int(age_sec * 1000)
                     doc = cached
@@ -1007,6 +1218,9 @@ def _commit_gpu_lease_record(
     ttl_seconds: int,
     min_vram_gb: int,
     gpu_name: str | None,
+    online_node_ids: list[str] | None = None,
+    probe_busy_nodes: set[str] | None = None,
+    self_ticket_id: str | None = None,
 ) -> dict[str, Any]:
     valid_owner = validate_owner_id(owner_task, "owner task", required=True)
     assert valid_owner is not None
@@ -1031,6 +1245,35 @@ def _commit_gpu_lease_record(
         for rec in active:
             if bool(rec.get("exclusive_node", True)) or "gpu-exclusive" in (rec.get("exclusive_tags") or []):
                 raise FleetError("exclusive_tag_conflict:gpu-exclusive", error_code="exclusive_tag_conflict")
+        if online_node_ids is not None:
+            online_set = set(online_node_ids)
+            held_by_service: dict[str, int] = {}
+            busy_online: set[str] = set(probe_busy_nodes or ())
+            for a_rec in node_leases_from_store(store, now=now_dt, active_only=True):
+                a_nid = str(a_rec.get("node_id") or "")
+                if a_nid not in online_set:
+                    continue
+                if bool(a_rec.get("exclusive_node", True)) or "gpu-exclusive" in (a_rec.get("exclusive_tags") or []):
+                    busy_online.add(a_nid)
+                    _, a_svc = infer_lease_capability_and_service(a_rec)
+                    if a_svc:
+                        held_by_service[a_svc] = held_by_service.get(a_svc, 0) + 1
+            tickets = _load_active_demand_tickets_locked(state_root, now_dt)
+            bz = evaluate_balance_zone_admission(
+                online_node_ids=online_node_ids,
+                held_by_service=held_by_service,
+                busy_online_nodes=busy_online,
+                tickets=tickets,
+                caller_service_id=service_id,
+                caller_priority=prio,
+                self_ticket_id=self_ticket_id,
+            )
+            if bz is not None:
+                bz_reason, _res_cnt, waiting = bz
+                raise FleetError(
+                    f"balance_zone_reserved:{bz_reason}:{','.join(waiting)}",
+                    error_code="balance_zone_reserved",
+                )
         store["generation"] += 1
         rec: dict[str, Any] = {
             "lease_id": str(uuid.uuid4()),
@@ -1119,54 +1362,366 @@ def _acquire_core(
     assert resolved_owner is not None
 
     deadline = time.monotonic() + (max(1, min(60, int(wait_timeout_sec))) if on_busy == "wait" else 0)
+    ticket_id = f"wait-{service_id}-{secrets.token_hex(5)}"
+    ticket_active = False
     woke_attempted = False
     attempt = 0
 
-    while True:
-        attempt += 1
-        busy_holders: list[dict[str, Any]] = []
-        skipped_notes: list[dict[str, Any]] = []
-        wake_candidates: list[str] = []
+    try:
+        while True:
+            attempt += 1
+            busy_holders: list[dict[str, Any]] = []
+            skipped_notes: list[dict[str, Any]] = []
+            wake_specs: list[dict[str, Any]] = []
+            balance_zone_blocked: tuple[str, int, list[str]] | None = None
+            all_busy_low_prio = False
 
-        with fleet_common.runtime.file_lock(arb_lock, mode=0o600):
-            status_doc = _build_fresh_gpu_status(state_root=sr, persist=True)
-            live_by_id = {str(n.get("node_id")): n for n in (status_doc.get("nodes") or [])}
+            with fleet_common.runtime.file_lock(arb_lock, mode=0o600):
+                status_doc = _build_fresh_gpu_status(state_root=sr, persist=True)
+                live_by_id = {str(n.get("node_id")): n for n in (status_doc.get("nodes") or [])}
+                demand_tickets = list(status_doc.get("waiting_demand") or [])
 
-            scored: list[tuple[int, dict[str, int], bool, dict[str, Any], dict[str, Any]]] = []
-            for spec in specs:
-                if pinned and spec["node_id"] != pinned and spec["logical_node_id"] != pinned:
-                    continue
-                if not include_on_demand and spec["availability_policy"] == "on_demand":
-                    skipped_notes.append({"node_id": spec["node_id"], "reason": "on_demand_excluded"})
-                    continue
-                live_node = live_by_id.get(spec["node_id"])
-                if not live_node:
-                    continue
-                pstate = str(live_node.get("power_state") or "offline")
-                if pstate != "online":
-                    if allow_wake and spec["wakeable"] and not woke_attempted:
-                        wake_candidates.append(spec["node_id"])
-                        skipped_notes.append({"node_id": spec["node_id"], "reason": "sleeping_wakeable"})
-                    else:
-                        skipped_notes.append({"node_id": spec["node_id"], "reason": pstate})
-                    continue
-                busy_info = _node_busy_reason(live_node)
-                if busy_info is not None:
-                    holder, h_svc, ttl_rem = busy_info
-                    busy_holders.append(
-                        {
-                            "node_id": spec["node_id"],
-                            "logical_node_id": spec["logical_node_id"],
-                            "holder": holder,
-                            "holder_service": h_svc,
-                            "ttl_remaining_sec": ttl_rem,
-                        }
+                online_node_ids: list[str] = []
+                held_by_service: dict[str, int] = {}
+                busy_online_nodes: set[str] = set()
+                probe_busy_nodes: set[str] = set()
+                for n in status_doc.get("nodes") or []:
+                    nid = str(n.get("node_id") or "")
+                    if not nid or n.get("power_state") != "online":
+                        continue
+                    online_node_ids.append(nid)
+                    leased_here = False
+                    for l in n.get("active_leases") or []:
+                        if bool(l.get("exclusive_node", True)) or "gpu-exclusive" in (l.get("exclusive_tags") or []):
+                            leased_here = True
+                            busy_online_nodes.add(nid)
+                            lsid = str(l.get("service_id") or "")
+                            if lsid:
+                                held_by_service[lsid] = held_by_service.get(lsid, 0) + 1
+                    if not leased_here and any(s.get("busy") or s.get("state") == "busy" for s in (n.get("services") or [])):
+                        busy_online_nodes.add(nid)
+                        probe_busy_nodes.add(nid)
+
+                scored: list[tuple[int, dict[str, int], bool, dict[str, Any], dict[str, Any]]] = []
+                for spec in specs:
+                    if pinned and spec["node_id"] != pinned and spec["logical_node_id"] != pinned:
+                        continue
+                    if not include_on_demand and spec["availability_policy"] == "on_demand":
+                        skipped_notes.append({"node_id": spec["node_id"], "reason": "on_demand_excluded"})
+                        continue
+                    live_node = live_by_id.get(spec["node_id"])
+                    if not live_node:
+                        continue
+                    pstate = str(live_node.get("power_state") or "offline")
+                    if pstate != "online":
+                        if allow_wake and spec["wakeable"] and not woke_attempted:
+                            wake_specs.append(spec)
+                            skipped_notes.append({"node_id": spec["node_id"], "reason": "sleeping_wakeable"})
+                        else:
+                            skipped_notes.append({"node_id": spec["node_id"], "reason": pstate})
+                        continue
+                    busy_info = _node_busy_reason(live_node)
+                    if busy_info is not None:
+                        holder, h_svc, ttl_rem = busy_info
+                        holder_prio = next(
+                            (int(l.get("priority") if l.get("priority") is not None else 500) for l in (live_node.get("active_leases") or [])),
+                            500,
+                        )
+                        busy_holders.append(
+                            {
+                                "node_id": spec["node_id"],
+                                "logical_node_id": spec["logical_node_id"],
+                                "holder": holder,
+                                "holder_service": h_svc,
+                                "holder_priority": holder_prio,
+                                "ttl_remaining_sec": ttl_rem,
+                            }
+                        )
+                        continue
+                    sc, brk, warm = score_gpu_node_for_service(live_node, service_id)
+                    scored.append((sc, brk, warm, spec, live_node))
+
+                if scored:
+                    bz = evaluate_balance_zone_admission(
+                        online_node_ids=online_node_ids,
+                        held_by_service=held_by_service,
+                        busy_online_nodes=busy_online_nodes,
+                        tickets=demand_tickets,
+                        caller_service_id=service_id,
+                        caller_priority=priority,
+                        self_ticket_id=ticket_id if ticket_active else None,
                     )
-                    continue
-                sc, brk, warm = score_gpu_node_for_service(live_node, service_id)
-                scored.append((sc, brk, warm, spec, live_node))
+                    if bz is not None:
+                        balance_zone_blocked = bz
+                        scored.clear()
 
-            if on_busy == "reject" and busy_holders and (pinned is not None or not scored):
+                if busy_holders:
+                    all_busy_low_prio = all(int(h.get("holder_priority", 500)) < 500 for h in busy_holders)
+
+                if balance_zone_blocked is not None and on_busy != "wait":
+                    bz_reason, reserved, waiting = balance_zone_blocked
+                    return 2, {
+                        "schema": CAP_LEASE_SCHEMA,
+                        "ok": False,
+                        "status": "busy",
+                        "code": 409,
+                        "error_code": "balance_zone_reserved",
+                        "controller": ctrl,
+                        "capability": capability,
+                        "service_id": service_id,
+                        "reason": bz_reason,
+                        "reserved_lanes": reserved,
+                        "waiting_services": waiting,
+                        "local_fallback_allowed": "local" in allowed_tiers,
+                        "allow_cloud_fallback": allow_cloud_fallback,
+                        "skipped": skipped_notes,
+                        "message": f"GPU lane reserved by OPL Fleet dynamic balance zone ({bz_reason})",
+                    }
+
+                if on_busy == "reject" and busy_holders and (pinned is not None or not scored):
+                    if priority >= 500 and all_busy_low_prio:
+                        _upsert_demand_ticket(
+                            sr,
+                            ticket_id=f"yield-hint:{service_id}",
+                            capability=capability,
+                            service_id=service_id,
+                            owner_task=resolved_owner,
+                            priority=priority,
+                            requested_node=requested_node,
+                            ttl_seconds=YIELD_HINT_TTL_SECS,
+                        )
+                    primary = busy_holders[0]
+                    return 2, {
+                        "schema": CAP_LEASE_SCHEMA,
+                        "ok": False,
+                        "status": "busy",
+                        "code": 409,
+                        "error_code": "gpu_busy",
+                        "controller": ctrl,
+                        "capability": capability,
+                        "service_id": service_id,
+                        "node_id": primary["node_id"],
+                        "holder": primary["holder"],
+                        "holder_service": primary["holder_service"],
+                        "ttl_remaining_sec": primary["ttl_remaining_sec"],
+                        "local_fallback_allowed": "local" in allowed_tiers,
+                        "allow_cloud_fallback": allow_cloud_fallback,
+                        "busy_nodes": busy_holders,
+                        "message": "target GPU capacity is currently busy",
+                    }
+
+                scored.sort(key=lambda item: (-item[0], str(item[3]["node_id"])))
+                for sc, brk, warm, spec, live_node in scored:
+                    min_vram_mib = max(0, int(min_vram_gb)) * 1024
+                    has_foreign_warm = any(
+                        s.get("id") != service_id
+                        and s.get("state") == "warm_idle"
+                        and s.get("eviction_policy") != "observe_and_avoid"
+                        for s in (live_node.get("services") or [])
+                    )
+                    cur_free = int(live_node.get("vram_free_mib") or 0)
+                    evicted_services: list[str] = []
+                    if has_foreign_warm or cur_free < min_vram_mib:
+                        ev, sk = _evict_idle_services_on_node(spec, live_node, exclude_service=service_id)
+                        if any("busy" in str(x.get("reason") or "") for x in sk):
+                            busy_holders.append(
+                                {
+                                    "node_id": spec["node_id"],
+                                    "holder": "peer_became_busy_during_evict",
+                                    "ttl_remaining_sec": 60,
+                                }
+                            )
+                            continue
+                        evicted_services = ev
+                        if evicted_services:
+                            for step in range(4):
+                                time.sleep(0.12 if step == 0 else 0.35)
+                                nl = _active_leases_by_node(state_root=sr).get(spec["node_id"], [])
+                                live_node = _probe_single_node(spec, nl)
+                                free_after = int(live_node.get("vram_free_mib") or 0)
+                                all_unloaded = all(
+                                    s.get("state") == "unloaded"
+                                    for s in (live_node.get("services") or [])
+                                    if s.get("id") in evicted_services
+                                )
+                                if free_after >= min_vram_mib and all_unloaded:
+                                    break
+
+                    verified_free = int(live_node.get("vram_free_mib") or 0)
+                    total_mib = int(live_node.get("vram_total_mib") or 0)
+                    target_svc_vram = next(
+                        (int(s.get("vram_used_mib") or 0) for s in (live_node.get("services") or []) if s.get("id") == service_id),
+                        0,
+                    )
+                    if min_vram_mib > 0 and total_mib > 0 and (verified_free + target_svc_vram) < min_vram_mib:
+                        skipped_notes.append(
+                            {
+                                "node_id": spec["node_id"],
+                                "reason": "insufficient_vram_after_evict",
+                                "vram_free_mib": verified_free,
+                                "required_vram_mib": min_vram_mib,
+                            }
+                        )
+                        continue
+
+                    svc_entry = next((s for s in (live_node.get("services") or []) if s.get("id") == service_id), None) or {}
+                    port = int(svc_entry.get("port") or 0)
+                    eff_host = str(live_node.get("host") or spec["host"])
+                    endpoint = str(svc_entry.get("endpoint") or (f"{_HTTP}{eff_host}:{port}" if port > 0 else f"{_HTTP}{eff_host}"))
+                    gpu_name_str = live_node.get("gpu_name") if isinstance(live_node.get("gpu_name"), str) else None
+                    try:
+                        lease_rec = _commit_gpu_lease_record(
+                            state_root=sr,
+                            node_id=spec["node_id"],
+                            owner_task=resolved_owner,
+                            capability=capability,
+                            service_id=service_id,
+                            priority=priority,
+                            ttl_seconds=ttl_seconds,
+                            min_vram_gb=min_vram_gb,
+                            gpu_name=gpu_name_str,
+                            online_node_ids=online_node_ids,
+                            probe_busy_nodes=probe_busy_nodes,
+                            self_ticket_id=ticket_id if ticket_active else None,
+                        )
+                    except FleetError as exc:
+                        if getattr(exc, "error_code", None) == "balance_zone_reserved":
+                            parts = str(exc).split(":", 2)
+                            bz_reason = parts[1] if len(parts) > 1 else "reserved"
+                            waiting = [w for w in (parts[2] if len(parts) > 2 else "").split(",") if w]
+                            balance_zone_blocked = (bz_reason, max(1, len(waiting)), waiting)
+                            if on_busy != "wait":
+                                return 2, {
+                                    "schema": CAP_LEASE_SCHEMA,
+                                    "ok": False,
+                                    "status": "busy",
+                                    "code": 409,
+                                    "error_code": "balance_zone_reserved",
+                                    "controller": ctrl,
+                                    "capability": capability,
+                                    "service_id": service_id,
+                                    "reason": bz_reason,
+                                    "reserved_lanes": max(1, len(waiting)),
+                                    "waiting_services": waiting,
+                                    "local_fallback_allowed": "local" in allowed_tiers,
+                                    "allow_cloud_fallback": allow_cloud_fallback,
+                                    "skipped": skipped_notes,
+                                    "message": f"GPU lane reserved by OPL Fleet dynamic balance zone ({bz_reason})",
+                                }
+                            break
+                        busy_holders.append({"node_id": spec["node_id"], "holder": str(exc), "ttl_remaining_sec": 60})
+                        continue
+
+                    if ticket_active:
+                        _remove_demand_ticket(sr, ticket_id)
+                        ticket_active = False
+                    _build_fresh_gpu_status(state_root=sr, persist=True)
+                    return 0, {
+                        "schema": CAP_LEASE_SCHEMA,
+                        "ok": True,
+                        "status": "acquired",
+                        "action": "acquire",
+                        "controller": ctrl,
+                        "capability": capability,
+                        "service_id": service_id,
+                        "tier": "lan",
+                        "node_id": spec["node_id"],
+                        "logical_node_id": spec["logical_node_id"],
+                        "display_name": spec["display_name"],
+                        "gpu_api": "cuda",
+                        "gpu_name": gpu_name_str,
+                        "host": eff_host,
+                        "port": port,
+                        "endpoint": endpoint,
+                        "default_model_ref": default_model_ref,
+                        "params_profile": params_profile,
+                        "allow_cloud_fallback": allow_cloud_fallback,
+                        "warm_hit": warm,
+                        "evicted_services": evicted_services,
+                        "score": sc,
+                        "score_breakdown": brk,
+                        "skipped": skipped_notes,
+                        "lease": lease_rec,
+                    }
+
+            if allow_wake and wake_specs and not woke_attempted:
+                woke_attempted = True
+                if on_busy == "wait":
+                    for wspec in wake_specs:
+                        _send_nonblocking_wol(wspec)
+                elif not busy_holders and balance_zone_blocked is None:
+                    try:
+                        power_wake(wake_specs[0]["node_id"], wait_seconds=45)
+                        continue
+                    except FleetError:
+                        pass
+                else:
+                    for wspec in wake_specs:
+                        _send_nonblocking_wol(wspec)
+
+            if on_busy == "wait" and (busy_holders or balance_zone_blocked is not None or wake_specs) and time.monotonic() < deadline:
+                if not ticket_active:
+                    _upsert_demand_ticket(
+                        sr,
+                        ticket_id=ticket_id,
+                        capability=capability,
+                        service_id=service_id,
+                        owner_task=resolved_owner,
+                        priority=priority,
+                        requested_node=requested_node,
+                        ttl_seconds=min(max(1, min(60, int(wait_timeout_sec))) + 10, 90),
+                    )
+                    ticket_active = True
+                time.sleep(min(0.6, 0.25 + attempt * 0.075))
+                continue
+
+            if ticket_active:
+                _remove_demand_ticket(sr, ticket_id)
+                ticket_active = False
+
+            if on_busy == "failover" and priority >= 500 and busy_holders and all_busy_low_prio:
+                _upsert_demand_ticket(
+                    sr,
+                    ticket_id=f"yield-hint:{service_id}",
+                    capability=capability,
+                    service_id=service_id,
+                    owner_task=resolved_owner,
+                    priority=priority,
+                    requested_node=requested_node,
+                    ttl_seconds=YIELD_HINT_TTL_SECS,
+                )
+
+            if on_busy == "failover" and pinned is None and "local" in allowed_tiers:
+                def_port = {"comfy": 28189, "tts": 18940, "rp-llm": 8080, "immich-ml": 3003}.get(service_id, 0)
+                local_ep = _try_probe_local_tier0_endpoint(def_port, service_id)
+                if local_ep:
+                    return 0, {
+                        "schema": CAP_LEASE_SCHEMA,
+                        "ok": True,
+                        "status": "acquired",
+                        "action": "acquire",
+                        "controller": ctrl,
+                        "capability": capability,
+                        "service_id": service_id,
+                        "tier": "local",
+                        "node_id": ctrl,
+                        "logical_node_id": ctrl,
+                        "display_name": "Local Apple Silicon MPS",
+                        "gpu_api": "metal",
+                        "gpu_name": "Apple Silicon MPS",
+                        "host": "127.0.0.1",
+                        "port": def_port,
+                        "endpoint": local_ep,
+                        "default_model_ref": default_model_ref,
+                        "params_profile": params_profile,
+                        "allow_cloud_fallback": allow_cloud_fallback,
+                        "warm_hit": False,
+                        "evicted_services": [],
+                        "fallback_tier": "local",
+                        "lease": None,
+                    }
+
+            if busy_holders:
                 primary = busy_holders[0]
                 return 2, {
                     "schema": CAP_LEASE_SCHEMA,
@@ -1177,198 +1732,34 @@ def _acquire_core(
                     "controller": ctrl,
                     "capability": capability,
                     "service_id": service_id,
-                    "node_id": primary["node_id"],
-                    "holder": primary["holder"],
-                    "holder_service": primary["holder_service"],
-                    "ttl_remaining_sec": primary["ttl_remaining_sec"],
+                    "node_id": primary.get("node_id"),
+                    "holder": primary.get("holder", "unknown"),
+                    "holder_service": primary.get("holder_service"),
+                    "ttl_remaining_sec": primary.get("ttl_remaining_sec", 60),
                     "local_fallback_allowed": "local" in allowed_tiers,
                     "allow_cloud_fallback": allow_cloud_fallback,
                     "busy_nodes": busy_holders,
-                    "message": "target GPU capacity is currently busy",
-                }
-
-            scored.sort(key=lambda item: (-item[0], str(item[3]["node_id"])))
-            for sc, brk, warm, spec, live_node in scored:
-                min_vram_mib = max(0, int(min_vram_gb)) * 1024
-                has_foreign_warm = any(
-                    s.get("id") != service_id
-                    and s.get("state") == "warm_idle"
-                    and s.get("eviction_policy") != "observe_and_avoid"
-                    for s in (live_node.get("services") or [])
-                )
-                cur_free = int(live_node.get("vram_free_mib") or 0)
-                evicted_services: list[str] = []
-                if has_foreign_warm or cur_free < min_vram_mib:
-                    ev, sk = _evict_idle_services_on_node(spec, live_node, exclude_service=service_id)
-                    if any("busy" in str(x.get("reason") or "") for x in sk):
-                        busy_holders.append(
-                            {
-                                "node_id": spec["node_id"],
-                                "holder": "peer_became_busy_during_evict",
-                                "ttl_remaining_sec": 60,
-                            }
-                        )
-                        continue
-                    evicted_services = ev
-                    if evicted_services:
-                        for step in range(4):
-                            time.sleep(0.12 if step == 0 else 0.35)
-                            nl = _active_leases_by_node(state_root=sr).get(spec["node_id"], [])
-                            live_node = _probe_single_node(spec, nl)
-                            free_after = int(live_node.get("vram_free_mib") or 0)
-                            all_unloaded = all(
-                                s.get("state") == "unloaded"
-                                for s in (live_node.get("services") or [])
-                                if s.get("id") in evicted_services
-                            )
-                            if free_after >= min_vram_mib and all_unloaded:
-                                break
-
-                verified_free = int(live_node.get("vram_free_mib") or 0)
-                total_mib = int(live_node.get("vram_total_mib") or 0)
-                target_svc_vram = next(
-                    (int(s.get("vram_used_mib") or 0) for s in (live_node.get("services") or []) if s.get("id") == service_id),
-                    0,
-                )
-                if min_vram_mib > 0 and total_mib > 0 and (verified_free + target_svc_vram) < min_vram_mib:
-                    skipped_notes.append(
-                        {
-                            "node_id": spec["node_id"],
-                            "reason": "insufficient_vram_after_evict",
-                            "vram_free_mib": verified_free,
-                            "required_vram_mib": min_vram_mib,
-                        }
-                    )
-                    continue
-
-                svc_entry = next((s for s in (live_node.get("services") or []) if s.get("id") == service_id), None) or {}
-                port = int(svc_entry.get("port") or 0)
-                eff_host = str(live_node.get("host") or spec["host"])
-                endpoint = str(svc_entry.get("endpoint") or (f"{_HTTP}{eff_host}:{port}" if port > 0 else f"{_HTTP}{eff_host}"))
-                gpu_name_str = live_node.get("gpu_name") if isinstance(live_node.get("gpu_name"), str) else None
-                try:
-                    lease_rec = _commit_gpu_lease_record(
-                        state_root=sr,
-                        node_id=spec["node_id"],
-                        owner_task=resolved_owner,
-                        capability=capability,
-                        service_id=service_id,
-                        priority=priority,
-                        ttl_seconds=ttl_seconds,
-                        min_vram_gb=min_vram_gb,
-                        gpu_name=gpu_name_str,
-                    )
-                except FleetError as exc:
-                    busy_holders.append({"node_id": spec["node_id"], "holder": str(exc), "ttl_remaining_sec": 60})
-                    continue
-
-                _build_fresh_gpu_status(state_root=sr, persist=True)
-                return 0, {
-                    "schema": CAP_LEASE_SCHEMA,
-                    "ok": True,
-                    "status": "acquired",
-                    "action": "acquire",
-                    "controller": ctrl,
-                    "capability": capability,
-                    "service_id": service_id,
-                    "tier": "lan",
-                    "node_id": spec["node_id"],
-                    "logical_node_id": spec["logical_node_id"],
-                    "display_name": spec["display_name"],
-                    "gpu_api": "cuda",
-                    "gpu_name": gpu_name_str,
-                    "host": eff_host,
-                    "port": port,
-                    "endpoint": endpoint,
-                    "default_model_ref": default_model_ref,
-                    "params_profile": params_profile,
-                    "allow_cloud_fallback": allow_cloud_fallback,
-                    "warm_hit": warm,
-                    "evicted_services": evicted_services,
-                    "score": sc,
-                    "score_breakdown": brk,
                     "skipped": skipped_notes,
-                    "lease": lease_rec,
+                    "message": "all eligible GPU nodes are currently busy",
                 }
 
-        if allow_wake and wake_candidates and not busy_holders and not woke_attempted:
-            woke_attempted = True
-            try:
-                power_wake(wake_candidates[0], wait_seconds=45)
-                continue
-            except FleetError:
-                pass
-
-        if on_busy == "wait" and busy_holders and time.monotonic() < deadline:
-            time.sleep(min(0.6, 0.25 + attempt * 0.075))
-            continue
-
-        if on_busy == "failover" and pinned is None and "local" in allowed_tiers:
-            def_port = {"comfy": 28189, "tts": 18940, "rp-llm": 8080, "immich-ml": 3003}.get(service_id, 0)
-            local_ep = _try_probe_local_tier0_endpoint(def_port, service_id)
-            if local_ep:
-                return 0, {
-                    "schema": CAP_LEASE_SCHEMA,
-                    "ok": True,
-                    "status": "acquired",
-                    "action": "acquire",
-                    "controller": ctrl,
-                    "capability": capability,
-                    "service_id": service_id,
-                    "tier": "local",
-                    "node_id": ctrl,
-                    "logical_node_id": ctrl,
-                    "display_name": "Local Apple Silicon MPS",
-                    "gpu_api": "metal",
-                    "gpu_name": "Apple Silicon MPS",
-                    "host": "127.0.0.1",
-                    "port": def_port,
-                    "endpoint": local_ep,
-                    "default_model_ref": default_model_ref,
-                    "params_profile": params_profile,
-                    "allow_cloud_fallback": allow_cloud_fallback,
-                    "warm_hit": False,
-                    "evicted_services": [],
-                    "fallback_tier": "local",
-                    "lease": None,
-                }
-
-        if busy_holders:
-            primary = busy_holders[0]
             return 2, {
                 "schema": CAP_LEASE_SCHEMA,
                 "ok": False,
-                "status": "busy",
-                "code": 409,
-                "error_code": "gpu_busy",
+                "status": "unavailable",
+                "code": 503,
+                "error_code": "gpu_unavailable",
                 "controller": ctrl,
                 "capability": capability,
                 "service_id": service_id,
-                "node_id": primary.get("node_id"),
-                "holder": primary.get("holder", "unknown"),
-                "holder_service": primary.get("holder_service"),
-                "ttl_remaining_sec": primary.get("ttl_remaining_sec", 60),
                 "local_fallback_allowed": "local" in allowed_tiers,
                 "allow_cloud_fallback": allow_cloud_fallback,
-                "busy_nodes": busy_holders,
                 "skipped": skipped_notes,
-                "message": "all eligible GPU nodes are currently busy",
+                "message": "no eligible online GPU node matched requirements",
             }
-
-        return 2, {
-            "schema": CAP_LEASE_SCHEMA,
-            "ok": False,
-            "status": "unavailable",
-            "code": 503,
-            "error_code": "gpu_unavailable",
-            "controller": ctrl,
-            "capability": capability,
-            "service_id": service_id,
-            "local_fallback_allowed": "local" in allowed_tiers,
-            "allow_cloud_fallback": allow_cloud_fallback,
-            "skipped": skipped_notes,
-            "message": "no eligible online GPU node matched requirements",
-        }
+    finally:
+        if ticket_active:
+            _remove_demand_ticket(sr, ticket_id)
 
 
 def gpu_acquire(
@@ -1476,6 +1867,14 @@ def gpu_renew(
             owner_task=owner_task,
             now=observed,
         )
+        lease_prio = int(current.get("priority") if current.get("priority") is not None else 500)
+        lease_wc = str(current.get("workload_class") or "foreground")
+        _, lease_svc = infer_lease_capability_and_service(current)
+        is_bg = lease_prio < 500 or lease_wc == "background"
+        tickets = _load_active_demand_tickets_locked(sr, observed)
+        yield_req = is_bg and _has_higher_priority_demand_for_renew(tickets, lease_svc, lease_prio)
+        if yield_req:
+            eff_ttl = min(eff_ttl, RENEW_YIELD_CAP_SECS)
         store["generation"] += 1
         renewed = validate_lease(
             {
@@ -1487,15 +1886,26 @@ def gpu_renew(
         )
         records[str(renewed["lease_id"])] = renewed
         store["leases"] = project_primary_leases(records)
-        audit_lease(store, event="renew", lease=renewed, now=observed, reason="gpu-owner-renewed")
+        audit_lease(
+            store,
+            event="renew",
+            lease=renewed,
+            now=observed,
+            reason="gpu-owner-renewed-yield-capped" if yield_req else "gpu-owner-renewed",
+        )
         write_lease_store(store, state_root=sr)
-    return {
+    out: dict[str, Any] = {
         "schema": CAP_LEASE_SCHEMA,
         "ok": True,
         "action": "renew",
         "controller": ctrl,
+        "yield_requested": yield_req,
         "lease": renewed,
     }
+    if yield_req:
+        out["yield_reason"] = "balance_zone_higher_priority_demand"
+        out["capped_ttl_seconds"] = eff_ttl
+    return out
 
 
 def gpu_release(
@@ -1604,6 +2014,8 @@ def cap_status(*, capability: str | None = None, fresh: bool = False, state_root
         "controller": ctrl,
         "observed_at": gpu_doc.get("observed_at"),
         "snapshot_source": gpu_doc.get("snapshot_source", "cache"),
+        "waiting_demand": gpu_doc.get("waiting_demand") or [],
+        "balance_zone": gpu_doc.get("balance_zone") or {"active": False, "reserved_lanes": 0, "waiting_services": []},
         "capabilities": entries,
     }
 

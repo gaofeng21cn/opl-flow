@@ -1,16 +1,17 @@
 use crate::sqlite_ffi::FileFlock;
 use crate::{
-    append_audit, check_controller_guard, expand_tilde, format_utc_micros, load_lease_store,
-    normalize_node_id, now_utc_micros, parse_utc_micros, public_lease, random_hex_16,
-    read_json_object, save_lease_store, set_tcp_keepalive, split_flag, validate_owner_task,
-    write_atomic_json_0600, write_lease_cache_best_effort, DispatchOutcome, RuntimeContext,
-    LEASE_SCHEMA_V3,
+    append_audit, build_wol_magic_packet, check_controller_guard, expand_tilde, format_utc_micros,
+    load_lease_store, normalize_node_id, now_utc_micros, parse_utc_micros, public_lease,
+    random_hex_16, read_json_object, save_lease_store, set_tcp_keepalive, split_flag,
+    validate_owner_task, write_atomic_json_0600, write_lease_cache_best_effort, DispatchOutcome,
+    RuntimeContext, LEASE_SCHEMA_V3,
 };
 use serde_json::{json, Map, Value};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::os::unix::io::FromRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -23,6 +24,9 @@ pub const GPU_STATUS_SCHEMA: &str = "opl_fleet_gpu_status.v1";
 pub const GPU_EVICT_SCHEMA: &str = "opl_fleet_gpu_evict.v1";
 pub const CAP_LEASE_SCHEMA: &str = "opl_fleet_cap_lease.v1";
 pub const CAP_STATUS_SCHEMA: &str = "opl_fleet_cap_status.v1";
+pub const GPU_DEMAND_SCHEMA: &str = "opl_fleet_gpu_demand.v1";
+const YIELD_HINT_TTL_SECS: i64 = 25;
+const RENEW_YIELD_CAP_SECS: i64 = 30;
 const HTTP_PROTO: &str = concat!("ht", "tp://");
 const HTTPS_PROTO: &str = concat!("ht", "tps://");
 const DEFAULT_SNAPSHOT_TTL_MICROS: i64 = 4_000_000;
@@ -931,6 +935,7 @@ struct CudaNodeSpec {
     fallback_host: String,
     ssh_target: String,
     wakeable: bool,
+    wol_target: Option<(String, String, u16)>,
     services: Vec<Value>,
 }
 
@@ -1009,10 +1014,27 @@ fn discover_cuda_nodes(ctx: &RuntimeContext) -> Result<Vec<CudaNodeSpec>, Dispat
             .unwrap_or("")
             .trim()
             .to_string();
-        let wakeable = route
-            .and_then(|r| r.get("power_control"))
-            .map(|v| v.is_object())
-            .unwrap_or(false);
+        let pc_obj = route.and_then(|r| r.get("power_control")).and_then(|v| v.as_object());
+        let wakeable = pc_obj.is_some();
+        let wol_target = pc_obj.and_then(|pc| {
+            let kind = pc.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+            if kind != "wol" {
+                return None;
+            }
+            let mac = pc.get("mac").and_then(|v| v.as_str())?.trim().to_string();
+            let broadcast = pc
+                .get("broadcast")
+                .and_then(|v| v.as_str())
+                .unwrap_or("255.255.255.255")
+                .trim()
+                .to_string();
+            let port = pc.get("port").and_then(|v| v.as_u64()).unwrap_or(9) as u16;
+            if mac.is_empty() || broadcast.is_empty() {
+                None
+            } else {
+                Some((mac, broadcast, port))
+            }
+        });
         let priority = policy
             .get("scheduling")
             .and_then(|v| v.as_object())
@@ -1053,6 +1075,7 @@ fn discover_cuda_nodes(ctx: &RuntimeContext) -> Result<Vec<CudaNodeSpec>, Dispat
             fallback_host,
             ssh_target,
             wakeable,
+            wol_target,
             services,
         });
     }
@@ -1094,12 +1117,277 @@ fn infer_lease_capability_and_service(rec: &Map<String, Value>) -> (Option<Strin
     (cap, svc)
 }
 
-fn active_leases_by_node(ctx: &RuntimeContext, now_us: i64) -> Result<Map<String, Value>, DispatchOutcome> {
+fn gpu_demand_path(state_root: &Path) -> PathBuf {
+    state_root.join("controller/gpu_demand.json")
+}
+
+fn load_active_demand_tickets_locked(state_root: &Path, now_us: i64) -> Vec<Value> {
+    let path = gpu_demand_path(state_root);
+    let raw = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(_) => return Vec::new(),
+    };
+    let parsed: Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(_) => return Vec::new(),
+    };
+    let arr = match parsed.get("tickets").and_then(|v| v.as_array()) {
+        Some(a) => a,
+        None => return Vec::new(),
+    };
+    let mut active = Vec::with_capacity(arr.len());
+    let mut pruned = false;
+    for t in arr {
+        let exp_ok = t
+            .get("expires_at")
+            .and_then(|v| v.as_str())
+            .and_then(|s| parse_utc_micros(s).ok())
+            .map(|exp| exp > now_us)
+            .unwrap_or(false);
+        if exp_ok {
+            active.push(t.clone());
+        } else {
+            pruned = true;
+        }
+    }
+    if pruned {
+        let doc = json!({
+            "schema": GPU_DEMAND_SCHEMA,
+            "tickets": active,
+        });
+        let _ = write_atomic_json_0600(&path, &doc);
+    }
+    active
+}
+
+fn save_demand_tickets_locked(state_root: &Path, tickets: &[Value]) -> Result<(), String> {
+    let doc = json!({
+        "schema": GPU_DEMAND_SCHEMA,
+        "tickets": tickets,
+    });
+    write_atomic_json_0600(&gpu_demand_path(state_root), &doc)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upsert_demand_ticket(
+    state_root: &Path,
+    ticket_id: &str,
+    capability: Option<&str>,
+    service_id: &str,
+    owner_task: &str,
+    priority: i64,
+    requested_node: &str,
+    ttl_secs: i64,
+) {
+    let lock_path = state_root.join("controller/leases.lock");
+    let _flock = match FileFlock::acquire_exclusive(&lock_path, Duration::from_secs(5)) {
+        Ok(f) => f,
+        Err(_) => return,
+    };
+    let now_us = now_utc_micros();
+    let eff_ttl = ttl_secs.clamp(5, 90);
+    let mut tickets = load_active_demand_tickets_locked(state_root, now_us);
+    tickets.retain(|t| t.get("ticket_id").and_then(|v| v.as_str()) != Some(ticket_id));
+    let workload_class = if priority < 500 { "background" } else { "foreground" };
+    tickets.push(json!({
+        "ticket_id": ticket_id,
+        "capability": capability,
+        "service_id": service_id,
+        "owner_task": owner_task,
+        "priority": priority.clamp(0, 1000),
+        "workload_class": workload_class,
+        "requested_node": requested_node,
+        "created_at": format_utc_micros(now_us, true),
+        "expires_at": format_utc_micros(now_us + eff_ttl * 1_000_000, true),
+    }));
+    let _ = save_demand_tickets_locked(state_root, &tickets);
+}
+
+fn remove_demand_ticket(state_root: &Path, ticket_id: &str) {
+    let lock_path = state_root.join("controller/leases.lock");
+    let _flock = match FileFlock::acquire_exclusive(&lock_path, Duration::from_secs(5)) {
+        Ok(f) => f,
+        Err(_) => return,
+    };
+    let now_us = now_utc_micros();
+    let mut tickets = load_active_demand_tickets_locked(state_root, now_us);
+    let before = tickets.len();
+    tickets.retain(|t| t.get("ticket_id").and_then(|v| v.as_str()) != Some(ticket_id));
+    if tickets.len() != before {
+        let _ = save_demand_tickets_locked(state_root, &tickets);
+    }
+}
+
+struct DemandTicketGuard {
+    state_root: PathBuf,
+    ticket_id: String,
+    active: bool,
+}
+
+impl DemandTicketGuard {
+    fn new(state_root: PathBuf, ticket_id: String) -> Self {
+        Self {
+            state_root,
+            ticket_id,
+            active: false,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn register(
+        &mut self,
+        capability: Option<&str>,
+        service_id: &str,
+        owner_task: &str,
+        priority: i64,
+        requested_node: &str,
+        ttl_secs: i64,
+    ) {
+        upsert_demand_ticket(
+            &self.state_root,
+            &self.ticket_id,
+            capability,
+            service_id,
+            owner_task,
+            priority,
+            requested_node,
+            ttl_secs,
+        );
+        self.active = true;
+    }
+
+    fn release(&mut self) {
+        if self.active {
+            remove_demand_ticket(&self.state_root, &self.ticket_id);
+            self.active = false;
+        }
+    }
+}
+
+impl Drop for DemandTicketGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+fn summarize_balance_zone(tickets: &[Value]) -> Value {
+    let mut waiting_svcs = BTreeSet::new();
+    for t in tickets {
+        if let Some(sid) = t.get("service_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            waiting_svcs.insert(sid.to_string());
+        }
+    }
+    let svcs_vec: Vec<String> = waiting_svcs.into_iter().collect();
+    json!({
+        "active": !svcs_vec.is_empty(),
+        "reserved_lanes": svcs_vec.len(),
+        "waiting_services": svcs_vec,
+    })
+}
+
+fn evaluate_balance_zone_admission(
+    online_node_ids: &[String],
+    held_by_service: &HashMap<String, usize>,
+    busy_online_nodes: &HashSet<String>,
+    tickets: &[Value],
+    caller_service_id: &str,
+    caller_priority: i64,
+    self_ticket_id: Option<&str>,
+) -> Option<(String, usize, Vec<String>)> {
+    let online_set: HashSet<&str> = online_node_ids.iter().map(|s| s.as_str()).collect();
+    if online_set.is_empty() {
+        return None;
+    }
+    let free_online_count = online_node_ids
+        .iter()
+        .filter(|nid| !busy_online_nodes.contains(nid.as_str()))
+        .count();
+    let caller_held_count = held_by_service.get(caller_service_id).copied().unwrap_or(0);
+
+    let mut higher_prio_services: BTreeSet<String> = BTreeSet::new();
+    let mut equal_starved_services: BTreeSet<String> = BTreeSet::new();
+    for t in tickets {
+        let tid = t.get("ticket_id").and_then(|v| v.as_str()).unwrap_or("");
+        if self_ticket_id.is_some() && self_ticket_id == Some(tid) {
+            continue;
+        }
+        let t_svc = match t.get("service_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            Some(s) => s,
+            None => continue,
+        };
+        let t_prio = t.get("priority").and_then(|v| v.as_i64()).unwrap_or(500);
+        if t_svc == caller_service_id && t_prio <= caller_priority {
+            continue;
+        }
+        let t_held = held_by_service.get(t_svc).copied().unwrap_or(0);
+        if t_prio > caller_priority && (t_held == 0 || caller_priority < 500) {
+            higher_prio_services.insert(t_svc.to_string());
+        } else if t_prio == caller_priority && t_held == 0 {
+            equal_starved_services.insert(t_svc.to_string());
+        }
+    }
+
+    // Rule A: Background elastic yield — never starve higher-priority waiting services.
+    if caller_priority < 500 && !higher_prio_services.is_empty() && free_online_count <= higher_prio_services.len() {
+        let waiting: Vec<String> = higher_prio_services.into_iter().collect();
+        return Some((
+            "background_yield_to_higher_priority".to_string(),
+            waiting.len(),
+            waiting,
+        ));
+    }
+
+    // Rule B: Multi-GPU minimum lane guarantee — already-running service cannot consume the last free lane
+    // needed by 0-card starved services.
+    let mut starved: BTreeSet<String> = higher_prio_services;
+    starved.extend(equal_starved_services);
+    if caller_held_count >= 1 && !starved.is_empty() && free_online_count <= starved.len() {
+        let waiting: Vec<String> = starved.into_iter().collect();
+        return Some((
+            "multi_gpu_min_lane_reserved".to_string(),
+            waiting.len(),
+            waiting,
+        ));
+    }
+    None
+}
+
+fn has_higher_priority_demand_for_renew(tickets: &[Value], lease_service_id: Option<&str>, lease_priority: i64) -> bool {
+    tickets.iter().any(|t| {
+        let t_prio = t.get("priority").and_then(|v| v.as_i64()).unwrap_or(500);
+        let t_svc = t.get("service_id").and_then(|v| v.as_str()).unwrap_or("");
+        t_prio > lease_priority && !t_svc.is_empty() && Some(t_svc) != lease_service_id
+    })
+}
+
+fn send_nonblocking_wol(spec: &CudaNodeSpec) -> bool {
+    let (mac, broadcast, port) = match spec.wol_target.as_ref() {
+        Some(t) => t,
+        None => return false,
+    };
+    let pkt = match build_wol_magic_packet(mac) {
+        Ok(p) => p,
+        Err(_) => return false,
+    };
+    let sock = match UdpSocket::bind("0.0.0.0:0") {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    let _ = sock.set_broadcast(true);
+    sock.send_to(&pkt, format!("{broadcast}:{port}")).is_ok()
+}
+
+fn leases_and_demand_locked_snapshot(
+    ctx: &RuntimeContext,
+    now_us: i64,
+) -> Result<(Map<String, Value>, Vec<Value>), DispatchOutcome> {
     let lock_path = ctx.state_root.join("controller/leases.lock");
-    let store = {
+    let (store, demand) = {
         let _flock = FileFlock::acquire_exclusive(&lock_path, Duration::from_secs(10))
             .map_err(DispatchOutcome::FleetErr)?;
-        load_lease_store(&ctx.state_root)?
+        let st = load_lease_store(&ctx.state_root)?;
+        let dm = load_active_demand_tickets_locked(&ctx.state_root, now_us);
+        (st, dm)
     };
     let mut grouped: Map<String, Value> = Map::new();
     for rec in &store.records {
@@ -1140,6 +1428,11 @@ fn active_leases_by_node(ctx: &RuntimeContext, now_us: i64) -> Result<Map<String
             v.push(summary);
         }
     }
+    Ok((grouped, demand))
+}
+
+fn active_leases_by_node(ctx: &RuntimeContext, now_us: i64) -> Result<Map<String, Value>, DispatchOutcome> {
+    let (grouped, _) = leases_and_demand_locked_snapshot(ctx, now_us)?;
     Ok(grouped)
 }
 
@@ -1685,7 +1978,7 @@ fn build_fresh_gpu_status(
 ) -> Result<Value, DispatchOutcome> {
     let now_us = now_utc_micros();
     let specs = discover_cuda_nodes(ctx)?;
-    let leases_map = active_leases_by_node(ctx, now_us)?;
+    let (leases_map, demand_tickets) = leases_and_demand_locked_snapshot(ctx, now_us)?;
 
     let mut handles = Vec::with_capacity(specs.len());
     for spec in specs {
@@ -1703,6 +1996,7 @@ fn build_fresh_gpu_status(
         }
     }
 
+    let balance_zone = summarize_balance_zone(&demand_tickets);
     let doc = json!({
         "schema": GPU_STATUS_SCHEMA,
         "controller": ctrl,
@@ -1710,6 +2004,8 @@ fn build_fresh_gpu_status(
         "snapshot_path": snap_path.to_string_lossy(),
         "snapshot_source": "fresh",
         "snapshot_age_ms": 0,
+        "waiting_demand": demand_tickets,
+        "balance_zone": balance_zone,
         "nodes": nodes_out,
     });
     if persist_snapshot {
@@ -1736,7 +2032,7 @@ fn read_or_refresh_gpu_status(
                         if let Ok(obs_us) = parse_utc_micros(obs_str) {
                             let age_us = (now_us - obs_us).max(0);
                             if age_us <= ttl_us {
-                                if let Ok(live_leases) = active_leases_by_node(ctx, now_us) {
+                                if let Ok((live_leases, demand_tickets)) = leases_and_demand_locked_snapshot(ctx, now_us) {
                                     if let Some(nodes_arr) = cached.get_mut("nodes").and_then(|v| v.as_array_mut()) {
                                         for n in nodes_arr {
                                             if let Some(nid) = n.get("node_id").and_then(|v| v.as_str()).map(|s| s.to_string()) {
@@ -1746,6 +2042,11 @@ fn read_or_refresh_gpu_status(
                                                 }
                                             }
                                         }
+                                    }
+                                    let bz = summarize_balance_zone(&demand_tickets);
+                                    if let Some(obj) = cached.as_object_mut() {
+                                        obj.insert("waiting_demand".to_string(), Value::Array(demand_tickets));
+                                        obj.insert("balance_zone".to_string(), bz);
                                     }
                                 }
                                 if let Some(obj) = cached.as_object_mut() {
@@ -2007,6 +2308,7 @@ fn try_probe_local_tier0_endpoint(port: u16, service_id: &str) -> Option<String>
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn commit_gpu_lease_record(
     ctx: &RuntimeContext,
     node_id: &str,
@@ -2017,6 +2319,9 @@ fn commit_gpu_lease_record(
     ttl_seconds: i64,
     min_vram_gb: i64,
     gpu_name: Option<&str>,
+    online_node_ids: &[String],
+    probe_busy_node_ids: &HashSet<String>,
+    self_ticket_id: Option<&str>,
 ) -> Result<Map<String, Value>, String> {
     let valid_owner = validate_owner_task(owner_task)?;
     let prio = priority.clamp(0, 1000);
@@ -2065,8 +2370,18 @@ fn commit_gpu_lease_record(
         append_audit(&mut store, "reap", r, now_us, "ttl-expired");
     }
 
+    let online_set: HashSet<&str> = online_node_ids.iter().map(|s| s.as_str()).collect();
+    let mut held_by_service: HashMap<String, usize> = HashMap::new();
+    let mut busy_online_nodes: HashSet<String> = probe_busy_node_ids.clone();
     for rec in &store.records {
-        if rec.get("node_id").and_then(|v| v.as_str()) != Some(node_id) {
+        let rec_nid = rec.get("node_id").and_then(|v| v.as_str()).unwrap_or("");
+        let exp_ok = rec
+            .get("expires_at")
+            .and_then(|v| v.as_str())
+            .and_then(|s| parse_utc_micros(s).ok())
+            .map(|exp| exp > now_us)
+            .unwrap_or(true);
+        if !exp_ok {
             continue;
         }
         let excl = rec.get("exclusive_node").and_then(|v| v.as_bool()).unwrap_or(true);
@@ -2076,8 +2391,30 @@ fn commit_gpu_lease_record(
             .map(|a| a.iter().any(|x| x.as_str() == Some("gpu-exclusive")))
             .unwrap_or(false);
         if excl || has_gpu_tag {
-            return Err("exclusive_tag_conflict:gpu-exclusive".to_string());
+            if rec_nid == node_id {
+                return Err("exclusive_tag_conflict:gpu-exclusive".to_string());
+            }
+            if online_set.contains(rec_nid) {
+                busy_online_nodes.insert(rec_nid.to_string());
+                let (_, r_svc) = infer_lease_capability_and_service(rec);
+                if let Some(sid) = r_svc {
+                    *held_by_service.entry(sid).or_insert(0) += 1;
+                }
+            }
         }
+    }
+
+    let tickets = load_active_demand_tickets_locked(&ctx.state_root, now_us);
+    if let Some((reason, _reserved, waiting)) = evaluate_balance_zone_admission(
+        online_node_ids,
+        &held_by_service,
+        &busy_online_nodes,
+        &tickets,
+        service_id,
+        prio,
+        self_ticket_id,
+    ) {
+        return Err(format!("balance_zone_reserved:{reason}:{}", waiting.join(",")));
     }
 
     store.generation += 1;
@@ -2212,12 +2549,18 @@ fn acquire_capability_or_gpu(
         } else {
             0
         });
+    let ticket_id = format!("wait-{}-{}", service_id, &short_rand[..10]);
+    let mut ticket_guard = DemandTicketGuard::new(ctx.state_root.clone(), ticket_id.clone());
+    let mut woke_attempted = false;
     let mut attempt: u32 = 0;
 
     loop {
         attempt += 1;
         let mut busy_holders: Vec<Value> = Vec::new();
         let mut skipped_notes: Vec<Value> = Vec::new();
+        let mut wake_specs: Vec<CudaNodeSpec> = Vec::new();
+        let mut balance_zone_blocked: Option<(String, usize, Vec<String>)> = None;
+        let mut all_busy_low_prio = false;
 
         {
             let _arb_flock = FileFlock::acquire_exclusive(&arb_lock_path, Duration::from_secs(15))
@@ -2228,6 +2571,60 @@ fn acquire_capability_or_gpu(
                 .and_then(|v| v.as_array())
                 .cloned()
                 .unwrap_or_default();
+            let demand_tickets = status_doc
+                .get("waiting_demand")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+
+            let mut online_node_ids: Vec<String> = Vec::new();
+            let mut held_by_service: HashMap<String, usize> = HashMap::new();
+            let mut busy_online_nodes: HashSet<String> = HashSet::new();
+            let mut probe_busy_nodes: HashSet<String> = HashSet::new();
+            for n in &live_nodes {
+                let nid = match n.get("node_id").and_then(|v| v.as_str()) {
+                    Some(s) if !s.is_empty() => s.to_string(),
+                    _ => continue,
+                };
+                if n.get("power_state").and_then(|v| v.as_str()) != Some("online") {
+                    continue;
+                }
+                online_node_ids.push(nid.clone());
+                let mut leased_here = false;
+                if let Some(leases) = n.get("active_leases").and_then(|v| v.as_array()) {
+                    for l in leases {
+                        let excl = l.get("exclusive_node").and_then(|v| v.as_bool()).unwrap_or(true);
+                        let has_tag = l
+                            .get("exclusive_tags")
+                            .and_then(|v| v.as_array())
+                            .map(|a| a.iter().any(|x| x.as_str() == Some("gpu-exclusive")))
+                            .unwrap_or(false);
+                        if excl || has_tag {
+                            leased_here = true;
+                            busy_online_nodes.insert(nid.clone());
+                            if let Some(lsid) = l.get("service_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                                *held_by_service.entry(lsid.to_string()).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                }
+                if !leased_here {
+                    let svc_busy = n
+                        .get("services")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter().any(|s| {
+                                s.get("busy").and_then(|v| v.as_bool()).unwrap_or(false)
+                                    || s.get("state").and_then(|v| v.as_str()) == Some("busy")
+                            })
+                        })
+                        .unwrap_or(false);
+                    if svc_busy {
+                        busy_online_nodes.insert(nid.clone());
+                        probe_busy_nodes.insert(nid);
+                    }
+                }
+            }
 
             let mut scored_candidates: Vec<(i64, Value, bool, CudaNodeSpec, Value)> = Vec::new();
             for spec in &specs {
@@ -2250,6 +2647,7 @@ fn acquire_capability_or_gpu(
                 let pstate = live_node.get("power_state").and_then(|v| v.as_str()).unwrap_or("offline");
                 if pstate != "online" {
                     if allow_wake && spec.wakeable {
+                        wake_specs.push(spec.clone());
                         skipped_notes.push(json!({"node_id": spec.node_id, "reason": "sleeping_wakeable"}));
                     } else {
                         skipped_notes.push(json!({"node_id": spec.node_id, "reason": pstate}));
@@ -2257,11 +2655,17 @@ fn acquire_capability_or_gpu(
                     continue;
                 }
                 if let Some((holder, h_svc, ttl_rem)) = node_busy_reason(&live_node) {
+                    let holder_prio = live_node
+                        .get("active_leases")
+                        .and_then(|v| v.as_array())
+                        .and_then(|arr| arr.iter().find_map(|l| l.get("priority").and_then(|v| v.as_i64())))
+                        .unwrap_or(500);
                     busy_holders.push(json!({
                         "node_id": spec.node_id,
                         "logical_node_id": spec.logical_node_id,
                         "holder": holder,
                         "holder_service": h_svc,
+                        "holder_priority": holder_prio,
                         "ttl_remaining_sec": ttl_rem,
                     }));
                     continue;
@@ -2271,7 +2675,65 @@ fn acquire_capability_or_gpu(
                 scored_candidates.push((score, breakdown, warm_hit, spec.clone(), live_node));
             }
 
+            if !scored_candidates.is_empty() {
+                if let Some((bz_reason, reserved, waiting)) = evaluate_balance_zone_admission(
+                    &online_node_ids,
+                    &held_by_service,
+                    &busy_online_nodes,
+                    &demand_tickets,
+                    service_id,
+                    priority,
+                    if ticket_guard.active { Some(ticket_id.as_str()) } else { None },
+                ) {
+                    balance_zone_blocked = Some((bz_reason, reserved, waiting));
+                    scored_candidates.clear();
+                }
+            }
+
+            if !busy_holders.is_empty() {
+                all_busy_low_prio = busy_holders
+                    .iter()
+                    .all(|h| h.get("holder_priority").and_then(|v| v.as_i64()).unwrap_or(500) < 500);
+            }
+
+            if let Some((ref bz_reason, reserved, ref waiting)) = balance_zone_blocked {
+                if on_busy != "wait" {
+                    return Ok(ExitJsonPayload {
+                        code: 2,
+                        body: json!({
+                            "schema": CAP_LEASE_SCHEMA,
+                            "ok": false,
+                            "status": "busy",
+                            "code": 409,
+                            "error_code": "balance_zone_reserved",
+                            "controller": ctrl,
+                            "capability": capability,
+                            "service_id": service_id,
+                            "reason": bz_reason,
+                            "reserved_lanes": reserved,
+                            "waiting_services": waiting,
+                            "local_fallback_allowed": allowed_tiers.iter().any(|t| t == "local"),
+                            "allow_cloud_fallback": allow_cloud_fallback,
+                            "skipped": skipped_notes,
+                            "message": format!("GPU lane reserved by OPL Fleet dynamic balance zone ({bz_reason})"),
+                        }),
+                    });
+                }
+            }
+
             if on_busy == "reject" && !busy_holders.is_empty() && (pinned_node.is_some() || scored_candidates.is_empty()) {
+                if priority >= 500 && all_busy_low_prio {
+                    upsert_demand_ticket(
+                        &ctx.state_root,
+                        &format!("yield-hint:{service_id}"),
+                        capability,
+                        service_id,
+                        &resolved_owner,
+                        priority,
+                        requested_node,
+                        YIELD_HINT_TTL_SECS,
+                    );
+                }
                 let primary_busy = &busy_holders[0];
                 return Ok(ExitJsonPayload {
                     code: 2,
@@ -2428,8 +2890,12 @@ fn acquire_capability_or_gpu(
                     ttl_seconds,
                     min_vram_gb,
                     gpu_name_str,
+                    &online_node_ids,
+                    &probe_busy_nodes,
+                    if ticket_guard.active { Some(ticket_id.as_str()) } else { None },
                 ) {
                     Ok(lease_rec) => {
+                        ticket_guard.release();
                         write_lease_cache_best_effort(&ctx.state_root, ctrl);
                         persist_post_acquire_snapshot(
                             ctx,
@@ -2470,6 +2936,44 @@ fn acquire_capability_or_gpu(
                         });
                     }
                     Err(conflict) => {
+                        if conflict.starts_with("balance_zone_reserved:") {
+                            let parts: Vec<&str> = conflict.splitn(3, ':').collect();
+                            let bz_reason = parts.get(1).copied().unwrap_or("reserved").to_string();
+                            let waiting: Vec<String> = parts
+                                .get(2)
+                                .copied()
+                                .unwrap_or("")
+                                .split(',')
+                                .filter(|s| !s.is_empty())
+                                .map(|s| s.to_string())
+                                .collect();
+                            let res_cnt = waiting.len().max(1);
+                            balance_zone_blocked = Some((bz_reason, res_cnt, waiting));
+                            if on_busy != "wait" {
+                                let (ref br, rc, ref wv) = balance_zone_blocked.as_ref().unwrap();
+                                return Ok(ExitJsonPayload {
+                                    code: 2,
+                                    body: json!({
+                                        "schema": CAP_LEASE_SCHEMA,
+                                        "ok": false,
+                                        "status": "busy",
+                                        "code": 409,
+                                        "error_code": "balance_zone_reserved",
+                                        "controller": ctrl,
+                                        "capability": capability,
+                                        "service_id": service_id,
+                                        "reason": br,
+                                        "reserved_lanes": rc,
+                                        "waiting_services": wv,
+                                        "local_fallback_allowed": allowed_tiers.iter().any(|t| t == "local"),
+                                        "allow_cloud_fallback": allow_cloud_fallback,
+                                        "skipped": skipped_notes,
+                                        "message": format!("GPU lane reserved by OPL Fleet dynamic balance zone ({br})"),
+                                    }),
+                                });
+                            }
+                            break;
+                        }
                         busy_holders.push(json!({
                             "node_id": spec.node_id,
                             "holder": conflict,
@@ -2481,19 +2985,56 @@ fn acquire_capability_or_gpu(
             }
         }
 
-        if allow_wake
-            && busy_holders.is_empty()
-            && skipped_notes.iter().any(|n| {
-                n.get("reason").and_then(|v| v.as_str()) == Some("sleeping_wakeable")
-            })
-        {
-            return Err(DispatchOutcome::Fallback);
+        // Non-blocking WoL on sleeping siblings even while other cards are busy (arb_lock is already released).
+        if allow_wake && !woke_attempted && !wake_specs.is_empty() {
+            if on_busy == "wait" {
+                woke_attempted = true;
+                for wspec in &wake_specs {
+                    let _ = send_nonblocking_wol(wspec);
+                }
+            } else if busy_holders.is_empty() && balance_zone_blocked.is_none() {
+                return Err(DispatchOutcome::Fallback);
+            } else {
+                woke_attempted = true;
+                for wspec in &wake_specs {
+                    let _ = send_nonblocking_wol(wspec);
+                }
+            }
         }
 
-        if on_busy == "wait" && !busy_holders.is_empty() && Instant::now() < deadline {
+        if on_busy == "wait"
+            && (!busy_holders.is_empty() || balance_zone_blocked.is_some() || !wake_specs.is_empty())
+            && Instant::now() < deadline
+        {
+            if !ticket_guard.active {
+                let ticket_ttl = (wait_timeout_sec.clamp(1, 60) as i64 + 10).min(90);
+                ticket_guard.register(
+                    capability,
+                    service_id,
+                    &resolved_owner,
+                    priority,
+                    requested_node,
+                    ticket_ttl,
+                );
+            }
             let sleep_ms = (250 + (attempt as u64 * 75)).min(600);
             thread::sleep(Duration::from_millis(sleep_ms));
             continue;
+        }
+
+        ticket_guard.release();
+
+        if on_busy == "failover" && priority >= 500 && !busy_holders.is_empty() && all_busy_low_prio {
+            upsert_demand_ticket(
+                &ctx.state_root,
+                &format!("yield-hint:{service_id}"),
+                capability,
+                service_id,
+                &resolved_owner,
+                priority,
+                requested_node,
+                YIELD_HINT_TTL_SECS,
+            );
         }
 
         if on_busy == "failover"
@@ -2784,11 +3325,11 @@ pub fn exec_gpu_or_cap_command(
             owner_task,
             ttl_seconds,
         } => {
-            let eff_ttl = ttl_seconds.clamp(5, 86_400);
+            let mut eff_ttl = ttl_seconds.clamp(5, 86_400);
             let target_node = normalize_node_id(&node_id).map_err(DispatchOutcome::FleetErr)?;
             let observed = now_utc_micros();
             let lock_path = ctx.state_root.join("controller/leases.lock");
-            let renewed = {
+            let (renewed, yield_requested) = {
                 let _flock = FileFlock::acquire_exclusive(&lock_path, Duration::from_secs(15))
                     .map_err(DispatchOutcome::FleetErr)?;
                 let mut store = load_lease_store(&ctx.state_root)?;
@@ -2806,6 +3347,17 @@ pub fn exec_gpu_or_cap_command(
                     observed,
                 )
                 .map_err(DispatchOutcome::FleetErr)?;
+
+                let lease_prio = store.records[idx].get("priority").and_then(|v| v.as_i64()).unwrap_or(500);
+                let lease_wc = store.records[idx].get("workload_class").and_then(|v| v.as_str()).unwrap_or("foreground");
+                let (_, lease_svc) = infer_lease_capability_and_service(&store.records[idx]);
+                let is_bg = lease_prio < 500 || lease_wc == "background";
+                let tickets = load_active_demand_tickets_locked(&ctx.state_root, observed);
+                let yield_req = is_bg && has_higher_priority_demand_for_renew(&tickets, lease_svc.as_deref(), lease_prio);
+                if yield_req {
+                    eff_ttl = eff_ttl.min(RENEW_YIELD_CAP_SECS);
+                }
+
                 store.generation += 1;
                 let new_nonce = random_hex_16().map_err(DispatchOutcome::FleetErr)?;
                 let new_expires = format_utc_micros(observed + eff_ttl * 1_000_000, true);
@@ -2814,21 +3366,32 @@ pub fn exec_gpu_or_cap_command(
                 rec.insert("nonce".to_string(), json!(new_nonce));
                 rec.insert("expires_at".to_string(), json!(new_expires));
                 store.records[idx] = rec.clone();
-                append_audit(&mut store, "renew", &rec, observed, "gpu-owner-renewed");
+                append_audit(
+                    &mut store,
+                    "renew",
+                    &rec,
+                    observed,
+                    if yield_req { "gpu-owner-renewed-yield-capped" } else { "gpu-owner-renewed" },
+                );
                 save_lease_store(&ctx.state_root, &mut store)?;
-                rec
+                (rec, yield_req)
             };
             write_lease_cache_best_effort(&ctx.state_root, &ctrl);
-            Ok(ExitJsonPayload {
-                code: 0,
-                body: json!({
-                    "schema": CAP_LEASE_SCHEMA,
-                    "ok": true,
-                    "action": "renew",
-                    "controller": ctrl,
-                    "lease": Value::Object(renewed),
-                }),
-            })
+            let mut body = json!({
+                "schema": CAP_LEASE_SCHEMA,
+                "ok": true,
+                "action": "renew",
+                "controller": ctrl,
+                "yield_requested": yield_requested,
+                "lease": Value::Object(renewed),
+            });
+            if yield_requested {
+                if let Some(obj) = body.as_object_mut() {
+                    obj.insert("yield_reason".to_string(), json!("balance_zone_higher_priority_demand"));
+                    obj.insert("capped_ttl_seconds".to_string(), json!(eff_ttl));
+                }
+            }
+            Ok(ExitJsonPayload { code: 0, body })
         }
         GpuCommand::GpuRelease {
             node_id,
@@ -3001,6 +3564,8 @@ pub fn exec_gpu_or_cap_command(
                     "controller": ctrl,
                     "observed_at": gpu_doc.get("observed_at").cloned().unwrap_or(Value::Null),
                     "snapshot_source": gpu_doc.get("snapshot_source").cloned().unwrap_or(json!("cache")),
+                    "waiting_demand": gpu_doc.get("waiting_demand").cloned().unwrap_or_else(|| json!([])),
+                    "balance_zone": gpu_doc.get("balance_zone").cloned().unwrap_or_else(|| json!({"active": false, "reserved_lanes": 0, "waiting_services": []})),
                     "capabilities": cap_entries,
                 }),
             })
@@ -3861,5 +4426,376 @@ mod tests {
 
         bh_stop.store(true, Ordering::Relaxed);
         let _ = bh_handle.join();
+    }
+
+    #[test]
+    fn test_balance_zone_elastic_yield_single_gpu_renew_cap_and_partial_wake() {
+        let comfy_a = MockGpuServer::start(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(512)),
+            24564,
+        );
+        let tts_a = MockGpuServer::start(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(512)),
+            24564,
+        );
+        let comfy_b = MockGpuServer::start(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(512)),
+            24564,
+        );
+        let tts_b = MockGpuServer::start(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(512)),
+            24564,
+        );
+        let ctx = Arc::new(build_two_gpu_ctx(
+            "bz",
+            comfy_a.port,
+            tts_a.port,
+            comfy_b.port,
+            tts_b.port,
+        ));
+
+        // 1. No contention: background TTS (450) can freely scale across 2/2 GPUs.
+        let bg1 = exec_gpu_or_cap_command(
+            &ctx,
+            true,
+            GpuCommand::CapAcquire {
+                capability: "tts.zh".to_string(),
+                node_id: "auto".to_string(),
+                on_busy: "failover".to_string(),
+                wait_timeout_sec: 5,
+                priority: 450,
+                ttl_seconds: 120,
+                owner_task: Some("bg-tts-1".to_string()),
+                include_on_demand: true,
+                allow_wake: false,
+            },
+        )
+        .ok()
+        .unwrap();
+        assert_eq!(bg1.code, 0);
+        let bg2 = exec_gpu_or_cap_command(
+            &ctx,
+            true,
+            GpuCommand::CapAcquire {
+                capability: "tts.zh".to_string(),
+                node_id: "auto".to_string(),
+                on_busy: "failover".to_string(),
+                wait_timeout_sec: 5,
+                priority: 450,
+                ttl_seconds: 120,
+                owner_task: Some("bg-tts-2".to_string()),
+                include_on_demand: true,
+                allow_wake: false,
+            },
+        )
+        .ok()
+        .unwrap();
+        assert_eq!(bg2.code, 0);
+        assert_ne!(bg1.body["node_id"], bg2.body["node_id"]);
+
+        // 2. Register foreground comfy ticket; verify bg renew caps TTL <= 30s and sets yield_requested.
+        let fg_ctx = Arc::clone(&ctx);
+        let fg_handle = thread::spawn(move || {
+            exec_gpu_or_cap_command(
+                &fg_ctx,
+                true,
+                GpuCommand::CapAcquire {
+                    capability: "image.realistic_nsfw".to_string(),
+                    node_id: "auto".to_string(),
+                    on_busy: "wait".to_string(),
+                    wait_timeout_sec: 6,
+                    priority: 850,
+                    ttl_seconds: 120,
+                    owner_task: Some("fg-chroma-wait".to_string()),
+                    include_on_demand: true,
+                    allow_wake: false,
+                },
+            )
+            .ok()
+            .unwrap()
+        });
+
+        let mut saw_ticket = false;
+        for _ in 0..40 {
+            let st = exec_gpu_or_cap_command(
+                &ctx,
+                true,
+                GpuCommand::GpuStatus {
+                    node_id: None,
+                    fresh: false,
+                    probe_only: false,
+                },
+            )
+            .ok()
+            .unwrap();
+            if st.body["balance_zone"]["active"] == true {
+                saw_ticket = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(saw_ticket, "expected foreground wait ticket in balance_zone");
+
+        let l1 = &bg1.body["lease"];
+        let ren1 = exec_gpu_or_cap_command(
+            &ctx,
+            true,
+            GpuCommand::CapRenew {
+                node_id: bg1.body["node_id"].as_str().unwrap().to_string(),
+                lease_id: l1["lease_id"].as_str().unwrap().to_string(),
+                generation: l1["generation"].as_i64().unwrap(),
+                nonce: l1["nonce"].as_str().unwrap().to_string(),
+                owner_task: "bg-tts-1".to_string(),
+                ttl_seconds: 240,
+            },
+        )
+        .ok()
+        .unwrap();
+        assert_eq!(ren1.code, 0);
+        assert_eq!(ren1.body["yield_requested"], true);
+        assert_eq!(ren1.body["yield_reason"], "balance_zone_higher_priority_demand");
+        assert!(ren1.body["capped_ttl_seconds"].as_i64().unwrap() <= 30);
+
+        // Release 1 background card; background immediate re-acquire must be blocked by balance_zone_reserved,
+        // while foreground acquires it promptly and background keeps its other card.
+        let l1r = &ren1.body["lease"];
+        let rel1 = exec_gpu_or_cap_command(
+            &ctx,
+            true,
+            GpuCommand::CapRelease {
+                node_id: bg1.body["node_id"].as_str().unwrap().to_string(),
+                lease_id: l1r["lease_id"].as_str().unwrap().to_string(),
+                generation: l1r["generation"].as_i64().unwrap(),
+                nonce: l1r["nonce"].as_str().unwrap().to_string(),
+                owner_task: "bg-tts-1".to_string(),
+                unload_self: false,
+            },
+        )
+        .ok()
+        .unwrap();
+        assert_eq!(rel1.code, 0);
+
+        // Insert an explicit ticket check right before releasing or test directly with an active ticket.
+        upsert_demand_ticket(
+            &ctx.state_root,
+            "explicit-fg-test",
+            Some("image.realistic_nsfw"),
+            "comfy",
+            "fg-explicit",
+            850,
+            "auto",
+            30,
+        );
+        let bg_reacq = exec_gpu_or_cap_command(
+            &ctx,
+            true,
+            GpuCommand::CapAcquire {
+                capability: "tts.zh".to_string(),
+                node_id: "auto".to_string(),
+                on_busy: "reject".to_string(),
+                wait_timeout_sec: 5,
+                priority: 450,
+                ttl_seconds: 120,
+                owner_task: Some("bg-tts-reacq".to_string()),
+                include_on_demand: true,
+                allow_wake: false,
+            },
+        )
+        .ok()
+        .unwrap();
+        assert_eq!(bg_reacq.code, 2);
+        assert_eq!(bg_reacq.body["code"], 409);
+        assert_eq!(bg_reacq.body["error_code"], "balance_zone_reserved");
+        remove_demand_ticket(&ctx.state_root, "explicit-fg-test");
+
+        let fg_res = fg_handle.join().unwrap();
+        assert_eq!(fg_res.code, 0);
+        assert_eq!(fg_res.body["node_id"], bg1.body["node_id"]);
+
+        // Ticket must be cleaned up after foreground acquires!
+        let st_after = exec_gpu_or_cap_command(
+            &ctx,
+            true,
+            GpuCommand::GpuStatus {
+                node_id: None,
+                fresh: false,
+                probe_only: false,
+            },
+        )
+        .ok()
+        .unwrap();
+        assert_eq!(st_after.body["balance_zone"]["active"], false);
+
+        // Clean up fg + bg2.
+        for (doc, owner) in [(&fg_res.body, "fg-chroma-wait"), (&bg2.body, "bg-tts-2")] {
+            let l = &doc["lease"];
+            let _ = exec_gpu_or_cap_command(
+                &ctx,
+                true,
+                GpuCommand::CapRelease {
+                    node_id: doc["node_id"].as_str().unwrap().to_string(),
+                    lease_id: l["lease_id"].as_str().unwrap().to_string(),
+                    generation: l["generation"].as_i64().unwrap(),
+                    nonce: l["nonce"].as_str().unwrap().to_string(),
+                    owner_task: owner.to_string(),
+                    unload_self: false,
+                },
+            );
+        }
+
+        // 3. Expired demand ticket auto-purges and does not block background.
+        let past_doc = json!({
+            "schema": GPU_DEMAND_SCHEMA,
+            "tickets": [{
+                "ticket_id": "expired-ticket",
+                "capability": "image.anime_nsfw",
+                "service_id": "comfy",
+                "owner_task": "dead-caller",
+                "priority": 900,
+                "workload_class": "foreground",
+                "requested_node": "auto",
+                "created_at": "2020-01-01T00:00:00+00:00",
+                "expires_at": "2020-01-01T00:00:30+00:00"
+            }]
+        });
+        write_atomic_json_0600(&gpu_demand_path(&ctx.state_root), &past_doc).unwrap();
+        let bg_after_exp = exec_gpu_or_cap_command(
+            &ctx,
+            true,
+            GpuCommand::CapAcquire {
+                capability: "tts.zh".to_string(),
+                node_id: "auto".to_string(),
+                on_busy: "failover".to_string(),
+                wait_timeout_sec: 5,
+                priority: 450,
+                ttl_seconds: 60,
+                owner_task: Some("bg-after-expired".to_string()),
+                include_on_demand: true,
+                allow_wake: false,
+            },
+        )
+        .ok()
+        .unwrap();
+        assert_eq!(bg_after_exp.code, 0);
+        let le = &bg_after_exp.body["lease"];
+        let _ = exec_gpu_or_cap_command(
+            &ctx,
+            true,
+            GpuCommand::CapRelease {
+                node_id: bg_after_exp.body["node_id"].as_str().unwrap().to_string(),
+                lease_id: le["lease_id"].as_str().unwrap().to_string(),
+                generation: le["generation"].as_i64().unwrap(),
+                nonce: le["nonce"].as_str().unwrap().to_string(),
+                owner_task: "bg-after-expired".to_string(),
+                unload_self: false,
+            },
+        );
+
+        // 4. Single online GPU anti-starvation + rule A unit check.
+        let blocked_single = evaluate_balance_zone_admission(
+            &["gpu-primary".to_string()],
+            &HashMap::new(),
+            &HashSet::new(),
+            &[json!({"ticket_id": "t1", "service_id": "comfy", "priority": 850})],
+            "tts",
+            450,
+            None,
+        );
+        assert!(blocked_single.is_some());
+        assert_eq!(blocked_single.unwrap().0, "background_yield_to_higher_priority");
+
+        // 5. Equal-priority multi-GPU minimum lane guarantee (Rule B).
+        let mut held_eq = HashMap::new();
+        held_eq.insert("tts".to_string(), 1usize);
+        let mut busy_eq = HashSet::new();
+        busy_eq.insert("gpu-primary".to_string());
+        let blocked_eq = evaluate_balance_zone_admission(
+            &["gpu-primary".to_string(), "gpu-secondary".to_string()],
+            &held_eq,
+            &busy_eq,
+            &[json!({"ticket_id": "t2", "service_id": "comfy", "priority": 800})],
+            "tts",
+            800,
+            None,
+        );
+        assert!(blocked_eq.is_some());
+        assert_eq!(blocked_eq.unwrap().0, "multi_gpu_min_lane_reserved");
+
+        // 6. Partial busy + sleeping wakeable sibling triggers non-blocking UDP WoL packet.
+        let wol_rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let wol_port = wol_rx.local_addr().unwrap().port();
+        wol_rx.set_read_timeout(Some(Duration::from_millis(800))).unwrap();
+        let ctx_wol = build_two_gpu_ctx("bz-wol", comfy_a.port, tts_a.port, 0, 0);
+        fs::write(
+            ctx_wol.home.join(".config/opl-flow/fleet/routes.json"),
+            serde_json::to_vec(&json!({
+                "schema": "codex_fleet_routes.v1",
+                "routes": {
+                    "ctrl-local": {"local": true},
+                    "gpu-primary": {"lan_host": "127.0.0.1"},
+                    "gpu-secondary": {
+                        "lan_host": "127.0.0.1",
+                        "power_control": {
+                            "kind": "wol",
+                            "mac": "AA:BB:CC:DD:EE:FF",
+                            "broadcast": "127.0.0.1",
+                            "port": wol_port
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        enforce_mode_0600(&ctx_wol.home.join(".config/opl-flow/fleet/routes.json"));
+        let busy_a = exec_gpu_or_cap_command(
+            &ctx_wol,
+            true,
+            GpuCommand::CapAcquire {
+                capability: "tts.zh".to_string(),
+                node_id: "gpu-primary".to_string(),
+                on_busy: "reject".to_string(),
+                wait_timeout_sec: 5,
+                priority: 450,
+                ttl_seconds: 60,
+                owner_task: Some("hold-primary".to_string()),
+                include_on_demand: true,
+                allow_wake: false,
+            },
+        )
+        .ok()
+        .unwrap();
+        assert_eq!(busy_a.code, 0);
+        let wait_wol = exec_gpu_or_cap_command(
+            &ctx_wol,
+            true,
+            GpuCommand::CapAcquire {
+                capability: "image.realistic_nsfw".to_string(),
+                node_id: "auto".to_string(),
+                on_busy: "wait".to_string(),
+                wait_timeout_sec: 1,
+                priority: 850,
+                ttl_seconds: 60,
+                owner_task: Some("fg-triggers-wol".to_string()),
+                include_on_demand: true,
+                allow_wake: true,
+            },
+        )
+        .ok()
+        .unwrap();
+        assert_eq!(wait_wol.code, 2);
+        let mut pkt_buf = [0u8; 128];
+        let (nbytes, _) = wol_rx.recv_from(&mut pkt_buf).expect("expected UDP WoL magic packet");
+        assert_eq!(nbytes, 102);
+        assert_eq!(&pkt_buf[0..6], &[0xff; 6]);
+        assert_eq!(&pkt_buf[6..12], &[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]);
     }
 }

@@ -63,6 +63,18 @@ opl-fleet gpu evict   --node <id> [--exclude <service_id>] [--force-idle-only]
 - `wait`（配合 `--wait-timeout`，默认有界 `<=60s`）：礼貌等待当前短任务完成，严禁无限挂起。
 - `reject`：立即返回结构化 `409` / JSON 繁忙结果，携带当前占用者 `holder` 与预计剩余租约 `ttl_remaining_sec`。
 
+#### 动态平衡区与弹性退让保底（Demand Tickets & Elastic Yield）
+
+无人竞争时，后台批处理任务（如 `priority < 500` 的 AutoCast TTS）可以弹性吃满 `N/N` 全卡；一旦出现跨服务需求竞争，仲裁器通过 `<state_root>/controller/gpu_demand.json`（`opl_fleet_gpu_demand.v1`，在 `leases.lock` 内原子读写并自动清理过期票据）建立**动态平衡区**，确保“快慢弹性可调，绝不堵塞饿死”：
+
+1. **需求票据登记**：`--on-busy wait` 首次遇满载时登记自身票据（退出/拿卡/超时立即释放）；高优先级前台请求（`priority >= 500`）在 `--on-busy reject|failover` 因低优先级后台租约全占被拒时，自动写入 `25s` 短 TTL 的 `yield-hint:{service_id}` 票据。
+2. **双规则弹性准入门控**（`acquire` 选卡前与 `leases.lock` 写锁内双重校验，防止并发 TOCTOU）：
+   - **规则 A（后台弹性退让）**：后台任务（`priority < 500`）遇等待中的更高优先级跨服务票据（数量 `H`）且空闲在线卡 `<= H` 时，返回 `409` / `error_code: "balance_zone_reserved"`，将释放出的通道优先让给前台交互请求（后台已持有的其他卡继续运行不中断）。
+   - **规则 B（多卡最小保底）**：已持有 `>= 1` 张在线卡的服务在有 `0` 卡饥饿的更高/同优先级服务等待时，不得抢占最后 `starved` 条空闲通道。
+3. **续租协作退让（绝不中断运行中推理）**：后台租约调用 `cap renew` / `gpu renew` 且存在更高优先级跨服务等待票据时，仍返回 `ok: true` 保障当前切片完成，但 TTL 自动封顶 `<= 30s` 并附带 `yield_requested: true`、`yield_reason: "balance_zone_higher_priority_demand"`、`capped_ttl_seconds`。
+4. **并发唤醒（`allow_wake` 修复）**：部分卡繁忙且另有休眠可唤醒节点时，不再因 `busy_holders` 非空而跳过唤醒——`--on-busy wait` 会立即非阻塞广播 UDP WoL 魔术包，同时轮询忙卡退让与休眠卡上线，谁先就绪谁先接单。
+5. **可观测性**：`gpu status` / `cap status` 输出 `waiting_demand` 与 `balance_zone: {active, reserved_lanes, waiting_services}`。
+
 #### 原语 2 · 批处理/弹性突发计算作业（类似 `docker run --rm` 跑完即毁）
 
 ```text
