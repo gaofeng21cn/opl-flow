@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { validateAndNormalizeSessionName } from "../../../lib/session-name.mjs";
 import { threadIdPattern } from "../../../lib/thread-ownership.mjs";
+import { readThreadResult, DEFAULT_RESULT_LIMIT, MAX_RESULT_LIMIT } from "../../../lib/thread-result.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DAEMON_SCRIPT = path.join(__dirname, "bridge-daemon.mjs");
@@ -46,6 +47,7 @@ const ALLOWED_FLAGS = {
   inbox: new Set(["limit", "no-ack"]),
   status: new Set([]),
   history: new Set(["limit"]),
+  result: new Set(["turn-id", "offset", "limit"]),
   stop: new Set([]),
   archive: new Set(["op-id"]),
   unarchive: new Set(["op-id"]),
@@ -60,22 +62,36 @@ function parseBoolValue(flag, raw) {
   throw new Error(`Invalid boolean value for --${flag}: "${raw}" (expected true or false)`);
 }
 
-function parseIntFlag(flag, raw, min = 0, max = Number.MAX_SAFE_INTEGER) {
+function parseIntFlag(flag, raw, min = 0, max = Number.MAX_SAFE_INTEGER, details = null) {
   if (raw === undefined) return undefined;
+  const fail = (msg) => (details ? Object.assign(new Error(msg), { details }) : new Error(msg));
   if (!/^-?\d+$/.test(String(raw))) {
-    throw new Error(`Invalid integer for --${flag}: "${raw}"`);
+    throw fail(`Invalid integer for --${flag}: "${raw}"`);
   }
   const n = Number(raw);
   if (!Number.isSafeInteger(n) || n < min || n > max) {
-    throw new Error(`Out-of-range integer for --${flag}: ${raw} (expected ${min}..${max})`);
+    throw fail(`Out-of-range integer for --${flag}: ${raw} (expected ${min}..${max})`);
   }
   return n;
 }
+
+const RESULT_FLAG_ERROR_CODES = {
+  "turn-id": "INVALID_TURN_ID",
+  offset: "INVALID_OFFSET",
+  limit: "INVALID_LIMIT",
+};
 
 function parseArgs(argv) {
   const positional = [];
   const flags = {};
   let stopFlags = false;
+  const isResultCmd = argv[0] === "result";
+  const resultOptionErr = (key, msg) => {
+    const code = isResultCmd ? RESULT_FLAG_ERROR_CODES[key] : null;
+    if (!code) return new Error(msg);
+    const threadId = positional[1];
+    return Object.assign(new Error(msg), { details: { code, ...(threadId ? { threadId } : {}) } });
+  };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (!stopFlags && a === "--") {
@@ -93,11 +109,14 @@ function parseArgs(argv) {
         flags[key] = true;
       } else {
         if (i + 1 >= argv.length) {
-          throw new Error(`Option --${key} requires a value`);
+          throw resultOptionErr(key, `Option --${key} requires a value`);
         }
         const nextVal = argv[i + 1];
         if (nextVal.startsWith("--")) {
-          throw new Error(`Option --${key} requires a value (got option "${nextVal}"; use --${key}=... for literal values starting with --)`);
+          throw resultOptionErr(
+            key,
+            `Option --${key} requires a value (got option "${nextVal}"; use --${key}=... for literal values starting with --)`
+          );
         }
         flags[key] = argv[++i];
       }
@@ -460,6 +479,8 @@ Commands:
   inbox ack <batchId>                     Explicitly acknowledge a leased inbox/wait batch
   status [threadId]                       Snapshot active thread(s) without blocking
   history <threadId> [--limit N]          Read compact recent turns from Codex thread
+  result <threadId> [--turn-id ID] [--offset N] [--limit N]
+                                          Read untruncated completed final answer offline from local thread log
   stop                                    Stop local bridge daemon
 
   --service-tier ID persists for subsequent turns (default selects standard speed).
@@ -533,6 +554,31 @@ async function main() {
   }
   if (cmd === "history" && !positional[1]) {
     throw new Error("history requires <threadId>");
+  }
+  if (cmd === "result") {
+    if (positional.length !== 2) {
+      throw Object.assign(
+        new Error(positional.length < 2 ? "result requires <threadId>" : `Unexpected extra arguments for result: ${positional.slice(2).join(" ")}`),
+        { details: { code: "INVALID_THREAD_ID" } }
+      );
+    }
+    const resultOffset =
+      flags.offset !== undefined
+        ? parseIntFlag("offset", flags.offset, 0, Number.MAX_SAFE_INTEGER, { code: "INVALID_OFFSET", threadId: positional[1] })
+        : 0;
+    const resultLimit =
+      flags.limit !== undefined
+        ? parseIntFlag("limit", flags.limit, 1, MAX_RESULT_LIMIT, { code: "INVALID_LIMIT", threadId: positional[1] })
+        : DEFAULT_RESULT_LIMIT;
+    const res = await readThreadResult({
+      stateDir: STATE_DIR,
+      threadId: positional[1],
+      turnId: flags["turn-id"],
+      offset: resultOffset,
+      limit: resultLimit,
+    });
+    await writeStdoutComplete(JSON.stringify(res) + "\n");
+    return;
   }
   if (cmd === "respond") {
     if (!positional[1]) throw new Error("respond requires <reqId>");
