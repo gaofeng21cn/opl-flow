@@ -119,26 +119,41 @@ pub struct FileFlock {
 }
 
 impl FileFlock {
+    pub fn try_acquire_exclusive(lock_path: &Path) -> Result<Option<Self>, String> {
+        if let Some(parent) = lock_path.parent() {
+            if !parent.is_dir() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create lock directory {}: {e}", parent.display()))?;
+            }
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(lock_path)
+            .map_err(|e| format!("failed to open lock file {}: {e}", lock_path.display()))?;
+        enforce_mode_0600(lock_path);
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            Ok(Some(Self { file }))
+        } else {
+            Ok(None)
+        }
+    }
+
     pub fn acquire_exclusive(lock_path: &Path, timeout: Duration) -> Result<Self, String> {
         if let Some(parent) = lock_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to create lock directory {}: {e}", parent.display()))?;
+            if !parent.is_dir() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create lock directory {}: {e}", parent.display()))?;
+            }
         }
         let deadline = Instant::now() + timeout;
         loop {
-            let file = OpenOptions::new()
-                .create(true)
-                .read(true)
-                .write(true)
-                .mode(0o600)
-                .open(lock_path)
-                .map_err(|e| format!("failed to open lock file {}: {e}", lock_path.display()))?;
-            enforce_mode_0600(lock_path);
-            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-            if rc == 0 {
-                return Ok(Self { file });
+            if let Some(flock) = Self::try_acquire_exclusive(lock_path)? {
+                return Ok(flock);
             }
-            drop(file);
             if Instant::now() >= deadline {
                 return Err(format!("Timed out acquiring lock {}", lock_path.display()));
             }

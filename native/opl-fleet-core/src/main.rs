@@ -315,7 +315,7 @@ fn random_hex_16() -> Result<String, String> {
     Ok(out)
 }
 
-fn system_hostname_short() -> Result<String, String> {
+pub(crate) fn system_hostname_short() -> Result<String, String> {
     let mut buf = [0u8; 256];
     let rc = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
     if rc != 0 {
@@ -325,6 +325,83 @@ fn system_hostname_short() -> Result<String, String> {
     let host = String::from_utf8_lossy(&buf[..nul_pos]);
     let short = host.split('.').next().unwrap_or("");
     normalize_node_id(short)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn last_os_errno() -> i32 {
+    unsafe { *libc::__error() }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn last_os_errno() -> i32 {
+    unsafe { *libc::__errno_location() }
+}
+
+pub(crate) fn is_local_pid_dead(pid: i64) -> bool {
+    if pid <= 1 || pid > i32::MAX as i64 {
+        return false;
+    }
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if rc == 0 {
+        return false;
+    }
+    rc == -1 && last_os_errno() == libc::ESRCH
+}
+
+pub(crate) fn resolve_explicit_owner_pid(cli_pid: Option<i64>) -> Option<i64> {
+    if let Some(v) = cli_pid {
+        if v > 1 && v <= i32::MAX as i64 {
+            return Some(v);
+        }
+        return None;
+    }
+    if let Ok(raw) = env::var("OPL_FLEET_OWNER_PID") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            if let Ok(v) = trimmed.parse::<i64>() {
+                if v > 1 && v <= i32::MAX as i64 {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn owner_host_matches_controller(owner_host: &str, controller_id: &str) -> bool {
+    let oh = owner_host.trim();
+    if oh.is_empty() {
+        return false;
+    }
+    if oh.eq_ignore_ascii_case(controller_id) {
+        return true;
+    }
+    if let Ok(norm) = normalize_node_id(oh) {
+        if norm == controller_id {
+            return true;
+        }
+    }
+    if let Ok(sys_h) = system_hostname_short() {
+        if !sys_h.is_empty()
+            && (oh.eq_ignore_ascii_case(&sys_h)
+                || normalize_node_id(oh).ok().as_deref() == Some(sys_h.as_str()))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn lease_has_dead_local_owner_pid(rec: &Map<String, Value>, controller_id: &str) -> bool {
+    let owner_host = match rec.get("owner_host").and_then(|v| v.as_str()) {
+        Some(h) if !h.trim().is_empty() => h,
+        _ => return false,
+    };
+    let owner_pid = match rec.get("owner_pid").and_then(|v| v.as_i64()) {
+        Some(p) if p > 1 => p,
+        _ => return false,
+    };
+    owner_host_matches_controller(owner_host, controller_id) && is_local_pid_dead(owner_pid)
 }
 
 fn read_json_object(path: &Path) -> Result<Map<String, Value>, DispatchOutcome> {
@@ -538,6 +615,8 @@ struct LeaseStoreData {
     generation: i64,
     records: Vec<Map<String, Value>>,
     audit: Vec<Value>,
+    pending_audit: Vec<Value>,
+    loaded_from_db: bool,
 }
 
 fn ensure_lease_defaults(rec: &mut Map<String, Value>) {
@@ -620,6 +699,8 @@ fn load_lease_store(state_root: &Path) -> Result<LeaseStoreData, DispatchOutcome
             generation: 0,
             records: Vec::new(),
             audit: Vec::new(),
+            pending_audit: Vec::new(),
+            loaded_from_db: false,
         });
     }
 
@@ -644,6 +725,8 @@ fn load_lease_store(state_root: &Path) -> Result<LeaseStoreData, DispatchOutcome
                 generation: 0,
                 records: Vec::new(),
                 audit: Vec::new(),
+                pending_audit: Vec::new(),
+                loaded_from_db: false,
             });
         }
         (
@@ -708,6 +791,8 @@ fn load_lease_store(state_root: &Path) -> Result<LeaseStoreData, DispatchOutcome
         generation,
         records,
         audit,
+        pending_audit: Vec::new(),
+        loaded_from_db: true,
     })
 }
 
@@ -841,19 +926,31 @@ fn save_lease_store(state_root: &Path, store: &mut LeaseStoreData) -> Result<(),
         ins.step_row().map_err(DispatchOutcome::FleetErr)?;
     }
 
-    conn.exec_batch("DELETE FROM lease_audit")
+    let to_insert: Vec<Value> = if !store.pending_audit.is_empty() {
+        std::mem::take(&mut store.pending_audit)
+    } else if !store.loaded_from_db && !store.audit.is_empty() {
+        store.audit.clone()
+    } else {
+        Vec::new()
+    };
+    if !to_insert.is_empty() {
+        for event in &to_insert {
+            let ev_json = serde_json::to_string(event)
+                .map_err(|e| DispatchOutcome::FleetErr(format!("serialize audit failed: {e}")))?;
+            let ins = conn
+                .prepare("INSERT INTO lease_audit(record_json) VALUES (?)")
+                .map_err(DispatchOutcome::FleetErr)?;
+            ins.bind_str(1, &ev_json).map_err(DispatchOutcome::FleetErr)?;
+            ins.step_row().map_err(DispatchOutcome::FleetErr)?;
+        }
+        conn.exec_batch(
+            "DELETE FROM lease_audit WHERE seq NOT IN (SELECT seq FROM lease_audit ORDER BY seq DESC LIMIT 200)",
+        )
         .map_err(DispatchOutcome::FleetErr)?;
-    for event in &store.audit {
-        let ev_json = serde_json::to_string(event)
-            .map_err(|e| DispatchOutcome::FleetErr(format!("serialize audit failed: {e}")))?;
-        let ins = conn
-            .prepare("INSERT INTO lease_audit(record_json) VALUES (?)")
-            .map_err(DispatchOutcome::FleetErr)?;
-        ins.bind_str(1, &ev_json).map_err(DispatchOutcome::FleetErr)?;
-        ins.step_row().map_err(DispatchOutcome::FleetErr)?;
     }
 
     conn.commit().map_err(DispatchOutcome::FleetErr)?;
+    store.loaded_from_db = true;
     Ok(())
 }
 
@@ -885,17 +982,23 @@ fn public_lease(rec: &Map<String, Value>, now_micros: i64) -> Result<Value, Stri
 
 fn append_audit(store: &mut LeaseStoreData, event: &str, rec: &Map<String, Value>, now_micros: i64, reason: &str) {
     let truncated_reason: String = reason.chars().take(120).collect();
-    store.audit.push(json!({
+    let entry = json!({
         "at": format_utc_micros(now_micros, true),
         "event": event,
         "generation": rec.get("generation").cloned().unwrap_or(json!(0)),
         "lease_id": rec.get("lease_id").cloned().unwrap_or(json!("")),
         "node_id": rec.get("node_id").cloned().unwrap_or(json!("")),
         "reason": truncated_reason,
-    }));
+    });
+    store.audit.push(entry.clone());
     if store.audit.len() > 200 {
         let drop_count = store.audit.len() - 200;
         store.audit.drain(0..drop_count);
+    }
+    store.pending_audit.push(entry);
+    if store.pending_audit.len() > 200 {
+        let drop_count = store.pending_audit.len() - 200;
+        store.pending_audit.drain(0..drop_count);
     }
 }
 
@@ -1132,7 +1235,7 @@ fn exec_lease_reap(
     let mut store = load_lease_store(state_root)?;
 
     let mut retained = Vec::with_capacity(store.records.len());
-    let mut reaped = Vec::new();
+    let mut reaped: Vec<(Map<String, Value>, &'static str)> = Vec::new();
     for rec in store.records.drain(..) {
         let matches_target = match target_node {
             Some(ref t) => rec.get("node_id").and_then(|v| v.as_str()) == Some(t.as_str()),
@@ -1145,7 +1248,11 @@ fn exec_lease_reap(
                 .ok_or_else(|| DispatchOutcome::FleetErr("lease expires_at missing".to_string()))?;
             let exp_micros = parse_utc_micros(exp_str).map_err(DispatchOutcome::FleetErr)?;
             if exp_micros <= observed {
-                reaped.push(rec);
+                reaped.push((rec, "ttl-expired"));
+                continue;
+            }
+            if lease_has_dead_local_owner_pid(&rec, controller) {
+                reaped.push((rec, "owner-pid-dead"));
                 continue;
             }
         }
@@ -1153,8 +1260,8 @@ fn exec_lease_reap(
     }
     store.records = retained;
 
-    for r in &reaped {
-        append_audit(&mut store, "reap", r, observed, "ttl-expired");
+    for (r, reason) in &reaped {
+        append_audit(&mut store, "reap", r, observed, reason);
     }
     if !reaped.is_empty() {
         store.generation += 1;
@@ -1162,7 +1269,7 @@ fn exec_lease_reap(
     }
 
     let mut pub_reaped = Vec::with_capacity(reaped.len());
-    for r in &reaped {
+    for (r, _) in &reaped {
         pub_reaped.push(public_lease(r, observed).map_err(DispatchOutcome::FleetErr)?);
     }
     Ok(json!({
@@ -2150,6 +2257,8 @@ mod tests {
             generation: 1,
             records: vec![rec_obj.clone()],
             audit: vec![],
+            pending_audit: vec![],
+            loaded_from_db: false,
         };
         append_audit(
             &mut store,
@@ -2368,6 +2477,63 @@ mod tests {
         let drain_res = exec_workload_drain(&addr.to_string(), 1000, false).unwrap();
         assert_eq!(drain_res["ok"], json!(true));
         let _ = srv.join();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_incremental_lease_audit_cap_200_and_dead_owner_pid_reap() {
+        let root = temp_state_dir("p5_inc_audit_pid");
+        let now_us = parse_utc_micros("2026-12-30T00:01:00+00:00").unwrap();
+        let lid = "66666666-2222-4333-8444-555555555555";
+        seed_single_lease(&root, "fictional-node", lid, "ffffffffffffffffffffffffffffffff", "interruptible", "2026-12-30T00:30:00+00:00");
+
+        let mut st = load_lease_store(&root).ok().unwrap();
+        let sample_rec = st.records[0].clone();
+        for idx in 0..245 {
+            append_audit(&mut st, "renew", &sample_rec, now_us + idx * 1000, &format!("inc-{idx}"));
+            if idx % 50 == 49 {
+                save_lease_store(&root, &mut st).ok().unwrap();
+            }
+        }
+        save_lease_store(&root, &mut st).ok().unwrap();
+        let reloaded = load_lease_store(&root).ok().unwrap();
+        assert_eq!(reloaded.audit.len(), 200);
+        assert_eq!(reloaded.audit.last().unwrap()["reason"], json!("inc-244"));
+        assert_eq!(reloaded.audit.first().unwrap()["reason"], json!("inc-45"));
+
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let dead_pid = child.id() as i64;
+        let _ = child.wait();
+        assert!(is_local_pid_dead(dead_pid));
+        assert!(!is_local_pid_dead(std::process::id() as i64));
+        assert!(!is_local_pid_dead(1));
+        assert!(!is_local_pid_dead(0));
+
+        let mut st2 = load_lease_store(&root).ok().unwrap();
+        st2.records[0].insert("owner_pid".to_string(), json!(dead_pid));
+        st2.records[0].insert("owner_host".to_string(), json!("remote-peer-host"));
+        save_lease_store(&root, &mut st2).ok().unwrap();
+        let no_reap = exec_lease_reap(&root, "ctrl-local", None, Some(now_us)).ok().unwrap();
+        assert_eq!(no_reap["reaped"].as_array().unwrap().len(), 0);
+
+        let mut st3 = load_lease_store(&root).ok().unwrap();
+        st3.records[0].insert("owner_pid".to_string(), json!(std::process::id() as i64));
+        st3.records[0].insert("owner_host".to_string(), json!("ctrl-local"));
+        save_lease_store(&root, &mut st3).ok().unwrap();
+        let alive_reap = exec_lease_reap(&root, "ctrl-local", None, Some(now_us)).ok().unwrap();
+        assert_eq!(alive_reap["reaped"].as_array().unwrap().len(), 0);
+
+        let mut st4 = load_lease_store(&root).ok().unwrap();
+        let gen_before = st4.generation;
+        st4.records[0].insert("owner_pid".to_string(), json!(dead_pid));
+        st4.records[0].insert("owner_host".to_string(), json!("ctrl-local"));
+        save_lease_store(&root, &mut st4).ok().unwrap();
+        let dead_reap = exec_lease_reap(&root, "ctrl-local", None, Some(now_us)).ok().unwrap();
+        assert_eq!(dead_reap["reaped"].as_array().unwrap().len(), 1);
+        assert_eq!(dead_reap["generation"], json!(gen_before + 1));
+        let post = load_lease_store(&root).ok().unwrap();
+        assert!(post.records.is_empty());
+        assert_eq!(post.audit.last().unwrap()["reason"], json!("owner-pid-dead"));
         let _ = fs::remove_dir_all(&root);
     }
 }

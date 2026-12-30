@@ -585,7 +585,111 @@ class FleetGpuOrchestrationTests(unittest.TestCase):
                 s.shutdown()
                 s.server_close()
 
-    def test_python_gpu_orchestration_matrix(self) -> None:
+    def _seed_demand_ticket_via_core(
+        self,
+        env: dict[str, str],
+        state_root: Path,
+        *,
+        ticket_id: str,
+        capability: str,
+        service_id: str,
+        owner_task: str,
+        priority: int,
+        requested_node: str = "auto",
+        ttl_seconds: int = 45,
+    ) -> None:
+        import datetime as dt
+
+        ctrl_dir = state_root / "controller"
+        ctrl_dir.mkdir(parents=True, exist_ok=True)
+        demand_path = ctrl_dir / "gpu_demand.json"
+        existing: list[dict[str, Any]] = []
+        if demand_path.is_file():
+            raw_doc = json.loads(demand_path.read_text(encoding="utf-8"))
+            existing = [
+                t
+                for t in (raw_doc.get("tickets") or [])
+                if isinstance(t, dict) and t.get("ticket_id") not in {ticket_id, "__core_sync_sentinel__"}
+            ]
+        now = dt.datetime.now(dt.timezone.utc)
+        exp = now + dt.timedelta(seconds=max(5, min(210, ttl_seconds)))
+        existing.append(
+            {
+                "ticket_id": ticket_id,
+                "capability": capability,
+                "service_id": service_id,
+                "owner_task": owner_task,
+                "priority": priority,
+                "workload_class": "background" if priority < 500 else "foreground",
+                "requested_node": requested_node,
+                "created_at": now.isoformat(),
+                "expires_at": exp.isoformat(),
+            }
+        )
+        existing.append(
+            {
+                "ticket_id": "__core_sync_sentinel__",
+                "capability": capability,
+                "service_id": service_id,
+                "owner_task": "sentinel",
+                "priority": 100,
+                "workload_class": "background",
+                "requested_node": "auto",
+                "created_at": "2020-01-01T00:00:00+00:00",
+                "expires_at": "2020-01-01T00:00:01+00:00",
+            }
+        )
+        demand_path.write_text(
+            json.dumps({"schema": "opl_fleet_gpu_demand.v1", "tickets": existing}),
+            encoding="utf-8",
+        )
+        sync_cp = self._run_cli(env, "gpu", "demand")
+        self.assertEqual(sync_cp.returncode, 0, sync_cp.stderr)
+
+    def _remove_demand_ticket_via_core(self, env: dict[str, str], state_root: Path, ticket_id: str) -> None:
+        demand_path = state_root / "controller" / "gpu_demand.json"
+        if not demand_path.is_file():
+            return
+        raw_doc = json.loads(demand_path.read_text(encoding="utf-8"))
+        remaining = [
+            t
+            for t in (raw_doc.get("tickets") or [])
+            if isinstance(t, dict) and t.get("ticket_id") not in {ticket_id, "__core_sync_sentinel__"}
+        ]
+        remaining.append(
+            {
+                "ticket_id": "__core_sync_sentinel__",
+                "capability": "tts.zh",
+                "service_id": "tts",
+                "owner_task": "sentinel",
+                "priority": 100,
+                "workload_class": "background",
+                "requested_node": "auto",
+                "created_at": "2020-01-01T00:00:00+00:00",
+                "expires_at": "2020-01-01T00:00:01+00:00",
+            }
+        )
+        demand_path.write_text(
+            json.dumps({"schema": "opl_fleet_gpu_demand.v1", "tickets": remaining}),
+            encoding="utf-8",
+        )
+        sync_cp = self._run_cli(env, "gpu", "demand")
+        self.assertEqual(sync_cp.returncode, 0, sync_cp.stderr)
+
+    def test_missing_native_binary_returns_structured_build_hint(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env = _build_fixture(Path(td), (0, 0, 0), (0, 0, 0), disable_native=True)
+            env["OPL_FLEET_CORE_BIN"] = str(Path(td) / "missing-opl-fleet-core")
+            cp = self._run_cli(env, "gpu", "status")
+            self.assertEqual(cp.returncode, 1)
+            doc = json.loads(cp.stdout)
+            self.assertFalse(doc["ok"])
+            self.assertEqual(doc["error_code"], "native_binary_missing")
+            self.assertIn("cargo build --release", doc["build_hint"])
+            self.assertIn("cargo build --release", doc["message"])
+
+    @unittest.skipUnless(NATIVE_BIN.is_file() and os.access(NATIVE_BIN, os.X_OK), "native opl-fleet-core binary not built")
+    def test_python_facade_gpu_orchestration_matrix(self) -> None:
         self._exercise_full_gpu_matrix(disable_native=True)
 
     @unittest.skipUnless(NATIVE_BIN.is_file() and os.access(NATIVE_BIN, os.X_OK), "native opl-fleet-core binary not built")
@@ -744,11 +848,8 @@ class FleetGpuOrchestrationTests(unittest.TestCase):
                     "--owner-task",
                     "fg-wait-1",
                 )
-                if str(REPO_ROOT / "scripts") not in sys.path:
-                    sys.path.insert(0, str(REPO_ROOT / "scripts"))
-                from fleet import fleet_gpu as fg
-
-                fg._upsert_demand_ticket(
+                self._seed_demand_ticket_via_core(
+                    env,
                     state_root,
                     ticket_id="explicit-fg-py",
                     capability="image.anime_nsfw",
@@ -765,7 +866,7 @@ class FleetGpuOrchestrationTests(unittest.TestCase):
                 reacq_doc = json.loads(reacq_cp.stdout)
                 self.assertEqual(reacq_doc["code"], 409)
                 self.assertEqual(reacq_doc["error_code"], "balance_zone_reserved")
-                fg._remove_demand_ticket(state_root, "explicit-fg-py")
+                self._remove_demand_ticket_via_core(env, state_root, "explicit-fg-py")
 
                 # Expired demand ticket auto-purges and does not block.
                 (state_root / "controller" / "gpu_demand.json").write_text(
@@ -857,7 +958,8 @@ class FleetGpuOrchestrationTests(unittest.TestCase):
                 s.shutdown()
                 s.server_close()
 
-    def test_python_balance_zone_and_partial_wake(self) -> None:
+    @unittest.skipUnless(NATIVE_BIN.is_file() and os.access(NATIVE_BIN, os.X_OK), "native opl-fleet-core binary not built")
+    def test_python_facade_balance_zone_and_partial_wake(self) -> None:
         self._exercise_balance_zone(disable_native=True)
 
     @unittest.skipUnless(NATIVE_BIN.is_file() and os.access(NATIVE_BIN, os.X_OK), "native opl-fleet-core binary not built")
@@ -879,10 +981,6 @@ class FleetGpuOrchestrationTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as td:
                 env = _build_fixture(Path(td), (p_ca, p_ta, p_ia), (p_cb, p_tb, p_ib), disable_native=disable_native)
                 state_root = Path(env["OPL_FLEET_STATE_ROOT"])
-                if str(REPO_ROOT / "scripts") not in sys.path:
-                    sys.path.insert(0, str(REPO_ROOT / "scripts"))
-                from fleet import fleet_gpu as fg
-
                 # 1. Background TTS holds 2/2 online GPUs; cross-service demand triggers scale_down_to_one -> gpu-secondary.
                 bg1 = json.loads(
                     self._run_cli(env, "cap", "acquire", "tts.zh", "--priority", "450", "--owner-task", "p4-bg-1").stdout
@@ -893,7 +991,8 @@ class FleetGpuOrchestrationTests(unittest.TestCase):
                 self.assertEqual(bg1["node_id"], "gpu-primary")
                 self.assertEqual(bg2["node_id"], "gpu-secondary")
 
-                fg._upsert_demand_ticket(
+                self._seed_demand_ticket_via_core(
+                    env,
                     state_root,
                     ticket_id="p4-wait-comfy",
                     capability="image.anime_nsfw",
@@ -975,7 +1074,7 @@ class FleetGpuOrchestrationTests(unittest.TestCase):
                 self.assertFalse(dem_after["yield_requested"])
                 self.assertIsNone(dem_after["yield_mode"])
 
-                fg._remove_demand_ticket(state_root, "p4-wait-comfy")
+                self._remove_demand_ticket_via_core(env, state_root, "p4-wait-comfy")
                 l1 = bg1["lease"]
                 self._run_cli(
                     env,
@@ -997,15 +1096,14 @@ class FleetGpuOrchestrationTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as td_sole:
                 env_sole = _build_fixture(Path(td_sole), (p_ca, p_ta, p_ia), (0, 0, 0), disable_native=disable_native)
                 sr_sole = Path(env_sole["OPL_FLEET_STATE_ROOT"])
-                from fleet import fleet_gpu as fg
-
                 bg_sole = json.loads(
                     self._run_cli(
                         env_sole, "cap", "acquire", "tts.zh", "--priority", "450", "--owner-task", "p4-sole-bg"
                     ).stdout
                 )
                 self.assertEqual(bg_sole["node_id"], "gpu-primary")
-                fg._upsert_demand_ticket(
+                self._seed_demand_ticket_via_core(
+                    env_sole,
                     sr_sole,
                     ticket_id="p4-sole-fg",
                     capability="image.realistic_nsfw",
@@ -1027,7 +1125,8 @@ class FleetGpuOrchestrationTests(unittest.TestCase):
                 s.shutdown()
                 s.server_close()
 
-    def test_python_p4_1_elastic_directives(self) -> None:
+    @unittest.skipUnless(NATIVE_BIN.is_file() and os.access(NATIVE_BIN, os.X_OK), "native opl-fleet-core binary not built")
+    def test_python_facade_p4_1_elastic_directives(self) -> None:
         self._exercise_p4_1_elastic_directives(disable_native=True)
 
     @unittest.skipUnless(NATIVE_BIN.is_file() and os.access(NATIVE_BIN, os.X_OK), "native opl-fleet-core binary not built")

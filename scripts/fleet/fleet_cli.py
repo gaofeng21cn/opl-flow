@@ -601,6 +601,8 @@ def fleet_lease_acquire(args: argparse.Namespace) -> int:
         slot_kwargs["exclusive_node"] = args.exclusive_node
     if getattr(args, "exclusive_tags", None) is not None:
         slot_kwargs["exclusive_tags"] = args.exclusive_tags
+    if getattr(args, "owner_pid", None) is not None:
+        slot_kwargs["owner_pid"] = args.owner_pid
     lease = acquire_lease_record(
         node_id=args.node_id,
         owner_task=args.owner_task,
@@ -1247,6 +1249,7 @@ def _cmd_lease_verify(
 def _cmd_lease_acquire(
     ctx: typer.Context, node_id: str, owner_task: ReqStr, workload_class: Annotated[WorkloadChoice, typer.Option()],
     priority: ReqInt, owner_thread: str | None = None, owner_run: str | None = None, role: str | None = None,
+    owner_pid: Annotated[int | None, typer.Option("--owner-pid")] = None,
     preemptible: Annotated[bool, typer.Option("--preemptible")] = False, phase: PhaseChoice = "interruptible",
     ttl_seconds: int = 3600, requires: str = "", min_memory_gb: int = 0,
     slots: int | None = None,
@@ -1439,10 +1442,12 @@ def _cmd_gpu_acquire(
     priority: int = 800,
     ttl: int = 300,
     owner_task: str | None = None,
+    owner_pid: Annotated[int | None, typer.Option("--owner-pid")] = None,
     on_busy: OnBusyChoice = "failover",
     wait_timeout: int = 60,
     include_on_demand: Annotated[bool, typer.Option("--include-on-demand/--no-include-on-demand")] = True,
     allow_wake: Annotated[bool, typer.Option("--allow-wake")] = False,
+    force_occupied: Annotated[bool, typer.Option("--force-occupied")] = False,
 ) -> argparse.Namespace:
     return _ns(ctx, "gpu", gpu_action="acquire")
 
@@ -1502,8 +1507,10 @@ def _cmd_cap_acquire(
     priority: int = 800,
     ttl: int = 300,
     owner_task: str | None = None,
+    owner_pid: Annotated[int | None, typer.Option("--owner-pid")] = None,
     include_on_demand: Annotated[bool, typer.Option("--include-on-demand/--no-include-on-demand")] = True,
     allow_wake: Annotated[bool, typer.Option("--allow-wake")] = False,
+    force_occupied: Annotated[bool, typer.Option("--force-occupied")] = False,
 ) -> argparse.Namespace:
     return _ns(ctx, "cap", cap_action="acquire")
 
