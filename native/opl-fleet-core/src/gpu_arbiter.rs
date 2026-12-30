@@ -880,12 +880,83 @@ fn parse_url_host_port_path(raw_url: &str, default_host: &str, default_port: u16
     (authority.to_string(), default_port, path)
 }
 
+fn sanitize_bearer_token(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\r') || trimmed.contains('\n') {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn resolve_tts_bearer_token(home: &Path) -> Option<String> {
+    let real_home = env::var("HOME").ok();
+    let is_custom_home = real_home
+        .as_deref()
+        .map(|rh| Path::new(rh) != home)
+        .unwrap_or(false);
+    let default_file = home.join(".config/opl/tts.token");
+    if is_custom_home {
+        if let Ok(raw) = fs::read_to_string(&default_file) {
+            if let Some(tok) = sanitize_bearer_token(&raw) {
+                return Some(tok);
+            }
+        }
+    }
+    if let Ok(v) = env::var("OPL_TTS_BEARER_TOKEN") {
+        if let Some(tok) = sanitize_bearer_token(&v) {
+            return Some(tok);
+        }
+    }
+    if let Ok(fp) = env::var("OPL_TTS_BEARER_TOKEN_FILE") {
+        let p = fp.trim();
+        if !p.is_empty() {
+            if let Ok(raw) = fs::read_to_string(Path::new(p)) {
+                if let Some(tok) = sanitize_bearer_token(&raw) {
+                    return Some(tok);
+                }
+            }
+        }
+    }
+    let default_file = home.join(".config/opl/tts.token");
+    if let Ok(raw) = fs::read_to_string(&default_file) {
+        if let Some(tok) = sanitize_bearer_token(&raw) {
+            return Some(tok);
+        }
+    }
+    None
+}
+
 fn http_call_with_cutoff(
     host: &str,
     port: u16,
     method: &str,
     path: &str,
     body_json: Option<&Value>,
+    connect_timeout_ms: u64,
+    io_timeout_ms: u64,
+    sibling_awake: Option<&AtomicBool>,
+) -> Result<(u16, String, Value, u64), String> {
+    http_call_with_cutoff_auth(
+        host,
+        port,
+        method,
+        path,
+        body_json,
+        None,
+        connect_timeout_ms,
+        io_timeout_ms,
+        sibling_awake,
+    )
+}
+
+fn http_call_with_cutoff_auth(
+    host: &str,
+    port: u16,
+    method: &str,
+    path: &str,
+    body_json: Option<&Value>,
+    auth_bearer: Option<&str>,
     connect_timeout_ms: u64,
     io_timeout_ms: u64,
     sibling_awake: Option<&AtomicBool>,
@@ -911,13 +982,17 @@ fn http_call_with_cutoff(
         Some(v) => serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string()),
         None => String::new(),
     };
+    let auth_hdr = match auth_bearer.and_then(sanitize_bearer_token) {
+        Some(tok) => format!("Authorization: Bearer {tok}\r\n"),
+        None => String::new(),
+    };
     let content_type_hdr = if body_json.is_some() {
         "Content-Type: application/json\r\n"
     } else {
         ""
     };
     let req = format!(
-        "{method} {path} HTTP/1.0\r\nHost: {host_port}\r\nAccept: application/json\r\n{content_type_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "{method} {path} HTTP/1.0\r\nHost: {host_port}\r\nAccept: application/json\r\n{auth_hdr}{content_type_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
         body_str.len(),
         body_str
     );
@@ -2139,7 +2214,8 @@ fn probe_single_node(spec: CudaNodeSpec, node_active_leases: Vec<Value>) -> Valu
 
     let mut gpu_name: Option<String> = None;
     let mut node_vram_total_mib: i64 = 0;
-    let mut node_vram_used_mib: i64 = 0;
+    let mut healthz_used_mib: Option<i64> = None;
+    let mut sys_stats_used_mib: Option<i64> = None;
     let mut node_temp_c: Option<i64> = None;
 
     let mut comfy_torch_mib: i64 = 0;
@@ -2157,9 +2233,21 @@ fn probe_single_node(spec: CudaNodeSpec, node_active_leases: Vec<Value>) -> Valu
             node_vram_total_mib = tot;
         }
         if let Some(used) = p.body.get("used_vram_mib").and_then(|v| v.as_i64()).filter(|&x| x >= 0) {
-            node_vram_used_mib = used;
+            let workers_loaded_opt = p.body.get("workers_loaded").and_then(|v| v.as_i64());
+            let explicit_daemon_mib = p.body.get("daemon_vram_mib").and_then(|v| v.as_i64()).unwrap_or(0);
             if let Some(foreign) = p.body.get("foreign_vram_mib").and_then(|v| v.as_i64()) {
-                tts_vram_mib = (used - foreign).max(0);
+                let raw_tts_mib = (used - foreign).max(0);
+                if workers_loaded_opt == Some(0) && explicit_daemon_mib == 0 {
+                    // TTS worker process is unloaded; discount any stale pre-unload TTS worker
+                    // delta still cached in nvidia-smi _telemetry_cache while preserving foreign VRAM.
+                    tts_vram_mib = 0;
+                    healthz_used_mib = Some((used - raw_tts_mib).max(0));
+                } else {
+                    tts_vram_mib = raw_tts_mib;
+                    healthz_used_mib = Some(used);
+                }
+            } else {
+                healthz_used_mib = Some(used);
             }
         }
         if let Some(tc) = p.body.get("temp_c").and_then(|v| v.as_i64()) {
@@ -2176,9 +2264,12 @@ fn probe_single_node(spec: CudaNodeSpec, node_active_leases: Vec<Value>) -> Valu
                 let vfree = dev0.get("vram_free").and_then(|v| v.as_i64()).unwrap_or(0) / (1024 * 1024);
                 let tvram = dev0.get("torch_vram_total").and_then(|v| v.as_i64()).unwrap_or(0) / (1024 * 1024);
                 comfy_torch_mib = comfy_torch_mib.max(tvram);
-                if node_vram_total_mib == 0 && vtot > 0 {
-                    node_vram_total_mib = vtot;
-                    node_vram_used_mib = (vtot - vfree).max(0);
+                if vtot > 0 {
+                    if node_vram_total_mib == 0 {
+                        node_vram_total_mib = vtot;
+                    }
+                    let live_used = (vtot - vfree).max(0);
+                    sys_stats_used_mib = Some(sys_stats_used_mib.unwrap_or(0).max(live_used));
                 }
                 if gpu_name.is_none() {
                     if let Some(raw_n) = dev0.get("name").and_then(|v| v.as_str()) {
@@ -2203,6 +2294,13 @@ fn probe_single_node(spec: CudaNodeSpec, node_active_leases: Vec<Value>) -> Valu
                 .unwrap_or(p.vram_typical_gb * 1024);
         }
     }
+
+    let mut node_vram_used_mib: i64 = match (healthz_used_mib, sys_stats_used_mib) {
+        (Some(h), Some(s)) => h.max(s),
+        (Some(h), None) => h,
+        (None, Some(s)) => s,
+        (None, None) => 0,
+    };
 
     if node_vram_total_mib == 0 {
         node_vram_total_mib = 24564;
@@ -2577,7 +2675,7 @@ fn read_or_refresh_gpu_status(
     build_fresh_gpu_status(ctx, ctrl, &snap_path, !probe_only)
 }
 
-fn invoke_unload_hook(spec: &CudaNodeSpec, svc_spec: &Value) -> Result<bool, String> {
+fn invoke_unload_hook(home: &Path, spec: &CudaNodeSpec, svc_spec: &Value) -> Result<bool, String> {
     let hook = match svc_spec.get("unload_hook") {
         Some(Value::Object(m)) => m,
         _ => return Ok(false),
@@ -2592,7 +2690,15 @@ fn invoke_unload_hook(spec: &CudaNodeSpec, svc_spec: &Value) -> Result<bool, Str
             let default_port = svc_spec.get("port").and_then(|v| v.as_u64()).unwrap_or(80) as u16;
             let (mut h, p, path) = parse_url_host_port_path(raw_url, &spec.host, default_port);
             let body_opt = hook.get("body");
-            let mut first = http_call_with_cutoff(&h, p, "POST", &path, body_opt, 1200, 4000, None);
+            let svc_id = svc_spec.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let hook_auth = hook.get("auth").and_then(|v| v.as_str()).unwrap_or("");
+            let bearer_tok = if svc_id == "tts" || hook_auth == "opl_tts_bearer" || path == "/unload" {
+                resolve_tts_bearer_token(home)
+            } else {
+                None
+            };
+            let auth_ref = bearer_tok.as_deref();
+            let mut first = http_call_with_cutoff_auth(&h, p, "POST", &path, body_opt, auth_ref, 1200, 4000, None);
             if let Err(ref err) = first {
                 let is_route_blocked = err.contains("os error 65")
                     || err.contains("os error 51")
@@ -2602,13 +2708,13 @@ fn invoke_unload_hook(spec: &CudaNodeSpec, svc_spec: &Value) -> Result<bool, Str
                     || err.contains("Network is unreachable");
                 if is_route_blocked && !spec.fallback_host.is_empty() && h == spec.host {
                     h = spec.fallback_host.clone();
-                    first = http_call_with_cutoff(&h, p, "POST", &path, body_opt, 1200, 4000, None);
+                    first = http_call_with_cutoff_auth(&h, p, "POST", &path, body_opt, auth_ref, 1200, 4000, None);
                 }
             }
             match first {
                 Ok((code, _, _, _)) if (200..300).contains(&code) => Ok(true),
                 Ok((404, _, _, _)) if path == "/api/free" => {
-                    match http_call_with_cutoff(&h, p, "POST", "/free", body_opt, 1200, 4000, None) {
+                    match http_call_with_cutoff_auth(&h, p, "POST", "/free", body_opt, auth_ref, 1200, 4000, None) {
                         Ok((c2, _, _, _)) if (200..300).contains(&c2) => Ok(true),
                         Ok((c2, _, _, _)) => Err(format!("http_unload_status_{c2}")),
                         Err(e) => Err(e),
@@ -2646,6 +2752,7 @@ fn invoke_unload_hook(spec: &CudaNodeSpec, svc_spec: &Value) -> Result<bool, Str
 }
 
 fn evict_idle_services_on_node(
+    home: &Path,
     spec: &CudaNodeSpec,
     live_node: &Value,
     exclude_service: Option<&str>,
@@ -2706,7 +2813,7 @@ fn evict_idle_services_on_node(
             Some(s) => s,
             None => continue,
         };
-        match invoke_unload_hook(spec, svc_spec) {
+        match invoke_unload_hook(home, spec, svc_spec) {
             Ok(true) => evicted.push(sid.to_string()),
             Ok(false) => skipped.push(json!({"service_id": sid, "reason": "no_unload_hook"})),
             Err(err) => skipped.push(json!({"service_id": sid, "reason": err})),
@@ -3297,7 +3404,7 @@ fn acquire_capability_or_gpu(
 
                 let mut evicted_services: Vec<String> = Vec::new();
                 if has_foreign_warm || cur_free_mib < min_vram_mib {
-                    let (ev, sk) = evict_idle_services_on_node(&spec, &live_node, Some(service_id));
+                    let (ev, sk) = evict_idle_services_on_node(&ctx.home, &spec, &live_node, Some(service_id));
                     let peer_became_busy = sk.iter().any(|item| {
                         item.get("reason")
                             .and_then(|v| v.as_str())
@@ -3762,7 +3869,7 @@ pub fn exec_gpu_or_cap_command(
                 });
             }
             let (evicted, skipped) =
-                evict_idle_services_on_node(&spec, &live_node, exclude_service.as_deref());
+                evict_idle_services_on_node(&ctx.home, &spec, &live_node, exclude_service.as_deref());
             let refreshed = build_fresh_gpu_status(ctx, &ctrl, &snap_path, true)?;
             let post_node = refreshed
                 .get("nodes")
@@ -4088,7 +4195,7 @@ pub fn exec_gpu_or_cap_command(
                                 .iter()
                                 .find(|s| s.get("id").and_then(|v| v.as_str()) == Some(sid.as_str()))
                             {
-                                unloaded_self = invoke_unload_hook(spec, svc_spec).unwrap_or(false);
+                                unloaded_self = invoke_unload_hook(&ctx.home, spec, svc_spec).unwrap_or(false);
                             }
                         }
                     }
@@ -5645,5 +5752,170 @@ mod tests {
         assert_eq!(dem_single.body["yield_mode"], "single_card_turn_yield");
         assert_eq!(dem_single.body["target_max_cards"], 0);
         assert_eq!(dem_single.body["yield_nodes"], json!(["gpu-primary"]));
+    }
+
+    #[test]
+    fn test_tts_unload_bearer_auth_and_immediate_zero_vram_readback() {
+        let comfy_warm = Arc::new(AtomicBool::new(false));
+        let comfy_vram = Arc::new(Mutex::new(963_i64));
+        let comfy_srv = MockGpuServer::start(
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&comfy_warm),
+            Arc::clone(&comfy_vram),
+            24576,
+        );
+
+        let tts_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tts_port = tts_listener.local_addr().unwrap().port();
+        let _ = tts_listener.set_nonblocking(true);
+        let tts_stop = Arc::new(AtomicBool::new(false));
+        let tts_stop_c = Arc::clone(&tts_stop);
+        let tts_warm = Arc::new(AtomicBool::new(true));
+        let tts_warm_c = Arc::clone(&tts_warm);
+        let auth_unload_ok = Arc::new(Mutex::new(0usize));
+        let auth_unload_ok_c = Arc::clone(&auth_unload_ok);
+        let auth_unload_401 = Arc::new(Mutex::new(0usize));
+        let auth_unload_401_c = Arc::clone(&auth_unload_401);
+
+        let tts_thread = thread::spawn(move || {
+            while !tts_stop_c.load(Ordering::Relaxed) {
+                match tts_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let first_line = req.lines().next().unwrap_or("");
+                        let is_loaded = tts_warm_c.load(Ordering::Relaxed);
+                        let (code, body) = if first_line.starts_with("GET /healthz") {
+                            // Intentionally simulate stale 10s nvidia-smi _telemetry_cache (9449 MiB used, 0 foreign)
+                            // even right after workers_loaded drops to 0 on unload.
+                            let h = json!({
+                                "ok": true,
+                                "gpu_name": "Synthetic CUDA 24GB",
+                                "total_vram_mib": 24576,
+                                "used_vram_mib": 9449,
+                                "foreign_vram_mib": 0,
+                                "temp_c": 41,
+                                "workers_loaded": if is_loaded { 1 } else { 0 },
+                                "workers_busy": 0,
+                                "streams_busy": 0,
+                                "active_backend": "voxcpm"
+                            });
+                            (200, h.to_string())
+                        } else if first_line.starts_with("POST /unload") {
+                            let has_valid_bearer = req.lines().any(|l| {
+                                l.eq_ignore_ascii_case("Authorization: Bearer synthetic-unit-test-bearer-tok")
+                            });
+                            if has_valid_bearer {
+                                *auth_unload_ok_c.lock().unwrap() += 1;
+                                tts_warm_c.store(false, Ordering::Relaxed);
+                                (200, json!({"ok": true, "unloaded": true}).to_string())
+                            } else {
+                                *auth_unload_401_c.lock().unwrap() += 1;
+                                (401, json!({"ok": false, "error": "unauthorized"}).to_string())
+                            }
+                        } else {
+                            (200, "pong".to_string())
+                        };
+                        let resp = format!(
+                            "HTTP/1.0 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+
+        let ctx = build_two_gpu_ctx("p4-tts-bearer", comfy_srv.port, tts_port, 0, 0);
+        let tok_dir = ctx.home.join(".config/opl");
+        fs::create_dir_all(&tok_dir).unwrap();
+        fs::write(tok_dir.join("tts.token"), "synthetic-unit-test-bearer-tok\n").unwrap();
+
+        let acq = exec_gpu_or_cap_command(
+            &ctx,
+            true,
+            GpuCommand::CapAcquire {
+                capability: "tts.zh".to_string(),
+                node_id: "gpu-primary".to_string(),
+                on_busy: "reject".to_string(),
+                wait_timeout_sec: 5,
+                priority: 450,
+                ttl_seconds: 120,
+                owner_task: Some("tts-auth-test".to_string()),
+                include_on_demand: true,
+                allow_wake: false,
+            },
+        )
+        .ok()
+        .unwrap();
+        assert_eq!(acq.code, 0);
+        let lease = &acq.body["lease"];
+
+        let rel = exec_gpu_or_cap_command(
+            &ctx,
+            true,
+            GpuCommand::CapRelease {
+                node_id: "gpu-primary".to_string(),
+                lease_id: lease["lease_id"].as_str().unwrap().to_string(),
+                generation: lease["generation"].as_i64().unwrap(),
+                nonce: lease["nonce"].as_str().unwrap().to_string(),
+                owner_task: "tts-auth-test".to_string(),
+                unload_self: true,
+            },
+        )
+        .ok()
+        .unwrap();
+        assert_eq!(rel.code, 0);
+        assert_eq!(rel.body["unloaded_self"], true);
+        assert_eq!(*auth_unload_ok.lock().unwrap(), 1);
+        assert_eq!(*auth_unload_401.lock().unwrap(), 0);
+
+        let st = exec_gpu_or_cap_command(
+            &ctx,
+            true,
+            GpuCommand::GpuStatus {
+                node_id: Some("gpu-primary".to_string()),
+                fresh: true,
+                probe_only: false,
+            },
+        )
+        .ok()
+        .unwrap();
+        let node = &st.body["nodes"][0];
+        assert_eq!(node["vram_used_mib"], 963);
+        assert_eq!(node["vram_free_mib"], 24576 - 963);
+        let tts_svc = node["services"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == "tts")
+            .unwrap();
+        assert_eq!(tts_svc["state"], "unloaded");
+        assert_eq!(tts_svc["vram_used_mib"], 0);
+
+        // Re-warm TTS and verify gpu evict also passes Bearer auth cleanly.
+        tts_warm.store(true, Ordering::Relaxed);
+        let ev = exec_gpu_or_cap_command(
+            &ctx,
+            true,
+            GpuCommand::GpuEvict {
+                node_id: "gpu-primary".to_string(),
+                exclude_service: None,
+                force_idle_only: true,
+            },
+        )
+        .ok()
+        .unwrap();
+        assert_eq!(ev.code, 0);
+        assert_eq!(ev.body["evicted_services"], json!(["tts"]));
+        assert_eq!(*auth_unload_ok.lock().unwrap(), 2);
+
+        tts_stop.store(true, Ordering::Relaxed);
+        let _ = tts_thread.join();
     }
 }
