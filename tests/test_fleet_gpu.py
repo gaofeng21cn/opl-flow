@@ -616,6 +616,251 @@ class FleetGpuOrchestrationTests(unittest.TestCase):
                         self.assertEqual(ka["comfy_busy_jobs"], 1)
                         self.assertTrue(ka["keepawake_active"])
 
+    def _exercise_balance_zone(self, *, disable_native: bool) -> None:
+        import socket
+
+        st_a = _MockCudaNodeState(comfy_warm=False, tts_warm=False, used_vram_mib=512)
+        st_b = _MockCudaNodeState(comfy_warm=False, tts_warm=False, used_vram_mib=512)
+        srvs: list[http.server.ThreadingHTTPServer] = []
+        try:
+            s_ca, p_ca = _start_mock_service(st_a, "comfy")
+            s_ta, p_ta = _start_mock_service(st_a, "tts")
+            s_ia, p_ia = _start_mock_service(st_a, "immich")
+            s_cb, p_cb = _start_mock_service(st_b, "comfy")
+            s_tb, p_tb = _start_mock_service(st_b, "tts")
+            s_ib, p_ib = _start_mock_service(st_b, "immich")
+            srvs.extend([s_ca, s_ta, s_ia, s_cb, s_tb, s_ib])
+
+            with tempfile.TemporaryDirectory() as td:
+                env = _build_fixture(Path(td), (p_ca, p_ta, p_ia), (p_cb, p_tb, p_ib), disable_native=disable_native)
+                state_root = Path(env["OPL_FLEET_STATE_ROOT"])
+                # 1. No contention: bg TTS (450) takes both cards.
+                r1 = self._run_cli(env, "cap", "acquire", "tts.zh", "--priority", "450", "--owner-task", "bg-1")
+                r2 = self._run_cli(env, "cap", "acquire", "tts.zh", "--priority", "450", "--owner-task", "bg-2")
+                self.assertEqual(r1.returncode, 0, r1.stderr)
+                self.assertEqual(r2.returncode, 0, r2.stderr)
+                bg1, bg2 = json.loads(r1.stdout), json.loads(r2.stdout)
+                self.assertNotEqual(bg1["node_id"], bg2["node_id"])
+
+                # 2. Foreground wait ticket in background thread -> bg renew capped <= 30s with yield_requested=True.
+                fg_box: list[tuple[int, dict[str, Any]]] = []
+
+                def _fg_wait() -> None:
+                    cp = self._run_cli(
+                        env,
+                        "cap",
+                        "acquire",
+                        "image.anime_nsfw",
+                        "--on-busy",
+                        "wait",
+                        "--wait-timeout",
+                        "6",
+                        "--priority",
+                        "850",
+                        "--owner-task",
+                        "fg-wait-1",
+                    )
+                    fg_box.append((cp.returncode, json.loads(cp.stdout)))
+
+                t_fg = threading.Thread(target=_fg_wait, daemon=True)
+                t_fg.start()
+
+                active_bz = False
+                for _ in range(50):
+                    st_cp = self._run_cli(env, "gpu", "status")
+                    st_doc = json.loads(st_cp.stdout)
+                    if (st_doc.get("balance_zone") or {}).get("active") is True:
+                        active_bz = True
+                        break
+                    time.sleep(0.06)
+                self.assertTrue(active_bz, "expected balance_zone.active == True while fg waits")
+
+                l1 = bg1["lease"]
+                ren_cp = self._run_cli(
+                    env,
+                    "cap",
+                    "renew",
+                    "--node",
+                    bg1["node_id"],
+                    "--lease-id",
+                    l1["lease_id"],
+                    "--generation",
+                    str(l1["generation"]),
+                    "--nonce",
+                    l1["nonce"],
+                    "--owner-task",
+                    "bg-1",
+                    "--ttl-seconds",
+                    "240",
+                )
+                self.assertEqual(ren_cp.returncode, 0, ren_cp.stderr)
+                ren_doc = json.loads(ren_cp.stdout)
+                self.assertTrue(ren_doc["yield_requested"])
+                self.assertLessEqual(ren_doc["capped_ttl_seconds"], 30)
+
+                l1r = ren_doc["lease"]
+                self._run_cli(
+                    env,
+                    "cap",
+                    "release",
+                    "--node",
+                    bg1["node_id"],
+                    "--lease-id",
+                    l1r["lease_id"],
+                    "--generation",
+                    str(l1r["generation"]),
+                    "--nonce",
+                    l1r["nonce"],
+                    "--owner-task",
+                    "bg-1",
+                )
+                t_fg.join(timeout=6.0)
+                self.assertEqual(len(fg_box), 1)
+                self.assertEqual(fg_box[0][0], 0, fg_box[0][1])
+                fg_doc = fg_box[0][1]
+                self.assertEqual(fg_doc["node_id"], bg1["node_id"])
+
+                # Demand ticket must be cleared after foreground finishes.
+                st_after = json.loads(self._run_cli(env, "gpu", "status").stdout)
+                self.assertFalse((st_after.get("balance_zone") or {}).get("active"))
+
+                # With explicit active foreground ticket and 1 free card, bg re-acquire is rejected with balance_zone_reserved.
+                lfg = fg_doc["lease"]
+                self._run_cli(
+                    env,
+                    "cap",
+                    "release",
+                    "--node",
+                    fg_doc["node_id"],
+                    "--lease-id",
+                    lfg["lease_id"],
+                    "--generation",
+                    str(lfg["generation"]),
+                    "--nonce",
+                    lfg["nonce"],
+                    "--owner-task",
+                    "fg-wait-1",
+                )
+                if str(REPO_ROOT / "scripts") not in sys.path:
+                    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+                from fleet import fleet_gpu as fg
+
+                fg._upsert_demand_ticket(
+                    state_root,
+                    ticket_id="explicit-fg-py",
+                    capability="image.anime_nsfw",
+                    service_id="comfy",
+                    owner_task="fg-exp",
+                    priority=850,
+                    requested_node="auto",
+                    ttl_seconds=30,
+                )
+                reacq_cp = self._run_cli(
+                    env, "cap", "acquire", "tts.zh", "--on-busy", "reject", "--priority", "450", "--owner-task", "bg-reacq"
+                )
+                self.assertEqual(reacq_cp.returncode, 2)
+                reacq_doc = json.loads(reacq_cp.stdout)
+                self.assertEqual(reacq_doc["code"], 409)
+                self.assertEqual(reacq_doc["error_code"], "balance_zone_reserved")
+                fg._remove_demand_ticket(state_root, "explicit-fg-py")
+
+                # Expired demand ticket auto-purges and does not block.
+                (state_root / "controller" / "gpu_demand.json").write_text(
+                    json.dumps(
+                        {
+                            "schema": "opl_fleet_gpu_demand.v1",
+                            "tickets": [
+                                {
+                                    "ticket_id": "stale-1",
+                                    "capability": "image.anime_nsfw",
+                                    "service_id": "comfy",
+                                    "owner_task": "dead",
+                                    "priority": 900,
+                                    "workload_class": "foreground",
+                                    "requested_node": "auto",
+                                    "created_at": "2020-01-01T00:00:00+00:00",
+                                    "expires_at": "2020-01-01T00:00:20+00:00",
+                                }
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                ok_after_exp = self._run_cli(
+                    env, "cap", "acquire", "tts.zh", "--on-busy", "reject", "--priority", "450", "--owner-task", "bg-ok"
+                )
+                self.assertEqual(ok_after_exp.returncode, 0, ok_after_exp.stderr)
+                l_ok = json.loads(ok_after_exp.stdout)
+                for doc_rel, own_rel in ((l_ok, "bg-ok"), (bg2, "bg-2")):
+                    self._run_cli(
+                        env,
+                        "cap",
+                        "release",
+                        "--node",
+                        doc_rel["node_id"],
+                        "--lease-id",
+                        doc_rel["lease"]["lease_id"],
+                        "--generation",
+                        str(doc_rel["lease"]["generation"]),
+                        "--nonce",
+                        doc_rel["lease"]["nonce"],
+                        "--owner-task",
+                        own_rel,
+                    )
+
+            # 3. Partial busy + sleeping wakeable sibling triggers non-blocking UDP WoL packet.
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as wol_rx:
+                wol_rx.bind(("127.0.0.1", 0))
+                wol_port = wol_rx.getsockname()[1]
+                wol_rx.settimeout(1.2)
+                with tempfile.TemporaryDirectory() as td2:
+                    env2 = _build_fixture(Path(td2), (p_ca, p_ta, p_ia), (0, 0, 0), disable_native=disable_native)
+                    routes_p = Path(env2["HOME"]) / ".config/opl-flow/fleet/routes.json"
+                    routes_doc = json.loads(routes_p.read_text(encoding="utf-8"))
+                    routes_doc["routes"]["gpu-secondary"]["power_control"] = {
+                        "kind": "wol",
+                        "mac": "AA:BB:CC:DD:EE:FF",
+                        "broadcast": "127.0.0.1",
+                        "port": wol_port,
+                    }
+                    routes_p.write_text(json.dumps(routes_doc), encoding="utf-8")
+                    os.chmod(routes_p, 0o600)
+                    hold = self._run_cli(
+                        env2, "cap", "acquire", "tts.zh", "--node", "gpu-primary", "--priority", "450", "--owner-task", "hold-a"
+                    )
+                    self.assertEqual(hold.returncode, 0, hold.stderr)
+                    wcp = self._run_cli(
+                        env2,
+                        "cap",
+                        "acquire",
+                        "image.anime_nsfw",
+                        "--on-busy",
+                        "wait",
+                        "--wait-timeout",
+                        "1",
+                        "--priority",
+                        "850",
+                        "--allow-wake",
+                        "--owner-task",
+                        "fg-wol",
+                    )
+                    self.assertEqual(wcp.returncode, 2)
+                    pkt, _ = wol_rx.recvfrom(256)
+                    self.assertEqual(len(pkt), 102)
+                    self.assertEqual(pkt[:6], b"\xff" * 6)
+                    self.assertEqual(pkt[6:12], bytes.fromhex("AABBCCDDEEFF"))
+        finally:
+            for s in srvs:
+                s.shutdown()
+                s.server_close()
+
+    def test_python_balance_zone_and_partial_wake(self) -> None:
+        self._exercise_balance_zone(disable_native=True)
+
+    @unittest.skipUnless(NATIVE_BIN.is_file() and os.access(NATIVE_BIN, os.X_OK), "native opl-fleet-core binary not built")
+    def test_rust_native_balance_zone_and_partial_wake(self) -> None:
+        self._exercise_balance_zone(disable_native=False)
+
 
 if __name__ == "__main__":
     unittest.main()
