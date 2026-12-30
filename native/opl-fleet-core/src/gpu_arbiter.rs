@@ -633,8 +633,8 @@ fn default_capabilities_map() -> Map<String, Value> {
             "service_id": "comfy",
             "min_vram_gb": 12,
             "allowed_tiers": ["lan", "local"],
-            "default_model_ref": "qwen-rapid-aio-nsfw@v23",
-            "params_profile": "qwen_rapid_4step",
+            "default_model_ref": "qwen-image-2.1-turbo@int8",
+            "params_profile": "qwen21_turbo_8step",
             "allow_cloud_fallback": false
         },
         "tts.zh": {

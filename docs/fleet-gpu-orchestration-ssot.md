@@ -328,7 +328,7 @@ opl-fleet run --prefer gpu [--tier auto|lan|hpc|colab] [--min-vram-gb N] -- <com
 
 像 `package-lock.json` 一样精确锁定 `model_ref`、`version`、`files[]`（`relpath`、`bytes`、`sha256`、`upstream_url`）、`target_groups`（`gpu-cuda` / `apple-mps`）、可选 `models_dir_by_group`（按服务覆盖默认目录，缺省回落 `target_groups.<group>.models_dir`，100% 向前兼容）与 `deprecated_files[]`（如已淘汰的 v14 权重）。
 
-- **100% 能力覆盖率门禁（v2.3）**：`capabilities.json` 中注册的**全部 6 项 `default_model_ref`**（`wai-illustrious-sdxl@v16-dmd2`、`diving-illustrious-real-asian@v7`、`qwen-rapid-aio-nsfw@v23`、`breeze-tts-2@v3.0.0`、`rp-local-27b@q4_k_m`、`codeformer-ddcolor@v1`）都必须在 `models.lock.json` 中存在对应条目，并由 `opl-instance-gaofeng/tests/test_fleet_gpu_registry.py` 强制校验。所有 `bytes` / `sha256` 必须来自真实磁盘核验，**严禁伪造未实测哈希**。
+- **100% 能力覆盖率门禁（v2.3）**：`capabilities.json` 中注册的**全部 6 项 `default_model_ref`**（`wai-illustrious-sdxl@v16-dmd2`、`diving-illustrious-real-asian@v7`、`qwen-image-2.1-turbo@int8`、`breeze-tts-2@v3.0.0`、`rp-local-27b@q4_k_m`、`codeformer-ddcolor@v1`）都必须在 `models.lock.json` 中存在对应条目，并由 `opl-instance-gaofeng/tests/test_fleet_gpu_registry.py` 强制校验。所有 `bytes` / `sha256` 必须来自真实磁盘核验，**严禁伪造未实测哈希**。
 
 ### 3) 版本同步与更新雷达 CLI（复用扩展 `fleet_model_cache.py` 与 `fleet_workload.py`）
 
