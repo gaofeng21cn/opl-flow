@@ -726,10 +726,10 @@ def model_sync(
     nas_root: Path | None = None,
     lock_file: Path | None = None,
     force: bool = False,
+    online_only: bool = False,
     timeout_seconds: int = 1800,
 ) -> dict:
     """Audit or synchronize declarative AI model weights across Fleet nodes (LAN peer & NAS first, atomic SHA-256 verified)."""
-    from . import fleet_common
     from .fleet_common import effective_state_root, node_identity, normalize_node_id
     from .fleet_control import node_registry
     from .fleet_runner import read_routes
@@ -748,20 +748,20 @@ def model_sync(
 
     try:
         reg_nodes = (node_registry().get("nodes") or {})
-    except FleetError:
+    except (FleetError, OSError):
         reg_nodes = {}
     try:
         routes_map = (read_routes().get("routes") or {})
-    except FleetError:
+    except (FleetError, OSError):
         routes_map = {}
     try:
         local_id = node_identity()
-    except FleetError:
+    except (FleetError, OSError):
         local_id = ""
 
     norm_filter_node = None if (not target_node or target_node == "all") else normalize_node_id(target_node)
 
-    # Build node targets: node_id -> {"groups": set[str], "models_dir": str}
+    # Build node targets: node_id -> {"groups": list[str], "group_dirs": dict[str, str], "models_dir": str}
     node_targets: dict[str, dict] = {}
     for gname, gspec in sorted(target_groups.items()):
         if not isinstance(gspec, dict):
@@ -771,21 +771,32 @@ def model_sync(
             continue
         for raw_nid in (gspec.get("nodes") or []):
             nid = normalize_node_id(str(raw_nid))
-            entry = node_targets.setdefault(nid, {"node_id": nid, "groups": [], "models_dir": mdir_str})
+            entry = node_targets.setdefault(nid, {"node_id": nid, "groups": [], "group_dirs": {}, "models_dir": mdir_str})
             if gname not in entry["groups"]:
                 entry["groups"].append(gname)
+            entry["group_dirs"][gname] = mdir_str
 
-    # Map required files and deprecated files per node
-    all_files_meta: dict[str, dict] = {}
-    per_node_required: dict[str, list[tuple[str, dict]]] = {nid: [] for nid in node_targets}
-    per_node_deprecated: dict[str, list[dict]] = {nid: [] for nid in node_targets}
+    def _resolve_node_dir_for_groups(nt: dict, item_groups: list[str], overrides: dict | None) -> str | None:
+        ov = overrides if isinstance(overrides, dict) else {}
+        matching = [g for g in item_groups if g in nt["group_dirs"]] if item_groups else list(nt["groups"])
+        if not matching:
+            return None
+        chosen = matching[0]
+        ov_dir = str(ov.get(chosen) or "").strip()
+        return ov_dir if ov_dir else nt["group_dirs"][chosen]
+
+    # Map required files and deprecated files per node, tracking effective models_dir per (node, model_ref)
+    per_node_required: dict[str, list[tuple[str, str, dict]]] = {nid: [] for nid in node_targets}
+    per_node_deprecated: dict[str, list[tuple[str, dict]]] = {nid: [] for nid in node_targets}
+    model_file_metas: dict[tuple[str, str], dict] = {}
 
     for mref, mspec in sorted(models_map.items()):
         if target_model and mref != target_model:
             continue
         if not isinstance(mspec, dict):
             continue
-        mgroups = {str(g) for g in (mspec.get("target_groups") or [])}
+        mgroups = [str(g) for g in (mspec.get("target_groups") or [])]
+        mdir_by_group = mspec.get("models_dir_by_group") if isinstance(mspec.get("models_dir_by_group"), dict) else None
         for fobj in (mspec.get("files") or []):
             if not isinstance(fobj, dict):
                 continue
@@ -797,24 +808,33 @@ def model_sync(
                 "upstream_url": str(fobj["upstream_url"]).strip() if fobj.get("upstream_url") else None,
                 "model_ref": mref,
             }
-            all_files_meta[rel] = meta
+            model_file_metas[(mref, rel)] = meta
             for nid, nt in node_targets.items():
-                if mgroups.intersection(nt["groups"]):
-                    per_node_required[nid].append((mref, meta))
+                eff_dir = _resolve_node_dir_for_groups(nt, mgroups, mdir_by_group)
+                if eff_dir:
+                    per_node_required[nid].append((mref, eff_dir, meta))
 
     for dobj in deprecated_list:
         if not isinstance(dobj, dict):
             continue
         rel = _validate_model_relpath(str(dobj.get("relpath") or ""))
-        dgroups = {str(g) for g in (dobj.get("target_groups") or [])}
+        dgroups = [str(g) for g in (dobj.get("target_groups") or [])]
+        d_overrides = dobj.get("models_dir_by_group") if isinstance(dobj.get("models_dir_by_group"), dict) else None
         dmeta = {
             "relpath": rel,
             "superseded_by": str(dobj.get("superseded_by") or "").strip() or None,
             "reason": str(dobj.get("reason") or "").strip(),
         }
         for nid, nt in node_targets.items():
-            if not dgroups or dgroups.intersection(nt["groups"]):
-                per_node_deprecated[nid].append(dmeta)
+            eff_dir = _resolve_node_dir_for_groups(nt, dgroups, d_overrides)
+            if eff_dir:
+                per_node_deprecated[nid].append((eff_dir, dmeta))
+
+    def _obs_file(n_obs: dict, eff_dir: str, rel: str) -> dict | None:
+        return (((n_obs.get("dirs") or {}).get(eff_dir) or {}).get("files") or {}).get(rel)
+
+    def _obs_dep(n_obs: dict, eff_dir: str, rel: str) -> dict | None:
+        return (((n_obs.get("dirs") or {}).get(eff_dir) or {}).get("deprecated") or {}).get(rel)
 
     def _inspect_all_nodes(node_ids_to_probe: list[str]) -> dict[str, dict]:
         inspected: dict[str, dict] = {}
@@ -823,18 +843,49 @@ def model_sync(
             policy = reg_nodes.get(nid) if isinstance(reg_nodes.get(nid), dict) else {}
             route = routes_map.get(nid) if isinstance(routes_map.get(nid), dict) else {}
             is_local = bool(route.get("local") is True or (local_id and nid == local_id))
-            req_rels = sorted({meta["relpath"] for _, meta in per_node_required.get(nid, [])})
-            dep_rels = sorted({dm["relpath"] for dm in per_node_deprecated.get(nid, [])})
+            dir_reqs: dict[str, set[str]] = {}
+            dir_deps: dict[str, set[str]] = {}
+            for _mref, edir, meta in per_node_required.get(nid, []):
+                dir_reqs.setdefault(edir, set()).add(meta["relpath"])
+            for edir, dm in per_node_deprecated.get(nid, []):
+                dir_deps.setdefault(edir, set()).add(dm["relpath"])
+            all_dirs = sorted(set(dir_reqs) | set(dir_deps) | {nt["models_dir"]})
+
             if is_local:
-                local_dir = Path(nt["models_dir"]).expanduser()
-                res = _inspect_local_models_dir(local_dir, req_rels, dep_rels, verify_sha256=verify_sha256)
-                inspected[nid] = {**res, "is_local": True, "local_dir": local_dir, "ssh_target": ""}
+                dirs_map: dict[str, dict] = {}
+                flat_files: dict[str, dict] = {}
+                flat_deps: dict[str, dict] = {}
+                primary_resolved = str(Path(nt["models_dir"]).expanduser())
+                for edir in all_dirs:
+                    ldir = Path(edir).expanduser()
+                    res = _inspect_local_models_dir(
+                        ldir,
+                        sorted(dir_reqs.get(edir, set())),
+                        sorted(dir_deps.get(edir, set())),
+                        verify_sha256=verify_sha256,
+                    )
+                    dirs_map[edir] = {**res, "local_dir": ldir}
+                    flat_files.update(res.get("files") or {})
+                    flat_deps.update(res.get("deprecated") or {})
+                    if edir == nt["models_dir"]:
+                        primary_resolved = res["resolved_models_dir"]
+                inspected[nid] = {
+                    "power_state": "online",
+                    "resolved_models_dir": primary_resolved,
+                    "dirs": dirs_map,
+                    "files": flat_files,
+                    "deprecated": flat_deps,
+                    "is_local": True,
+                    "local_dir": Path(nt["models_dir"]).expanduser(),
+                    "ssh_target": "",
+                }
             else:
                 ssh_t, pstate = _resolve_node_ssh_and_power(nid, route, policy)
                 if pstate != "online" or not ssh_t:
                     inspected[nid] = {
                         "power_state": pstate,
                         "resolved_models_dir": nt["models_dir"],
+                        "dirs": {},
                         "files": {},
                         "deprecated": {},
                         "is_local": False,
@@ -842,18 +893,40 @@ def model_sync(
                         "ssh_target": "",
                     }
                 else:
-                    res = _inspect_remote_models_dir(
-                        ssh_t,
-                        nt["models_dir"],
-                        req_rels,
-                        dep_rels,
-                        verify_sha256=verify_sha256,
-                        offline_state=pstate,
-                    )
-                    inspected[nid] = {**res, "is_local": False, "local_dir": None, "ssh_target": ssh_t}
+                    dirs_map = {}
+                    flat_files = {}
+                    flat_deps = {}
+                    primary_resolved = nt["models_dir"]
+                    effective_pstate = "online"
+                    for edir in all_dirs:
+                        res = _inspect_remote_models_dir(
+                            ssh_t,
+                            edir,
+                            sorted(dir_reqs.get(edir, set())),
+                            sorted(dir_deps.get(edir, set())),
+                            verify_sha256=verify_sha256,
+                            offline_state=pstate,
+                        )
+                        if res.get("power_state") != "online":
+                            effective_pstate = str(res.get("power_state") or pstate)
+                            break
+                        dirs_map[edir] = res
+                        flat_files.update(res.get("files") or {})
+                        flat_deps.update(res.get("deprecated") or {})
+                        if edir == nt["models_dir"]:
+                            primary_resolved = str(res.get("resolved_models_dir") or edir)
+                    inspected[nid] = {
+                        "power_state": effective_pstate,
+                        "resolved_models_dir": primary_resolved,
+                        "dirs": dirs_map if effective_pstate == "online" else {},
+                        "files": flat_files if effective_pstate == "online" else {},
+                        "deprecated": flat_deps if effective_pstate == "online" else {},
+                        "is_local": False,
+                        "local_dir": None,
+                        "ssh_target": ssh_t if effective_pstate == "online" else "",
+                    }
         return inspected
 
-    # Probe all target nodes when applying so ready LAN peers outside --node filter can still serve weights!
     probe_ids = sorted(node_targets.keys()) if apply else [
         nid for nid in sorted(node_targets.keys()) if (norm_filter_node is None or nid == norm_filter_node)
     ]
@@ -887,7 +960,7 @@ def model_sync(
             if apply:
                 with tempfile.TemporaryDirectory(prefix="opl-model-sync-") as stage_td:
                     stage_root = Path(stage_td)
-                    staged_relay_cache: dict[str, tuple[Path, str]] = {}
+                    staged_relay_cache: dict[tuple[str, str], tuple[Path, str]] = {}
 
                     for nid in sorted(node_targets.keys()):
                         if norm_filter_node and nid != norm_filter_node:
@@ -897,17 +970,17 @@ def model_sync(
                             sync_actions.append({"node_id": nid, "action": "skip_not_online", "power_state": n_obs.get("power_state")})
                             continue
 
-                        seen_rels: set[str] = set()
-                        for _mref, meta in per_node_required.get(nid, []):
+                        seen_targets: set[tuple[str, str]] = set()
+                        for mref, eff_dir, meta in per_node_required.get(nid, []):
                             rel = meta["relpath"]
-                            if rel in seen_rels:
+                            if (eff_dir, rel) in seen_targets:
                                 continue
-                            seen_rels.add(rel)
-                            ok_f, _ = _file_is_aligned((n_obs.get("files") or {}).get(rel), meta)
+                            seen_targets.add((eff_dir, rel))
+                            ok_f, _ = _file_is_aligned(_obs_file(n_obs, eff_dir, rel), meta)
                             if ok_f:
                                 continue
 
-                            # Resolve source in strict priority: 1) NAS cache -> 2) Ready LAN peer -> 3) Upstream URL
+                            relay_key = (meta["sha256"] or mref, rel)
                             local_source_path: Path | None = None
                             source_kind = ""
 
@@ -917,11 +990,10 @@ def model_sync(
                                     local_source_path = nas_fp
                                     source_kind = "nas"
 
-                            if local_source_path is None and rel in staged_relay_cache:
-                                local_source_path, source_kind = staged_relay_cache[rel]
+                            if local_source_path is None and relay_key in staged_relay_cache:
+                                local_source_path, source_kind = staged_relay_cache[relay_key]
 
                             if local_source_path is None:
-                                # Check local peer first, then online remote LAN peers
                                 peer_candidates = sorted(
                                     inspected.items(),
                                     key=lambda kv: (0 if kv[1].get("is_local") else 1, kv[0]),
@@ -929,30 +1001,43 @@ def model_sync(
                                 for peer_id, p_obs in peer_candidates:
                                     if peer_id == nid or p_obs.get("power_state") != "online":
                                         continue
-                                    p_ok, _ = _file_is_aligned((p_obs.get("files") or {}).get(rel), meta)
-                                    if not p_ok:
+                                    peer_dir_match: str | None = None
+                                    for pmref, pdir, pmeta in per_node_required.get(peer_id, []):
+                                        if pmref == mref and pmeta["relpath"] == rel:
+                                            if _file_is_aligned(_obs_file(p_obs, pdir, rel), meta)[0]:
+                                                peer_dir_match = pdir
+                                                break
+                                    if peer_dir_match is None:
+                                        for pdir in (p_obs.get("dirs") or {}):
+                                            if _file_is_aligned(_obs_file(p_obs, pdir, rel), meta)[0]:
+                                                peer_dir_match = pdir
+                                                break
+                                    if peer_dir_match is None:
                                         continue
-                                    if p_obs.get("is_local") and p_obs.get("local_dir") is not None:
-                                        local_source_path = p_obs["local_dir"] / rel
+                                    pdir_info = (p_obs.get("dirs") or {}).get(peer_dir_match) or {}
+                                    if p_obs.get("is_local") and pdir_info.get("local_dir") is not None:
+                                        local_source_path = pdir_info["local_dir"] / rel
                                         source_kind = f"lan_peer:{peer_id}"
-                                        staged_relay_cache[rel] = (local_source_path, source_kind)
+                                        staged_relay_cache[relay_key] = (local_source_path, source_kind)
                                         break
                                     if p_obs.get("ssh_target"):
-                                        relay_file = stage_root / rel.replace("/", "__")
+                                        safe_tag = f"{mref.replace('@', '_')}_{rel.replace('/', '__')}"
+                                        relay_file = stage_root / safe_tag
                                         _pull_from_remote_peer_to_local_temp(
                                             p_obs["ssh_target"],
-                                            str(p_obs.get("resolved_models_dir") or node_targets[peer_id]["models_dir"]),
+                                            str(pdir_info.get("resolved_models_dir") or peer_dir_match),
                                             rel,
                                             relay_file,
                                             timeout_sec=timeout_seconds,
                                         )
                                         local_source_path = relay_file
                                         source_kind = f"lan_peer:{peer_id}"
-                                        staged_relay_cache[rel] = (relay_file, source_kind)
+                                        staged_relay_cache[relay_key] = (relay_file, source_kind)
                                         break
 
                             if local_source_path is None and meta.get("upstream_url"):
-                                dl_file = stage_root / f"upstream_{rel.replace('/', '__')}"
+                                safe_tag = f"upstream_{mref.replace('@', '_')}_{rel.replace('/', '__')}"
+                                dl_file = stage_root / safe_tag
                                 _download_upstream_to_temp(
                                     str(meta["upstream_url"]),
                                     dl_file,
@@ -962,22 +1047,23 @@ def model_sync(
                                 )
                                 local_source_path = dl_file
                                 source_kind = "upstream"
-                                staged_relay_cache[rel] = (dl_file, source_kind)
+                                staged_relay_cache[relay_key] = (dl_file, source_kind)
 
                             if local_source_path is None:
                                 sync_actions.append({
                                     "node_id": nid,
                                     "relpath": rel,
+                                    "models_dir": eff_dir,
                                     "model_ref": meta["model_ref"],
                                     "action": "blocked_no_source",
                                     "reason": "no_nas_or_lan_peer_or_upstream_url",
                                 })
                                 continue
 
-                            if n_obs.get("is_local") and n_obs.get("local_dir") is not None:
+                            if n_obs.get("is_local"):
                                 vres = _stage_local_verified(
                                     local_source_path,
-                                    n_obs["local_dir"],
+                                    Path(eff_dir).expanduser(),
                                     rel,
                                     meta["bytes"],
                                     meta["sha256"],
@@ -986,7 +1072,7 @@ def model_sync(
                                 vres = _stage_remote_verified(
                                     local_source_path,
                                     str(n_obs["ssh_target"]),
-                                    str(node_targets[nid]["models_dir"]),
+                                    eff_dir,
                                     rel,
                                     meta["bytes"],
                                     meta["sha256"],
@@ -995,6 +1081,7 @@ def model_sync(
                             sync_actions.append({
                                 "node_id": nid,
                                 "relpath": rel,
+                                "models_dir": eff_dir,
                                 "model_ref": meta["model_ref"],
                                 "action": "synced",
                                 "source": source_kind,
@@ -1002,7 +1089,6 @@ def model_sync(
                                 "sha256": vres["sha256"],
                             })
 
-                # Re-probe affected nodes so prune_deprecated sees post-apply alignment
                 target_reprobe = [nid for nid in sorted(node_targets.keys()) if (norm_filter_node is None or nid == norm_filter_node)]
                 inspected.update(_inspect_all_nodes(target_reprobe))
 
@@ -1013,32 +1099,34 @@ def model_sync(
                     n_obs = inspected.get(nid) or {}
                     if n_obs.get("power_state") != "online":
                         continue
-                    for dmeta in per_node_deprecated.get(nid, []):
+                    for eff_dir, dmeta in per_node_deprecated.get(nid, []):
                         rel = dmeta["relpath"]
-                        d_obs = (n_obs.get("deprecated") or {}).get(rel) or {}
+                        d_obs = _obs_dep(n_obs, eff_dir, rel) or {}
                         if not d_obs.get("exists"):
                             continue
                         sup_ref = dmeta.get("superseded_by")
                         if sup_ref and not force:
-                            sup_reqs = [meta for mref, meta in per_node_required.get(nid, []) if mref == sup_ref]
-                            if sup_reqs and not all(_file_is_aligned((n_obs.get("files") or {}).get(m["relpath"]), m)[0] for m in sup_reqs):
+                            sup_reqs = [(sdir, meta) for mref, sdir, meta in per_node_required.get(nid, []) if mref == sup_ref]
+                            if sup_reqs and not all(_file_is_aligned(_obs_file(n_obs, sdir, m["relpath"]), m)[0] for sdir, m in sup_reqs):
                                 prune_actions.append({
                                     "node_id": nid,
                                     "relpath": rel,
+                                    "models_dir": eff_dir,
                                     "action": "skipped_superseding_model_not_aligned",
                                     "superseded_by": sup_ref,
                                 })
                                 continue
                         freed = _prune_file_on_node(
                             is_local=bool(n_obs.get("is_local")),
-                            local_models_dir=n_obs.get("local_dir"),
+                            local_models_dir=Path(eff_dir).expanduser() if n_obs.get("is_local") else None,
                             ssh_target=str(n_obs.get("ssh_target") or ""),
-                            remote_models_dir=str(node_targets[nid]["models_dir"]),
+                            remote_models_dir=eff_dir,
                             relpath=rel,
                         )
                         prune_actions.append({
                             "node_id": nid,
                             "relpath": rel,
+                            "models_dir": eff_dir,
                             "action": "pruned",
                             "freed_bytes": freed,
                             "superseded_by": sup_ref,
@@ -1047,8 +1135,12 @@ def model_sync(
                 target_reprobe = [nid for nid in sorted(node_targets.keys()) if (norm_filter_node is None or nid == norm_filter_node)]
                 inspected.update(_inspect_all_nodes(target_reprobe))
 
-    # Build final nodes & models matrix report
-    report_node_ids = [nid for nid in sorted(node_targets.keys()) if (norm_filter_node is None or nid == norm_filter_node)]
+    report_node_ids = [
+        nid
+        for nid in sorted(node_targets.keys())
+        if (norm_filter_node is None or nid == norm_filter_node)
+        and (not online_only or (inspected.get(nid) or {}).get("power_state") == "online")
+    ]
     nodes_report: list[dict] = []
     all_online_aligned = True
 
@@ -1060,26 +1152,28 @@ def model_sync(
         missing: list[str] = []
         mismatched: list[dict] = []
         dep_present: list[dict] = []
+        node_dirs_used = sorted({edir for _, edir, _ in per_node_required.get(nid, [])} | {nt["models_dir"]})
 
         if pstate == "online":
-            seen_r: set[str] = set()
-            for _mref, meta in per_node_required.get(nid, []):
+            seen_r: set[tuple[str, str]] = set()
+            for _mref, eff_dir, meta in per_node_required.get(nid, []):
                 rel = meta["relpath"]
-                if rel in seen_r:
+                if (eff_dir, rel) in seen_r:
                     continue
-                seen_r.add(rel)
-                ok_f, reason = _file_is_aligned((n_obs.get("files") or {}).get(rel), meta)
+                seen_r.add((eff_dir, rel))
+                ok_f, reason = _file_is_aligned(_obs_file(n_obs, eff_dir, rel), meta)
                 if not ok_f:
                     if reason == "missing":
                         missing.append(rel)
                     else:
-                        mismatched.append({"relpath": rel, "reason": reason})
-            for dmeta in per_node_deprecated.get(nid, []):
+                        mismatched.append({"relpath": rel, "models_dir": eff_dir, "reason": reason})
+            for eff_dir, dmeta in per_node_deprecated.get(nid, []):
                 rel = dmeta["relpath"]
-                d_obs = (n_obs.get("deprecated") or {}).get(rel) or {}
+                d_obs = _obs_dep(n_obs, eff_dir, rel) or {}
                 if d_obs.get("exists"):
                     dep_present.append({
                         "relpath": rel,
+                        "models_dir": eff_dir,
                         "bytes": int(d_obs.get("bytes") or 0),
                         "superseded_by": dmeta.get("superseded_by"),
                         "reason": dmeta.get("reason"),
@@ -1100,6 +1194,7 @@ def model_sync(
             "display_name": str(policy.get("display_name") or nid),
             "target_groups": nt["groups"],
             "models_dir": str(n_obs.get("resolved_models_dir") or nt["models_dir"]),
+            "models_dirs": node_dirs_used,
             "power_state": pstate,
             "alignment_status": align_st,
             "models_aligned": pstate == "online" and not missing and not mismatched,
@@ -1115,22 +1210,24 @@ def model_sync(
         if not isinstance(mspec, dict):
             continue
         mgroups = [str(g) for g in (mspec.get("target_groups") or [])]
+        mdir_by_group = mspec.get("models_dir_by_group") if isinstance(mspec.get("models_dir_by_group"), dict) else None
         mfiles = [f for f in (mspec.get("files") or []) if isinstance(f, dict)]
         node_states: dict[str, dict] = {}
         for nid in report_node_ids:
             nt = node_targets[nid]
-            if not set(mgroups).intersection(nt["groups"]):
+            eff_dir = _resolve_node_dir_for_groups(nt, mgroups, mdir_by_group)
+            if not eff_dir:
                 continue
             n_obs = inspected.get(nid) or {}
             pstate = str(n_obs.get("power_state") or "offline")
             if pstate != "online":
-                node_states[nid] = {"status": pstate, "missing_files": [], "mismatched_files": [], "deprecated_files": []}
+                node_states[nid] = {"status": pstate, "models_dir": eff_dir, "missing_files": [], "mismatched_files": [], "deprecated_files": []}
                 continue
             m_miss: list[str] = []
             m_mis: list[str] = []
             for fobj in mfiles:
                 rel = _validate_model_relpath(str(fobj.get("relpath") or ""))
-                ok_f, rsn = _file_is_aligned((n_obs.get("files") or {}).get(rel), all_files_meta[rel])
+                ok_f, rsn = _file_is_aligned(_obs_file(n_obs, eff_dir, rel), model_file_metas[(mref, rel)])
                 if not ok_f:
                     if rsn == "missing":
                         m_miss.append(rel)
@@ -1138,12 +1235,13 @@ def model_sync(
                         m_mis.append(f"{rel}:{rsn}")
             m_deps = [
                 dm["relpath"]
-                for dm in per_node_deprecated.get(nid, [])
-                if dm.get("superseded_by") == mref and ((n_obs.get("deprecated") or {}).get(dm["relpath"]) or {}).get("exists")
+                for d_dir, dm in per_node_deprecated.get(nid, [])
+                if dm.get("superseded_by") == mref and (_obs_dep(n_obs, d_dir, dm["relpath"]) or {}).get("exists")
             ]
             st = "drifted" if (m_miss or m_mis) else ("prunable_legacy" if m_deps else "aligned")
             node_states[nid] = {
                 "status": st,
+                "models_dir": eff_dir,
                 "missing_files": m_miss,
                 "mismatched_files": m_mis,
                 "deprecated_files": m_deps,
@@ -1155,6 +1253,7 @@ def model_sync(
             "capabilities": caps_by_model.get(mref, []),
             "upstream_repo": mspec.get("upstream_repo"),
             "target_groups": mgroups,
+            "models_dir_by_group": mdir_by_group,
             "file_count": len(mfiles),
             "total_bytes": sum(int(f.get("bytes") or 0) for f in mfiles),
             "node_states": node_states,
@@ -1165,6 +1264,7 @@ def model_sync(
         "observed_at": utc_now().isoformat(),
         "lock_file": str(lock_path),
         "mode": mode,
+        "online_only": bool(online_only),
         "verify_sha256": bool(verify_sha256),
         "all_online_aligned": all_online_aligned,
         "nodes": nodes_report,

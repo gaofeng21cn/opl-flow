@@ -265,6 +265,8 @@ class _LeaseModel(BaseModel):
     exclusive_tags: list[Annotated[StrictStr, Field(pattern=r"^[a-z0-9_-]{1,40}$")]] = Field(default_factory=list)
     capability: StrictStr | None = None
     service_id: StrictStr | None = None
+    owner_pid: Annotated[StrictInt, Field(ge=2)] | None = None
+    owner_host: StrictStr | None = None
 
     @field_validator("exclusive_tags")
     @classmethod
@@ -559,6 +561,67 @@ def audit_lease(
     store["audit"] = store["audit"][-200:]
 
 
+def resolve_explicit_owner_pid(owner_pid: int | None = None) -> int | None:
+    import os
+
+    if owner_pid is not None and not isinstance(owner_pid, bool):
+        return int(owner_pid) if int(owner_pid) > 1 else None
+    raw = os.environ.get("OPL_FLEET_OWNER_PID", "").strip()
+    if raw:
+        try:
+            parsed = int(raw)
+            return parsed if parsed > 1 else None
+        except ValueError:
+            return None
+    return None
+
+
+def _is_local_pid_dead(pid: int) -> bool:
+    import errno
+    import os
+
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+        return False
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    except OSError as exc:
+        return exc.errno == errno.ESRCH
+
+
+def _lease_has_dead_local_owner_pid(lease: dict[str, Any]) -> bool:
+    import socket
+
+    owner_host = str(lease.get("owner_host") or "").strip()
+    owner_pid = lease.get("owner_pid")
+    if not owner_host or isinstance(owner_pid, bool) or not isinstance(owner_pid, int) or owner_pid <= 1:
+        return False
+    local_candidates: set[str] = set()
+    try:
+        local_candidates.add(fleet_common.node_identity().lower())
+    except FleetError:
+        pass
+    try:
+        short_h = socket.gethostname().split(".")[0].strip()
+        if short_h:
+            local_candidates.add(short_h.lower())
+            local_candidates.add(normalize_node_id(short_h).lower())
+    except Exception:
+        pass
+    norm_oh = owner_host.lower()
+    try:
+        norm_oh_id = normalize_node_id(owner_host).lower()
+    except FleetError:
+        norm_oh_id = norm_oh
+    if norm_oh not in local_candidates and norm_oh_id not in local_candidates:
+        return False
+    return _is_local_pid_dead(owner_pid)
+
+
 def reap_expired_leases(
     store: dict[str, Any],
     *,
@@ -579,6 +642,16 @@ def reap_expired_leases(
                 lease=lease,
                 now=now,
                 reason="ttl-expired",
+            )
+            reaped.append(lease)
+        elif _lease_has_dead_local_owner_pid(lease):
+            del records[lid]
+            audit_lease(
+                store,
+                event="reap",
+                lease=lease,
+                now=now,
+                reason="owner-pid-dead",
             )
             reaped.append(lease)
     if reaped or "lease_records" in store:
@@ -657,12 +730,25 @@ def build_lease(
     slots: int = 1,
     exclusive_node: bool = True,
     exclusive_tags: Any = None,
+    owner_pid: int | None = None,
+    owner_host: str | None = None,
 ) -> dict[str, Any]:
     if isinstance(slots, bool) or not isinstance(slots, int) or not 1 <= slots <= MAX_NODE_SLOTS:
         raise FleetError(f"lease slots must be between 1 and {MAX_NODE_SLOTS}")
     if not isinstance(exclusive_node, bool):
         raise FleetError("lease exclusive_node must be a boolean")
     normalized_tags = normalize_exclusive_tags(exclusive_tags)
+    eff_pid = resolve_explicit_owner_pid(owner_pid)
+    eff_host: str | None = None
+    if eff_pid is not None:
+        if owner_host:
+            eff_host = normalize_node_id(owner_host)
+        else:
+            try:
+                eff_host = fleet_common.node_identity()
+            except FleetError:
+                import socket
+                eff_host = normalize_node_id(socket.gethostname().split(".")[0])
     lease = {
         "lease_id": str(uuid.uuid4()),
         "generation": generation,
@@ -687,6 +773,7 @@ def build_lease(
         "exclusive_node": exclusive_node,
         "exclusive_tags": normalized_tags,
         **({"worker_binding": dict(worker_binding)} if worker_binding else {}),
+        **({"owner_pid": eff_pid, "owner_host": eff_host} if eff_pid is not None and eff_host else {}),
     }
     return validate_lease(lease)
 
@@ -717,6 +804,8 @@ def acquire_lease_record(
     now: dt.datetime | None = None,
     dispatch_adapter_name: str = "lease-only",
     worker_binding: dict[str, str] | None = None,
+    owner_pid: int | None = None,
+    owner_host: str | None = None,
 ) -> dict[str, Any]:
     observed = now or utc_now()
     node_id = normalize_node_id(node_id)
@@ -859,6 +948,8 @@ def acquire_lease_record(
             slots=resolved_slots,
             exclusive_node=resolved_exclusive_node,
             exclusive_tags=effective_tags,
+            owner_pid=owner_pid,
+            owner_host=owner_host,
         )
         records[str(lease["lease_id"])] = lease
         store["leases"] = project_primary_leases(records)

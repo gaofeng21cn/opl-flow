@@ -31,5 +31,12 @@ jobs:
             pyproject.toml
       - name: Install Python dependencies
         run: uv sync --frozen --group dev
+      - name: Build and test native opl-fleet-core
+        run: |
+          if ! dpkg -s libsqlite3-dev >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends libsqlite3-dev
+          fi
+          cargo test --manifest-path native/opl-fleet-core/Cargo.toml
+          cargo build --release --manifest-path native/opl-fleet-core/Cargo.toml
       - name: Run core verification
         run: bash scripts/verify.sh core

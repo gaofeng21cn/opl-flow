@@ -8,9 +8,12 @@ tenacity lock-contention retries, and lossless legacy JSON migration.
 from __future__ import annotations
 
 import contextlib
+import datetime as dt
+import gzip
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import threading
 from pathlib import Path
@@ -1040,15 +1043,118 @@ def run_history_db_paths(state_root: Path) -> tuple[Path, Path]:
     )
 
 
+DEFAULT_ARCHIVE_RETENTION_MONTHS = 3
+_ARCHIVE_BUCKET_RE = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])$")
+
+
 def run_history_archive_dir(state_root: Path) -> Path:
     return state_root / "controller/run_history_archive"
 
 
 def _archive_month_bucket(started_at: str) -> str:
     candidate = str(started_at or "").strip()
-    if len(candidate) >= 7 and candidate[4] == "-" and candidate[:4].isdigit() and candidate[5:7].isdigit():
+    if len(candidate) >= 7 and _ARCHIVE_BUCKET_RE.fullmatch(candidate[:7]):
         return candidate[:7]
     return "unknown"
+
+
+def _resolve_archive_retention_months(explicit: int | None = None) -> int:
+    if explicit is not None:
+        return max(1, int(explicit))
+    raw = os.environ.get("OPL_FLEET_ARCHIVE_RETENTION_MONTHS", "").strip()
+    if raw:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            pass
+    return DEFAULT_ARCHIVE_RETENTION_MONTHS
+
+
+def compress_and_prune_run_history_archives(
+    state_root: Path,
+    *,
+    now: dt.datetime | None = None,
+    retention_months: int | None = None,
+) -> dict[str, Any]:
+    """Gzip non-current-month `YYYY-MM.jsonl` archives to `.jsonl.gz` and prune expired months."""
+    observed = (now or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
+    eff_retention = _resolve_archive_retention_months(retention_months)
+    current_bucket = f"{observed.year:04d}-{observed.month:02d}"
+    cur_idx = observed.year * 12 + (observed.month - 1)
+    cutoff_idx = cur_idx - eff_retention
+    archive_dir = run_history_archive_dir(state_root)
+    if not archive_dir.is_dir():
+        return {
+            "current_month": current_bucket,
+            "retention_months": eff_retention,
+            "compressed": [],
+            "pruned": [],
+        }
+
+    compressed: list[str] = []
+    pruned: list[str] = []
+
+    # 1. Prune expired monthly archives (.jsonl and .jsonl.gz) older than retention window.
+    for fp in sorted(archive_dir.iterdir()):
+        if not fp.is_file() or fp.is_symlink():
+            continue
+        name = fp.name
+        if name.endswith(".jsonl.gz"):
+            bucket = name[:-9]
+        elif name.endswith(".jsonl"):
+            bucket = name[:-6]
+        else:
+            continue
+        m = _ARCHIVE_BUCKET_RE.fullmatch(bucket)
+        if not m:
+            continue
+        b_idx = int(m.group(1)) * 12 + (int(m.group(2)) - 1)
+        if b_idx < cutoff_idx:
+            with contextlib.suppress(OSError):
+                fp.unlink()
+                pruned.append(name)
+
+    # 2. Gzip remaining non-current-month plain .jsonl files atomically with readback verification.
+    for plain_fp in sorted(archive_dir.glob("*.jsonl")):
+        if not plain_fp.is_file() or plain_fp.is_symlink():
+            continue
+        bucket = plain_fp.name[:-6]
+        if bucket == current_bucket or not _ARCHIVE_BUCKET_RE.fullmatch(bucket):
+            continue
+        gz_fp = archive_dir / f"{bucket}.jsonl.gz"
+        tmp_gz = archive_dir / f".{bucket}.jsonl.gz.{os.getpid()}.tmp"
+        try:
+            existing_bytes = b""
+            if gz_fp.is_file():
+                with gzip.open(gz_fp, "rb") as gzr:
+                    existing_bytes = gzr.read()
+                    if existing_bytes and not existing_bytes.endswith(b"\n"):
+                        existing_bytes += b"\n"
+            new_bytes = plain_fp.read_bytes()
+            combined_payload = existing_bytes + new_bytes
+            fd = os.open(tmp_gz, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as raw_out:
+                with gzip.GzipFile(filename=f"{bucket}.jsonl", mode="wb", fileobj=raw_out, mtime=0) as gzw:
+                    gzw.write(combined_payload)
+                raw_out.flush()
+                os.fsync(raw_out.fileno())
+            os.replace(tmp_gz, gz_fp)
+            runtime.chmod_best_effort(gz_fp, 0o600)
+            with gzip.open(gz_fp, "rb") as verify_fh:
+                verified_len = len(verify_fh.read())
+            if verified_len == len(combined_payload):
+                plain_fp.unlink(missing_ok=True)
+                compressed.append(gz_fp.name)
+        except OSError:
+            with contextlib.suppress(OSError):
+                tmp_gz.unlink(missing_ok=True)
+
+    return {
+        "current_month": current_bucket,
+        "retention_months": eff_retention,
+        "compressed": compressed,
+        "pruned": pruned,
+    }
 
 
 def _append_cold_archive_records(state_root: Path, raw_json_rows: list[tuple[str, str]]) -> None:
@@ -1074,6 +1180,8 @@ def _append_cold_archive_records(state_root: Path, raw_json_rows: list[tuple[str
                 os.close(fd)
             raise
         runtime.chmod_best_effort(archive_file, 0o600)
+    with contextlib.suppress(Exception):
+        compress_and_prune_run_history_archives(state_root)
 
 
 def append_run_history_sqlite(
@@ -1222,9 +1330,22 @@ def read_run_history_sqlite(
     seen_ids = {str(item.get("run_id") or "") for item in hot_rows}
     remaining = capped - len(hot_rows)
     archived_matches: list[dict[str, Any]] = []
-    for archive_file in sorted(archive_dir.glob("*.jsonl"), reverse=True):
+    archive_candidates: list[tuple[str, int, Path]] = []
+    for cand in archive_dir.iterdir():
+        if not cand.is_file() or cand.is_symlink():
+            continue
+        if cand.name.endswith(".jsonl"):
+            archive_candidates.append((cand.name[:-6], 1, cand))
+        elif cand.name.endswith(".jsonl.gz"):
+            archive_candidates.append((cand.name[:-9], 0, cand))
+    archive_candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    for _bucket, _is_plain, archive_file in archive_candidates:
         try:
-            raw_lines = archive_file.read_text(encoding="utf-8").splitlines()
+            if archive_file.name.endswith(".jsonl.gz"):
+                with gzip.open(archive_file, "rt", encoding="utf-8") as gz_fh:
+                    raw_lines = gz_fh.read().splitlines()
+            else:
+                raw_lines = archive_file.read_text(encoding="utf-8").splitlines()
         except OSError:
             continue
         for line in reversed(raw_lines):

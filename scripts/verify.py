@@ -71,6 +71,7 @@ CORE_TEST_MODULES = (
     "tests/test_opl_fleet_native_core.py",
     "tests/test_fleet_workload.py",
     "tests/test_fleet_gpu.py",
+    "tests/test_opl_fleet_client.py",
     "tests/test_fleet_burst_adapters.py",
 )
 
@@ -323,7 +324,27 @@ def check_all_tests_registered(repo_root: Path) -> list[str]:
     ]
 
 
+def ensure_native_core_built(repo_root: Path) -> list[str]:
+    import shutil
+
+    native_bin = repo_root / "native/opl-fleet-core/target/release/opl-fleet-core"
+    manifest = repo_root / "native/opl-fleet-core/Cargo.toml"
+    if native_bin.is_file() or not manifest.is_file():
+        return []
+    cargo = shutil.which("cargo")
+    if not cargo:
+        return []
+    cp = subprocess.run(
+        [cargo, "build", "--release", "--manifest-path", str(manifest)],
+        cwd=repo_root, check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    return [] if cp.returncode == 0 else ["native opl-fleet-core build failed: " + (cp.stdout + cp.stderr).strip()]
+
+
 def check_contract_tests(repo_root: Path, lane: str) -> list[str]:
+    build_errs = ensure_native_core_built(repo_root)
+    if build_errs:
+        return build_errs
     result = subprocess.run(
         [sys.executable, "-m", "unittest", "-v", *contract_test_modules(lane)],
         cwd=repo_root, check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,

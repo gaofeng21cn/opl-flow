@@ -1489,14 +1489,68 @@ def reconcile(*, report: bool, install_required: bool) -> dict[str, Any]:
             )
         except FleetError as exc:
             notes.append(f"remote receipt report skipped: {exc}")
-    atomic_json(
-        STATE_ROOT / "reconcile-notes.json",
-        {
-            "schema": "opl_fleet_reconcile_notes.v1",
-            "updated_at": receipt.get("updated_at"),
-            "notes": notes,
-        },
-    )
+
+    try:
+        from .. import opl_state_store as _state_store
+    except (ImportError, ValueError):
+        import opl_state_store as _state_store
+    try:
+        archive_summary = _state_store.compress_and_prune_run_history_archives(STATE_ROOT)
+        if archive_summary["compressed"] or archive_summary["pruned"]:
+            notes.append(
+                f"run_history_archive maintenance: compressed={len(archive_summary['compressed'])} "
+                f"pruned={len(archive_summary['pruned'])}"
+            )
+    except Exception as exc:
+        archive_summary = {"error": str(exc)}
+        notes.append(f"run_history_archive maintenance skipped: {exc}")
+
+    passive_model_sync: dict[str, Any] | None = None
+    lock_candidate = fleet_common.CONTROL_ROOT / "models.lock.json"
+    if report and lock_candidate.is_file():
+        from . import fleet_model_cache
+
+        try:
+            sync_doc = fleet_model_cache.model_sync(check=True, apply=False, online_only=True, lock_file=lock_candidate)
+            online_nodes = [str(n.get("node_id")) for n in (sync_doc.get("nodes") or []) if isinstance(n, dict)]
+            drifted_online = [
+                {
+                    "node_id": n.get("node_id"),
+                    "missing_files": n.get("missing_files", []),
+                    "mismatched_files": n.get("mismatched_files", []),
+                }
+                for n in (sync_doc.get("nodes") or [])
+                if isinstance(n, dict) and not n.get("models_aligned", True)
+            ]
+            passive_model_sync = {
+                "schema": "opl_fleet_passive_model_check.v1",
+                "observed_at": sync_doc.get("observed_at"),
+                "wol_forbidden": True,
+                "online_only": True,
+                "all_online_aligned": bool(sync_doc.get("all_online_aligned", True)),
+                "checked_online_nodes": online_nodes,
+                "drifted_online_nodes": drifted_online,
+                "model_count": len(sync_doc.get("models") or []),
+            }
+            notes.append(
+                f"passive online model sync check: online_nodes={len(online_nodes)} "
+                f"aligned={passive_model_sync['all_online_aligned']} drifted={len(drifted_online)}"
+            )
+        except FleetError as exc:
+            passive_model_sync = {"schema": "opl_fleet_passive_model_check.v1", "wol_forbidden": True, "error": str(exc)}
+            notes.append(f"passive online model sync check skipped: {exc}")
+
+    notes_payload: dict[str, Any] = {
+        "schema": "opl_fleet_reconcile_notes.v1",
+        "updated_at": receipt.get("updated_at"),
+        "notes": notes,
+        "archive_maintenance": archive_summary,
+    }
+    if passive_model_sync is not None:
+        notes_payload["passive_model_sync"] = passive_model_sync
+    atomic_json(STATE_ROOT / "reconcile-notes.json", notes_payload)
+    if report and passive_model_sync is not None:
+        return {**receipt, "passive_model_sync": passive_model_sync}
     return receipt
 
 def join(args: argparse.Namespace) -> int:

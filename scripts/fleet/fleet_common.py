@@ -300,6 +300,8 @@ LEASE_OPTIONAL_FIELDS = {
     "exclusive_tags",
     "capability",
     "service_id",
+    "owner_pid",
+    "owner_host",
 }
 
 RECEIPT_FIELDS = {
