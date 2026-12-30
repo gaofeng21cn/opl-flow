@@ -336,6 +336,7 @@ fn read_json_object(path: &Path) -> Result<Map<String, Value>, DispatchOutcome> 
     }
 }
 
+#[derive(Clone)]
 struct RuntimeContext {
     fleet_root: PathBuf,
     state_root: PathBuf,
@@ -708,6 +709,62 @@ fn load_lease_store(state_root: &Path) -> Result<LeaseStoreData, DispatchOutcome
         records,
         audit,
     })
+}
+
+fn load_lease_records_only(state_root: &Path) -> Result<Vec<Map<String, Value>>, DispatchOutcome> {
+    let db_path = state_root.join("controller/leases.sqlite3");
+    let legacy_path = state_root.join("controller/leases.json");
+    if !db_path.is_file() {
+        if legacy_path.is_file() {
+            return Err(DispatchOutcome::Fallback);
+        }
+        return Ok(Vec::new());
+    }
+    let mut conn = SqliteConn::open(&db_path, false, true)
+        .map_err(|_| DispatchOutcome::FleetErr(format!("lease store is unreadable: {}", db_path.display())))?;
+    conn.begin(false)
+        .map_err(|_| DispatchOutcome::FleetErr(format!("lease store is unreadable: {}", db_path.display())))?;
+    let tbl_exists = {
+        let chk = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='leases'")
+            .map_err(|_| DispatchOutcome::FleetErr(format!("lease store is unreadable: {}", db_path.display())))?;
+        chk.step_row()
+            .map_err(|_| DispatchOutcome::FleetErr(format!("lease store is unreadable: {}", db_path.display())))?
+    };
+    if !tbl_exists {
+        let _ = conn.commit();
+        return Ok(Vec::new());
+    }
+    if has_legacy_node_pk(&conn).map_err(|_| DispatchOutcome::Fallback)? {
+        let _ = conn.commit();
+        return Err(DispatchOutcome::Fallback);
+    }
+    let mut records: Vec<Map<String, Value>> = Vec::new();
+    {
+        let stmt = conn
+            .prepare("SELECT record_json FROM leases ORDER BY node_id ASC, generation ASC, lease_id ASC")
+            .map_err(|_| DispatchOutcome::FleetErr(format!("lease store is unreadable: {}", db_path.display())))?;
+        while stmt
+            .step_row()
+            .map_err(|_| DispatchOutcome::FleetErr(format!("lease store is unreadable: {}", db_path.display())))?
+        {
+            let raw_json = stmt
+                .col_str(0)
+                .map_err(|_| DispatchOutcome::FleetErr("lease store is invalid".to_string()))?;
+            let val: Value = serde_json::from_str(&raw_json)
+                .map_err(|_| DispatchOutcome::FleetErr(format!("lease store is unreadable: {}", db_path.display())))?;
+            match val {
+                Value::Object(mut obj) => {
+                    ensure_lease_defaults(&mut obj);
+                    records.push(obj);
+                }
+                _ => return Err(DispatchOutcome::FleetErr("lease store is invalid".to_string())),
+            }
+        }
+    }
+    let _ = conn.commit();
+    sort_lease_records(&mut records);
+    Ok(records)
 }
 
 fn save_lease_store(state_root: &Path, store: &mut LeaseStoreData) -> Result<(), DispatchOutcome> {

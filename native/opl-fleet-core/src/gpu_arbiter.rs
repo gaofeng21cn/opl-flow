@@ -1,13 +1,13 @@
 use crate::sqlite_ffi::FileFlock;
 use crate::{
     append_audit, build_wol_magic_packet, check_controller_guard, expand_tilde, format_utc_micros,
-    load_lease_store, normalize_node_id, now_utc_micros, parse_utc_micros, public_lease,
-    random_hex_16, read_json_object, save_lease_store, set_tcp_keepalive, split_flag,
+    load_lease_records_only, load_lease_store, normalize_node_id, now_utc_micros, parse_utc_micros,
+    public_lease, random_hex_16, read_json_object, save_lease_store, set_tcp_keepalive, split_flag,
     validate_owner_task, write_atomic_json_0600, write_lease_cache_best_effort, DispatchOutcome,
     RuntimeContext, LEASE_SCHEMA_V3,
 };
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::{Read, Write};
@@ -41,6 +41,9 @@ pub enum GpuCommand {
         node_id: Option<String>,
         fresh: bool,
         probe_only: bool,
+    },
+    GpuDemand {
+        service_id: Option<String>,
     },
     GpuAcquire {
         workload: String,
@@ -178,6 +181,26 @@ pub fn parse_gpu_or_cap_cli(cmd: &str, args: &[String], start_idx: usize) -> Res
                 fresh,
                 probe_only,
             })
+        }
+        ("gpu", "demand") => {
+            let mut service_id: Option<String> = None;
+            while i < args.len() {
+                let a = &args[i];
+                if !a.starts_with('-') {
+                    if service_id.is_some() {
+                        return Err(DispatchOutcome::FleetErr("unexpected positional argument".to_string()));
+                    }
+                    service_id = Some(a.clone());
+                } else {
+                    let (flag, inline) = split_flag(a);
+                    match flag {
+                        "--service" => service_id = Some(next_val(args, &mut i, inline)?),
+                        _ => return Err(DispatchOutcome::FleetErr(format!("unknown gpu demand option: {flag}"))),
+                    }
+                }
+                i += 1;
+            }
+            Ok(GpuCommand::GpuDemand { service_id })
         }
         ("gpu", "evict") => {
             let mut node_id: Option<String> = None;
@@ -1087,10 +1110,12 @@ fn infer_lease_capability_and_service(rec: &Map<String, Value>) -> (Option<Strin
     let mut cap = rec
         .get("capability")
         .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
         .map(|s| s.to_string());
     let mut svc = rec
         .get("service_id")
         .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
         .map(|s| s.to_string());
     if cap.is_none() {
         if let Some(th) = rec.get("owner_thread").and_then(|v| v.as_str()) {
@@ -1114,11 +1139,453 @@ fn infer_lease_capability_and_service(rec: &Map<String, Value>) -> (Option<Strin
             }
         }
     }
+    if svc.is_none() {
+        if let Some(owner_lc) = rec.get("owner_task").and_then(|v| v.as_str()).map(|s| s.to_ascii_lowercase()) {
+            if owner_lc.contains("tts") || owner_lc.contains("voice") || owner_lc.contains("voxcpm") {
+                svc = Some("tts".to_string());
+            } else if owner_lc.contains("comfy") || owner_lc.contains("image") || owner_lc.contains("chroma") {
+                svc = Some("comfy".to_string());
+            } else if owner_lc.contains("rp-llm") || owner_lc.contains("tavern-llm") {
+                svc = Some("rp-llm".to_string());
+            }
+        }
+    }
     (cap, svc)
 }
 
 fn gpu_demand_path(state_root: &Path) -> PathBuf {
     state_root.join("controller/gpu_demand.json")
+}
+
+#[derive(Debug, Clone)]
+struct HolderCardInfo {
+    node_id: String,
+    lease_prio: i64,
+    is_bg: bool,
+    node_prio: i64,
+    svc_busy: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ServiceYieldDirective {
+    service_id: String,
+    held_cards: usize,
+    held_nodes: Vec<String>,
+    target_max_cards: usize,
+    yield_nodes: Vec<String>,
+    retain_nodes: Vec<String>,
+    yield_mode: String,
+    yield_reason: String,
+    waiting_services: Vec<String>,
+    waiting_capabilities: Vec<String>,
+}
+
+impl ServiceYieldDirective {
+    fn to_json(&self) -> Value {
+        json!({
+            "service_id": self.service_id,
+            "held_cards": self.held_cards,
+            "held_nodes": self.held_nodes,
+            "target_max_cards": self.target_max_cards,
+            "yield_nodes": self.yield_nodes,
+            "retain_nodes": self.retain_nodes,
+            "yield_mode": self.yield_mode,
+            "yield_reason": self.yield_reason,
+            "waiting_services": self.waiting_services,
+            "waiting_capabilities": self.waiting_capabilities,
+        })
+    }
+}
+
+fn load_cached_snapshot_nodes_for_state_root(state_root: &Path) -> Vec<Value> {
+    let mut candidates: Vec<PathBuf> = Vec::with_capacity(3);
+    if let Ok(explicit) = env::var("OPL_FLEET_GPU_SNAPSHOT_PATH") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            let home = env::var("HOME").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("/tmp"));
+            candidates.push(expand_tilde(trimmed, &home));
+        }
+    }
+    candidates.push(state_root.join("gpu_status_snapshot.json"));
+    if let Ok(home_str) = env::var("HOME") {
+        if !home_str.trim().is_empty() {
+            candidates.push(PathBuf::from(home_str).join(".local/state/opl-fleet/gpu_status_snapshot.json"));
+        }
+    }
+    for p in candidates {
+        if let Ok(raw) = fs::read_to_string(&p) {
+            if let Ok(doc) = serde_json::from_str::<Value>(&raw) {
+                if doc.get("schema").and_then(|v| v.as_str()) == Some(GPU_STATUS_SCHEMA) {
+                    if let Some(arr) = doc.get("nodes").and_then(|v| v.as_array()) {
+                        return arr.clone();
+                    }
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn compute_demand_and_directives(
+    state_root: &Path,
+    specs_opt: Option<&[CudaNodeSpec]>,
+    snap_nodes_opt: Option<&[Value]>,
+    snap_leased_nodes_opt: Option<&HashSet<String>>,
+    active_records: &[Map<String, Value>],
+    tickets: &[Value],
+    now_us: i64,
+) -> (Value, BTreeMap<String, ServiceYieldDirective>) {
+    let owned_snap = if snap_nodes_opt.is_none() {
+        load_cached_snapshot_nodes_for_state_root(state_root)
+    } else {
+        Vec::new()
+    };
+    let snap_nodes: &[Value] = snap_nodes_opt.unwrap_or(&owned_snap);
+
+    let mut node_prio_map: HashMap<String, i64> = HashMap::new();
+    let mut logical_to_node: HashMap<String, String> = HashMap::new();
+    if let Some(specs) = specs_opt {
+        for sp in specs {
+            node_prio_map.insert(sp.node_id.clone(), sp.priority);
+            logical_to_node.insert(sp.node_id.clone(), sp.node_id.clone());
+            logical_to_node.insert(sp.logical_node_id.clone(), sp.node_id.clone());
+        }
+    }
+    for sn in snap_nodes {
+        if let Some(nid) = sn.get("node_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            let prio = sn.get("priority").and_then(|v| v.as_i64()).unwrap_or(500);
+            node_prio_map.entry(nid.to_string()).or_insert(prio);
+            logical_to_node.entry(nid.to_string()).or_insert_with(|| nid.to_string());
+            if let Some(lid) = sn.get("logical_node_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                logical_to_node.entry(lid.to_string()).or_insert_with(|| nid.to_string());
+            }
+        }
+    }
+
+    let mut leased_nodes_set: HashSet<String> = HashSet::new();
+    let mut holders_by_svc: BTreeMap<String, BTreeMap<String, HolderCardInfo>> = BTreeMap::new();
+    for rec in active_records {
+        let exp_ok = rec
+            .get("expires_at")
+            .and_then(|v| v.as_str())
+            .and_then(|s| parse_utc_micros(s).ok())
+            .map(|exp| exp > now_us)
+            .unwrap_or(false);
+        if !exp_ok {
+            continue;
+        }
+        let excl = rec.get("exclusive_node").and_then(|v| v.as_bool()).unwrap_or(true);
+        let has_gpu_tag = rec
+            .get("exclusive_tags")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().any(|x| x.as_str() == Some("gpu-exclusive")))
+            .unwrap_or(false);
+        if !excl && !has_gpu_tag {
+            continue;
+        }
+        let nid = match rec.get("node_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            Some(s) => s.to_string(),
+            None => continue,
+        };
+        leased_nodes_set.insert(nid.clone());
+        let (_, svc_opt) = infer_lease_capability_and_service(rec);
+        let svc_id = match svc_opt {
+            Some(s) if !s.is_empty() => s,
+            _ => continue,
+        };
+        let lease_prio = rec.get("priority").and_then(|v| v.as_i64()).unwrap_or(500);
+        let lease_wc = rec.get("workload_class").and_then(|v| v.as_str()).unwrap_or("foreground");
+        let is_bg = lease_prio < 500 || lease_wc == "background";
+        let node_prio = node_prio_map.get(&nid).copied().unwrap_or(500);
+        let svc_busy = snap_nodes
+            .iter()
+            .find(|n| n.get("node_id").and_then(|v| v.as_str()) == Some(nid.as_str()))
+            .and_then(|n| n.get("services").and_then(|v| v.as_array()))
+            .and_then(|arr| arr.iter().find(|s| s.get("id").and_then(|v| v.as_str()) == Some(svc_id.as_str())))
+            .map(|s| {
+                s.get("busy").and_then(|v| v.as_bool()).unwrap_or(false)
+                    || s.get("state").and_then(|v| v.as_str()) == Some("busy")
+            })
+            .unwrap_or(true);
+        let svc_map = holders_by_svc.entry(svc_id).or_default();
+        svc_map
+            .entry(nid.clone())
+            .and_modify(|existing| {
+                existing.lease_prio = existing.lease_prio.min(lease_prio);
+                existing.is_bg = existing.is_bg || is_bg;
+                existing.svc_busy = existing.svc_busy && svc_busy;
+            })
+            .or_insert(HolderCardInfo {
+                node_id: nid,
+                lease_prio,
+                is_bg,
+                node_prio,
+                svc_busy,
+            });
+    }
+
+    let mut online_node_ids: Vec<String> = Vec::new();
+    let mut seen_online: HashSet<String> = HashSet::new();
+    if !snap_nodes.is_empty() {
+        for sn in snap_nodes {
+            if let Some(nid) = sn.get("node_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                if sn.get("power_state").and_then(|v| v.as_str()) == Some("online")
+                    || leased_nodes_set.contains(nid)
+                {
+                    if seen_online.insert(nid.to_string()) {
+                        online_node_ids.push(nid.to_string());
+                    }
+                }
+            }
+        }
+    } else if let Some(specs) = specs_opt {
+        for sp in specs {
+            if leased_nodes_set.contains(&sp.node_id) || sp.offline_state != "sleeping" {
+                if seen_online.insert(sp.node_id.clone()) {
+                    online_node_ids.push(sp.node_id.clone());
+                }
+            }
+        }
+    }
+    for ln in &leased_nodes_set {
+        if seen_online.insert(ln.clone()) {
+            online_node_ids.push(ln.clone());
+        }
+    }
+
+    let mut free_online_gpu_count: usize = 0;
+    for nid in &online_node_ids {
+        if leased_nodes_set.contains(nid) {
+            continue;
+        }
+        let externally_busy = snap_nodes
+            .iter()
+            .find(|n| n.get("node_id").and_then(|v| v.as_str()) == Some(nid.as_str()))
+            .map(|sn| {
+                let snap_had_lease = match snap_leased_nodes_opt {
+                    Some(set) => set.contains(nid),
+                    None => sn
+                        .get("active_leases")
+                        .and_then(|v| v.as_array())
+                        .map(|a| !a.is_empty())
+                        .unwrap_or(false),
+                };
+                !snap_had_lease && node_busy_reason(sn).is_some()
+            })
+            .unwrap_or(false);
+        if !externally_busy {
+            free_online_gpu_count += 1;
+        }
+    }
+
+    let mut all_waiting_svcs = BTreeSet::new();
+    let mut all_waiting_caps = BTreeSet::new();
+    for t in tickets {
+        if let Some(sid) = t.get("service_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            all_waiting_svcs.insert(sid.to_string());
+            let cap_label = t
+                .get("capability")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(sid);
+            all_waiting_caps.insert(cap_label.to_string());
+        }
+    }
+    let waiting_svcs_vec: Vec<String> = all_waiting_svcs.into_iter().collect();
+    let waiting_caps_vec: Vec<String> = all_waiting_caps.into_iter().collect();
+
+    let resolve_req_node = |raw_req: &str| -> Option<String> {
+        let trimmed = raw_req.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+            return None;
+        }
+        if let Some(mapped) = logical_to_node.get(trimmed) {
+            return Some(mapped.clone());
+        }
+        if let Ok(norm) = normalize_node_id(trimmed) {
+            if let Some(mapped) = logical_to_node.get(&norm) {
+                return Some(mapped.clone());
+            }
+            return Some(norm);
+        }
+        None
+    };
+
+    let mut directives: BTreeMap<String, ServiceYieldDirective> = BTreeMap::new();
+    for (svc_id, card_map) in &holders_by_svc {
+        let cards: Vec<HolderCardInfo> = card_map.values().cloned().collect();
+        let held_cards = cards.len();
+        if held_cards == 0 || tickets.is_empty() {
+            continue;
+        }
+        let held_set: HashSet<&str> = cards.iter().map(|c| c.node_id.as_str()).collect();
+        let mut cross_tickets: Vec<&Value> = Vec::new();
+        let mut pinned_targets: HashSet<String> = HashSet::new();
+        for t in tickets {
+            let t_svc = match t.get("service_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                Some(s) => s,
+                None => continue,
+            };
+            if t_svc == svc_id {
+                continue;
+            }
+            let t_held = holders_by_svc.get(t_svc).map(|m| m.len()).unwrap_or(0);
+            let req_norm = t
+                .get("requested_node")
+                .and_then(|v| v.as_str())
+                .and_then(&resolve_req_node);
+            let pins_our_card = req_norm
+                .as_deref()
+                .map(|rn| held_set.contains(rn))
+                .unwrap_or(false);
+            if t_held == 0 || pins_our_card {
+                if let Some(rn) = req_norm {
+                    if held_set.contains(rn.as_str()) {
+                        pinned_targets.insert(rn);
+                    }
+                }
+                cross_tickets.push(t);
+            }
+        }
+        if cross_tickets.is_empty() {
+            continue;
+        }
+
+        let collect_wait_meta = |subset: &[&Value]| -> (Vec<String>, Vec<String>) {
+            let mut ws = BTreeSet::new();
+            let mut wc = BTreeSet::new();
+            for t in subset {
+                if let Some(sid) = t.get("service_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    ws.insert(sid.to_string());
+                    let cl = t
+                        .get("capability")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(sid);
+                    wc.insert(cl.to_string());
+                }
+            }
+            (ws.into_iter().collect(), wc.into_iter().collect())
+        };
+
+        if held_cards >= 2 {
+            let mut sorted = cards.clone();
+            sorted.sort_by(|a, b| {
+                let a_unpinned = !pinned_targets.contains(&a.node_id);
+                let b_unpinned = !pinned_targets.contains(&b.node_id);
+                a_unpinned
+                    .cmp(&b_unpinned)
+                    .then_with(|| a.svc_busy.cmp(&b.svc_busy))
+                    .then_with(|| a.node_prio.cmp(&b.node_prio))
+                    .then_with(|| a.node_id.cmp(&b.node_id))
+            });
+            let yield_count = held_cards - 1;
+            let yield_nodes: Vec<String> = sorted[..yield_count].iter().map(|c| c.node_id.clone()).collect();
+            let retain_nodes: Vec<String> = sorted[yield_count..].iter().map(|c| c.node_id.clone()).collect();
+            let mut held_ordered = retain_nodes.clone();
+            held_ordered.extend(yield_nodes.clone());
+            let (ws, wc) = collect_wait_meta(&cross_tickets);
+            directives.insert(
+                svc_id.clone(),
+                ServiceYieldDirective {
+                    service_id: svc_id.clone(),
+                    held_cards,
+                    held_nodes: held_ordered,
+                    target_max_cards: 1,
+                    yield_nodes,
+                    retain_nodes,
+                    yield_mode: "scale_down_to_one".to_string(),
+                    yield_reason: "cross_service_demand_scale_down_to_one".to_string(),
+                    waiting_services: ws,
+                    waiting_capabilities: wc,
+                },
+            );
+        } else if held_cards == 1 {
+            let card = &cards[0];
+            if card.is_bg {
+                let mut fg_subset: Vec<&Value> = Vec::new();
+                let mut pinned_here = false;
+                for t in &cross_tickets {
+                    let t_prio = t.get("priority").and_then(|v| v.as_i64()).unwrap_or(500);
+                    if t_prio < 500 || t_prio <= card.lease_prio {
+                        continue;
+                    }
+                    let req_norm = t
+                        .get("requested_node")
+                        .and_then(|v| v.as_str())
+                        .and_then(&resolve_req_node);
+                    match req_norm {
+                        Some(ref rn) if rn == &card.node_id => {
+                            pinned_here = true;
+                            fg_subset.push(*t);
+                        }
+                        None => {
+                            fg_subset.push(*t);
+                        }
+                        _ => {}
+                    }
+                }
+                if !fg_subset.is_empty() && (free_online_gpu_count == 0 || pinned_here) {
+                    let (ws, wc) = collect_wait_meta(&fg_subset);
+                    directives.insert(
+                        svc_id.clone(),
+                        ServiceYieldDirective {
+                            service_id: svc_id.clone(),
+                            held_cards: 1,
+                            held_nodes: vec![card.node_id.clone()],
+                            target_max_cards: 0,
+                            yield_nodes: vec![card.node_id.clone()],
+                            retain_nodes: Vec::new(),
+                            yield_mode: "single_card_turn_yield".to_string(),
+                            yield_reason: "single_online_gpu_higher_priority_turn_yield".to_string(),
+                            waiting_services: ws,
+                            waiting_capabilities: wc,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    let primary_dir = directives.values().next();
+    let mut dir_map = Map::new();
+    for (k, v) in &directives {
+        dir_map.insert(k.clone(), v.to_json());
+    }
+    let doc = json!({
+        "schema": GPU_DEMAND_SCHEMA,
+        "observed_at": format_utc_micros(now_us, true),
+        "active": !tickets.is_empty(),
+        "online_gpu_count": online_node_ids.len(),
+        "free_online_gpu_count": free_online_gpu_count,
+        "waiting_services": waiting_svcs_vec,
+        "waiting_capabilities": waiting_caps_vec,
+        "target_max_cards": primary_dir.map(|d| json!(d.target_max_cards)).unwrap_or(Value::Null),
+        "yield_nodes": primary_dir.map(|d| json!(d.yield_nodes)).unwrap_or_else(|| json!([])),
+        "yield_mode": primary_dir.map(|d| json!(d.yield_mode)).unwrap_or(Value::Null),
+        "directives": Value::Object(dir_map),
+        "tickets": tickets,
+    });
+    (doc, directives)
+}
+
+fn sync_demand_doc_already_locked(
+    state_root: &Path,
+    active_records: &[Map<String, Value>],
+    tickets: &[Value],
+    now_us: i64,
+) -> (Value, BTreeMap<String, ServiceYieldDirective>) {
+    let (doc, directives) = compute_demand_and_directives(
+        state_root,
+        None,
+        None,
+        None,
+        active_records,
+        tickets,
+        now_us,
+    );
+    let _ = write_atomic_json_0600(&gpu_demand_path(state_root), &doc);
+    (doc, directives)
 }
 
 fn load_active_demand_tickets_locked(state_root: &Path, now_us: i64) -> Vec<Value> {
@@ -1151,21 +1618,10 @@ fn load_active_demand_tickets_locked(state_root: &Path, now_us: i64) -> Vec<Valu
         }
     }
     if pruned {
-        let doc = json!({
-            "schema": GPU_DEMAND_SCHEMA,
-            "tickets": active,
-        });
-        let _ = write_atomic_json_0600(&path, &doc);
+        let recs = load_lease_records_only(state_root).unwrap_or_default();
+        let _ = sync_demand_doc_already_locked(state_root, &recs, &active, now_us);
     }
     active
-}
-
-fn save_demand_tickets_locked(state_root: &Path, tickets: &[Value]) -> Result<(), String> {
-    let doc = json!({
-        "schema": GPU_DEMAND_SCHEMA,
-        "tickets": tickets,
-    });
-    write_atomic_json_0600(&gpu_demand_path(state_root), &doc)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1200,7 +1656,8 @@ fn upsert_demand_ticket(
         "created_at": format_utc_micros(now_us, true),
         "expires_at": format_utc_micros(now_us + eff_ttl * 1_000_000, true),
     }));
-    let _ = save_demand_tickets_locked(state_root, &tickets);
+    let recs = load_lease_records_only(state_root).unwrap_or_default();
+    let _ = sync_demand_doc_already_locked(state_root, &recs, &tickets, now_us);
 }
 
 fn remove_demand_ticket(state_root: &Path, ticket_id: &str) {
@@ -1214,7 +1671,8 @@ fn remove_demand_ticket(state_root: &Path, ticket_id: &str) {
     let before = tickets.len();
     tickets.retain(|t| t.get("ticket_id").and_then(|v| v.as_str()) != Some(ticket_id));
     if tickets.len() != before {
-        let _ = save_demand_tickets_locked(state_root, &tickets);
+        let recs = load_lease_records_only(state_root).unwrap_or_default();
+        let _ = sync_demand_doc_already_locked(state_root, &recs, &tickets, now_us);
     }
 }
 
@@ -1270,18 +1728,53 @@ impl Drop for DemandTicketGuard {
     }
 }
 
-fn summarize_balance_zone(tickets: &[Value]) -> Value {
-    let mut waiting_svcs = BTreeSet::new();
-    for t in tickets {
-        if let Some(sid) = t.get("service_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-            waiting_svcs.insert(sid.to_string());
+fn summarize_balance_zone(
+    state_root: &Path,
+    nodes: &[Value],
+    snap_leased_nodes_opt: Option<&HashSet<String>>,
+    tickets: &[Value],
+    now_us: i64,
+) -> Value {
+    let mut synthetic_records: Vec<Map<String, Value>> = Vec::new();
+    for n in nodes {
+        let nid = match n.get("node_id").and_then(|v| v.as_str()) {
+            Some(s) if !s.is_empty() => s,
+            _ => continue,
+        };
+        if let Some(arr) = n.get("active_leases").and_then(|v| v.as_array()) {
+            for l in arr {
+                if let Some(mut m) = l.as_object().cloned() {
+                    m.entry("node_id".to_string()).or_insert_with(|| json!(nid));
+                    synthetic_records.push(m);
+                }
+            }
         }
     }
-    let svcs_vec: Vec<String> = waiting_svcs.into_iter().collect();
+    let (demand_doc, _) = compute_demand_and_directives(
+        state_root,
+        None,
+        Some(nodes),
+        snap_leased_nodes_opt,
+        &synthetic_records,
+        tickets,
+        now_us,
+    );
+    let svcs_vec = demand_doc
+        .get("waiting_services")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    let reserved_lanes = svcs_vec.as_array().map(|a| a.len()).unwrap_or(0);
     json!({
-        "active": !svcs_vec.is_empty(),
-        "reserved_lanes": svcs_vec.len(),
+        "active": reserved_lanes > 0,
+        "reserved_lanes": reserved_lanes,
         "waiting_services": svcs_vec,
+        "waiting_capabilities": demand_doc.get("waiting_capabilities").cloned().unwrap_or_else(|| json!([])),
+        "online_gpu_count": demand_doc.get("online_gpu_count").cloned().unwrap_or(json!(0)),
+        "free_online_gpu_count": demand_doc.get("free_online_gpu_count").cloned().unwrap_or(json!(0)),
+        "target_max_cards": demand_doc.get("target_max_cards").cloned().unwrap_or(Value::Null),
+        "yield_nodes": demand_doc.get("yield_nodes").cloned().unwrap_or_else(|| json!([])),
+        "yield_mode": demand_doc.get("yield_mode").cloned().unwrap_or(Value::Null),
+        "directives": demand_doc.get("directives").cloned().unwrap_or_else(|| json!({})),
     })
 }
 
@@ -1996,7 +2489,7 @@ fn build_fresh_gpu_status(
         }
     }
 
-    let balance_zone = summarize_balance_zone(&demand_tickets);
+    let balance_zone = summarize_balance_zone(&ctx.state_root, &nodes_out, None, &demand_tickets, now_us);
     let doc = json!({
         "schema": GPU_STATUS_SCHEMA,
         "controller": ctrl,
@@ -2033,9 +2526,18 @@ fn read_or_refresh_gpu_status(
                             let age_us = (now_us - obs_us).max(0);
                             if age_us <= ttl_us {
                                 if let Ok((live_leases, demand_tickets)) = leases_and_demand_locked_snapshot(ctx, now_us) {
+                                    let mut snap_leased_nodes: HashSet<String> = HashSet::new();
                                     if let Some(nodes_arr) = cached.get_mut("nodes").and_then(|v| v.as_array_mut()) {
                                         for n in nodes_arr {
                                             if let Some(nid) = n.get("node_id").and_then(|v| v.as_str()).map(|s| s.to_string()) {
+                                                let had_lease = n
+                                                    .get("active_leases")
+                                                    .and_then(|v| v.as_array())
+                                                    .map(|a| !a.is_empty())
+                                                    .unwrap_or(false);
+                                                if had_lease {
+                                                    snap_leased_nodes.insert(nid.clone());
+                                                }
                                                 let nl = live_leases.get(&nid).cloned().unwrap_or_else(|| json!([]));
                                                 if let Some(obj) = n.as_object_mut() {
                                                     obj.insert("active_leases".to_string(), nl);
@@ -2043,7 +2545,18 @@ fn read_or_refresh_gpu_status(
                                             }
                                         }
                                     }
-                                    let bz = summarize_balance_zone(&demand_tickets);
+                                    let updated_nodes = cached
+                                        .get("nodes")
+                                        .and_then(|v| v.as_array())
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    let bz = summarize_balance_zone(
+                                        &ctx.state_root,
+                                        &updated_nodes,
+                                        Some(&snap_leased_nodes),
+                                        &demand_tickets,
+                                        now_us,
+                                    );
                                     if let Some(obj) = cached.as_object_mut() {
                                         obj.insert("waiting_demand".to_string(), Value::Array(demand_tickets));
                                         obj.insert("balance_zone".to_string(), bz);
@@ -2464,6 +2977,13 @@ fn commit_gpu_lease_record(
     store.records.push(rec_map.clone());
     append_audit(&mut store, "acquire", &rec_map, now_us, "gpu-arbiter-admitted");
     save_lease_store(&ctx.state_root, &mut store).map_err(|_| "lease_store_save_failed".to_string())?;
+    let mut rem_tickets = tickets;
+    if let Some(stid) = self_ticket_id {
+        rem_tickets.retain(|t| t.get("ticket_id").and_then(|v| v.as_str()) != Some(stid));
+    }
+    if !rem_tickets.is_empty() || gpu_demand_path(&ctx.state_root).is_file() {
+        let _ = sync_demand_doc_already_locked(&ctx.state_root, &store.records, &rem_tickets, now_us);
+    }
     Ok(rec_map)
 }
 
@@ -3147,6 +3667,64 @@ pub fn exec_gpu_or_cap_command(
                 body: filtered,
             })
         }
+        GpuCommand::GpuDemand { service_id } => {
+            let now_us = now_utc_micros();
+            let specs = discover_cuda_nodes(ctx).ok();
+            let snap_nodes_vec = if snap_path.is_file() {
+                fs::read_to_string(&snap_path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                    .and_then(|d| d.get("nodes").and_then(|v| v.as_array()).cloned())
+                    .unwrap_or_default()
+            } else {
+                load_cached_snapshot_nodes_for_state_root(&ctx.state_root)
+            };
+            let lock_path = ctx.state_root.join("controller/leases.lock");
+            let (records, tickets) = {
+                let _flock = FileFlock::acquire_exclusive(&lock_path, Duration::from_secs(5))
+                    .map_err(DispatchOutcome::FleetErr)?;
+                let recs = load_lease_records_only(&ctx.state_root)?;
+                let tks = load_active_demand_tickets_locked(&ctx.state_root, now_us);
+                (recs, tks)
+            };
+            let (mut doc, directives) = compute_demand_and_directives(
+                &ctx.state_root,
+                specs.as_deref(),
+                if snap_nodes_vec.is_empty() { None } else { Some(&snap_nodes_vec) },
+                None,
+                &records,
+                &tickets,
+                now_us,
+            );
+            if let Some(obj) = doc.as_object_mut() {
+                obj.insert("controller".to_string(), json!(ctrl));
+                if let Some(ref sid) = service_id {
+                    let svc_dir = directives.get(sid);
+                    obj.insert("service_id".to_string(), json!(sid));
+                    obj.insert("yield_requested".to_string(), json!(svc_dir.is_some()));
+                    obj.insert(
+                        "target_max_cards".to_string(),
+                        svc_dir.map(|d| json!(d.target_max_cards)).unwrap_or(Value::Null),
+                    );
+                    obj.insert(
+                        "yield_nodes".to_string(),
+                        svc_dir.map(|d| json!(d.yield_nodes)).unwrap_or_else(|| json!([])),
+                    );
+                    obj.insert(
+                        "yield_mode".to_string(),
+                        svc_dir.map(|d| json!(d.yield_mode)).unwrap_or(Value::Null),
+                    );
+                    obj.insert(
+                        "directive".to_string(),
+                        svc_dir.map(|d| d.to_json()).unwrap_or(Value::Null),
+                    );
+                }
+            }
+            Ok(ExitJsonPayload {
+                code: 0,
+                body: doc,
+            })
+        }
         GpuCommand::GpuEvict {
             node_id,
             exclude_service,
@@ -3328,8 +3906,18 @@ pub fn exec_gpu_or_cap_command(
             let mut eff_ttl = ttl_seconds.clamp(5, 86_400);
             let target_node = normalize_node_id(&node_id).map_err(DispatchOutcome::FleetErr)?;
             let observed = now_utc_micros();
+            let specs_opt = discover_cuda_nodes(ctx).ok();
+            let snap_nodes_vec = if snap_path.is_file() {
+                fs::read_to_string(&snap_path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                    .and_then(|d| d.get("nodes").and_then(|v| v.as_array()).cloned())
+                    .unwrap_or_default()
+            } else {
+                load_cached_snapshot_nodes_for_state_root(&ctx.state_root)
+            };
             let lock_path = ctx.state_root.join("controller/leases.lock");
-            let (renewed, yield_requested) = {
+            let (renewed, yield_requested, legacy_bg_yield, svc_directive, this_node_should_yield) = {
                 let _flock = FileFlock::acquire_exclusive(&lock_path, Duration::from_secs(15))
                     .map_err(DispatchOutcome::FleetErr)?;
                 let mut store = load_lease_store(&ctx.state_root)?;
@@ -3353,7 +3941,25 @@ pub fn exec_gpu_or_cap_command(
                 let (_, lease_svc) = infer_lease_capability_and_service(&store.records[idx]);
                 let is_bg = lease_prio < 500 || lease_wc == "background";
                 let tickets = load_active_demand_tickets_locked(&ctx.state_root, observed);
-                let yield_req = is_bg && has_higher_priority_demand_for_renew(&tickets, lease_svc.as_deref(), lease_prio);
+                let (demand_doc, directives) = compute_demand_and_directives(
+                    &ctx.state_root,
+                    specs_opt.as_deref(),
+                    if snap_nodes_vec.is_empty() { None } else { Some(&snap_nodes_vec) },
+                    None,
+                    &store.records,
+                    &tickets,
+                    observed,
+                );
+                if !tickets.is_empty() || gpu_demand_path(&ctx.state_root).is_file() {
+                    let _ = write_atomic_json_0600(&gpu_demand_path(&ctx.state_root), &demand_doc);
+                }
+                let dir_opt = lease_svc.as_ref().and_then(|s| directives.get(s)).cloned();
+                let node_in_yield = dir_opt
+                    .as_ref()
+                    .map(|d| d.yield_nodes.iter().any(|yn| yn == &target_node))
+                    .unwrap_or(false);
+                let bg_higher = is_bg && has_higher_priority_demand_for_renew(&tickets, lease_svc.as_deref(), lease_prio);
+                let yield_req = bg_higher || node_in_yield;
                 if yield_req {
                     eff_ttl = eff_ttl.min(RENEW_YIELD_CAP_SECS);
                 }
@@ -3374,7 +3980,7 @@ pub fn exec_gpu_or_cap_command(
                     if yield_req { "gpu-owner-renewed-yield-capped" } else { "gpu-owner-renewed" },
                 );
                 save_lease_store(&ctx.state_root, &mut store)?;
-                (rec, yield_req)
+                (rec, yield_req, bg_higher, dir_opt, node_in_yield)
             };
             write_lease_cache_best_effort(&ctx.state_root, &ctrl);
             let mut body = json!({
@@ -3383,11 +3989,23 @@ pub fn exec_gpu_or_cap_command(
                 "action": "renew",
                 "controller": ctrl,
                 "yield_requested": yield_requested,
+                "this_node_yield_recommended": this_node_should_yield,
+                "target_max_cards": svc_directive.as_ref().map(|d| json!(d.target_max_cards)).unwrap_or(Value::Null),
+                "yield_nodes": svc_directive.as_ref().map(|d| json!(d.yield_nodes)).unwrap_or_else(|| json!([])),
+                "yield_mode": svc_directive.as_ref().map(|d| json!(d.yield_mode)).unwrap_or(Value::Null),
                 "lease": Value::Object(renewed),
             });
             if yield_requested {
                 if let Some(obj) = body.as_object_mut() {
-                    obj.insert("yield_reason".to_string(), json!("balance_zone_higher_priority_demand"));
+                    let reason_str = if legacy_bg_yield {
+                        "balance_zone_higher_priority_demand"
+                    } else {
+                        svc_directive
+                            .as_ref()
+                            .map(|d| d.yield_reason.as_str())
+                            .unwrap_or("balance_zone_higher_priority_demand")
+                    };
+                    obj.insert("yield_reason".to_string(), json!(reason_str));
                     obj.insert("capped_ttl_seconds".to_string(), json!(eff_ttl));
                 }
             }
@@ -3451,6 +4069,10 @@ pub fn exec_gpu_or_cap_command(
                 store.generation += 1;
                 append_audit(&mut store, "release", &removed, observed, "gpu-owner-released");
                 save_lease_store(&ctx.state_root, &mut store)?;
+                let tickets = load_active_demand_tickets_locked(&ctx.state_root, observed);
+                if !tickets.is_empty() || gpu_demand_path(&ctx.state_root).is_file() {
+                    let _ = sync_demand_doc_already_locked(&ctx.state_root, &store.records, &tickets, observed);
+                }
                 (removed, other_active)
             };
             write_lease_cache_best_effort(&ctx.state_root, &ctrl);
@@ -4797,5 +5419,231 @@ mod tests {
         assert_eq!(nbytes, 102);
         assert_eq!(&pkt_buf[0..6], &[0xff; 6]);
         assert_eq!(&pkt_buf[6..12], &[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]);
+    }
+
+    #[test]
+    fn test_p4_1_elastic_scale_down_to_one_single_card_turn_yield_and_fast_gpu_demand() {
+        let comfy_a = MockGpuServer::start(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(512)),
+            24564,
+        );
+        let tts_a = MockGpuServer::start(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(512)),
+            24564,
+        );
+        let comfy_b = MockGpuServer::start(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(512)),
+            24564,
+        );
+        let tts_b = MockGpuServer::start(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(512)),
+            24564,
+        );
+        let ctx = build_two_gpu_ctx("p4-1-directives", comfy_a.port, tts_a.port, comfy_b.port, tts_b.port);
+
+        // 1. Background TTS saturates 2/2 GPUs when uncontested.
+        let bg1 = exec_gpu_or_cap_command(
+            &ctx,
+            true,
+            GpuCommand::CapAcquire {
+                capability: "tts.zh".to_string(),
+                node_id: "auto".to_string(),
+                on_busy: "failover".to_string(),
+                wait_timeout_sec: 5,
+                priority: 450,
+                ttl_seconds: 180,
+                owner_task: Some("p4-tts-1".to_string()),
+                include_on_demand: true,
+                allow_wake: false,
+            },
+        )
+        .ok()
+        .unwrap();
+        assert_eq!(bg1.code, 0);
+        assert_eq!(bg1.body["node_id"], "gpu-primary");
+
+        let bg2 = exec_gpu_or_cap_command(
+            &ctx,
+            true,
+            GpuCommand::CapAcquire {
+                capability: "tts.zh".to_string(),
+                node_id: "auto".to_string(),
+                on_busy: "failover".to_string(),
+                wait_timeout_sec: 5,
+                priority: 450,
+                ttl_seconds: 180,
+                owner_task: Some("p4-tts-2".to_string()),
+                include_on_demand: true,
+                allow_wake: false,
+            },
+        )
+        .ok()
+        .unwrap();
+        assert_eq!(bg2.code, 0);
+        assert_eq!(bg2.body["node_id"], "gpu-secondary");
+
+        // 2. Foreground cross-service demand ticket arrives -> scale_down_to_one yielding gpu-secondary (550 < 850).
+        upsert_demand_ticket(
+            &ctx.state_root,
+            "wait-comfy-p4",
+            Some("image.anime_nsfw"),
+            "comfy",
+            "fg-img-1",
+            850,
+            "auto",
+            45,
+        );
+
+        let t0 = Instant::now();
+        let dem = exec_gpu_or_cap_command(
+            &ctx,
+            true,
+            GpuCommand::GpuDemand {
+                service_id: Some("tts".to_string()),
+            },
+        )
+        .ok()
+        .unwrap();
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(dem.code, 0);
+        assert!(elapsed_ms < 10.0, "gpu demand took {elapsed_ms:.2}ms (>10ms budget)");
+        assert_eq!(dem.body["yield_requested"], true);
+        assert_eq!(dem.body["yield_mode"], "scale_down_to_one");
+        assert_eq!(dem.body["target_max_cards"], 1);
+        assert_eq!(dem.body["yield_nodes"], json!(["gpu-secondary"]));
+        assert_eq!(dem.body["directives"]["tts"]["retain_nodes"], json!(["gpu-primary"]));
+
+        // Disk gpu_demand.json must carry the exact same explicit directive fields for <1ms reader.
+        let disk_raw = fs::read_to_string(gpu_demand_path(&ctx.state_root)).unwrap();
+        let disk_doc: Value = serde_json::from_str(&disk_raw).unwrap();
+        assert_eq!(disk_doc["yield_mode"], "scale_down_to_one");
+        assert_eq!(disk_doc["target_max_cards"], 1);
+        assert_eq!(disk_doc["yield_nodes"], json!(["gpu-secondary"]));
+
+        // CapRenew on secondary (yield target) and primary (retained) both report directive cleanly.
+        let l2 = &bg2.body["lease"];
+        let ren2 = exec_gpu_or_cap_command(
+            &ctx,
+            true,
+            GpuCommand::CapRenew {
+                node_id: "gpu-secondary".to_string(),
+                lease_id: l2["lease_id"].as_str().unwrap().to_string(),
+                generation: l2["generation"].as_i64().unwrap(),
+                nonce: l2["nonce"].as_str().unwrap().to_string(),
+                owner_task: "p4-tts-2".to_string(),
+                ttl_seconds: 180,
+            },
+        )
+        .ok()
+        .unwrap();
+        assert_eq!(ren2.body["yield_requested"], true);
+        assert_eq!(ren2.body["this_node_yield_recommended"], true);
+        assert_eq!(ren2.body["yield_mode"], "scale_down_to_one");
+        assert_eq!(ren2.body["target_max_cards"], 1);
+        assert_eq!(ren2.body["yield_nodes"], json!(["gpu-secondary"]));
+
+        // 3. Releasing gpu-secondary drops TTS from 2 -> 1 card; while ticket is still pending pickup,
+        // free_online_gpu_count == 1 so TTS on gpu-primary MUST NOT over-yield to 0 cards!
+        let l2r = &ren2.body["lease"];
+        let rel2 = exec_gpu_or_cap_command(
+            &ctx,
+            true,
+            GpuCommand::CapRelease {
+                node_id: "gpu-secondary".to_string(),
+                lease_id: l2r["lease_id"].as_str().unwrap().to_string(),
+                generation: l2r["generation"].as_i64().unwrap(),
+                nonce: l2r["nonce"].as_str().unwrap().to_string(),
+                owner_task: "p4-tts-2".to_string(),
+                unload_self: true,
+            },
+        )
+        .ok()
+        .unwrap();
+        assert_eq!(rel2.code, 0);
+        let dem_after_scale_down = exec_gpu_or_cap_command(
+            &ctx,
+            true,
+            GpuCommand::GpuDemand {
+                service_id: Some("tts".to_string()),
+            },
+        )
+        .ok()
+        .unwrap();
+        assert_eq!(dem_after_scale_down.body["free_online_gpu_count"], 1);
+        assert_eq!(dem_after_scale_down.body["yield_requested"], false);
+        assert!(dem_after_scale_down.body["yield_mode"].is_null());
+        remove_demand_ticket(&ctx.state_root, "wait-comfy-p4");
+
+        // Clean up bg1.
+        let l1 = &bg1.body["lease"];
+        let _ = exec_gpu_or_cap_command(
+            &ctx,
+            true,
+            GpuCommand::CapRelease {
+                node_id: "gpu-primary".to_string(),
+                lease_id: l1["lease_id"].as_str().unwrap().to_string(),
+                generation: l1["generation"].as_i64().unwrap(),
+                nonce: l1["nonce"].as_str().unwrap().to_string(),
+                owner_task: "p4-tts-1".to_string(),
+                unload_self: false,
+            },
+        );
+
+        // 4. Single online GPU scenario (gpu-secondary offline/sleeping): background TTS holds sole online card,
+        // foreground high-priority ticket arrives -> single_card_turn_yield (target_max_cards = 0).
+        let ctx_single = build_two_gpu_ctx("p4-1-single", comfy_a.port, tts_a.port, 0, 0);
+        let bg_sole = exec_gpu_or_cap_command(
+            &ctx_single,
+            true,
+            GpuCommand::CapAcquire {
+                capability: "tts.zh".to_string(),
+                node_id: "auto".to_string(),
+                on_busy: "failover".to_string(),
+                wait_timeout_sec: 5,
+                priority: 450,
+                ttl_seconds: 180,
+                owner_task: Some("sole-tts".to_string()),
+                include_on_demand: true,
+                allow_wake: false,
+            },
+        )
+        .ok()
+        .unwrap();
+        assert_eq!(bg_sole.code, 0);
+        assert_eq!(bg_sole.body["node_id"], "gpu-primary");
+
+        upsert_demand_ticket(
+            &ctx_single.state_root,
+            "wait-comfy-single",
+            Some("image.realistic_nsfw"),
+            "comfy",
+            "fg-sole-wait",
+            850,
+            "auto",
+            45,
+        );
+        let dem_single = exec_gpu_or_cap_command(
+            &ctx_single,
+            true,
+            GpuCommand::GpuDemand {
+                service_id: Some("tts".to_string()),
+            },
+        )
+        .ok()
+        .unwrap();
+        assert_eq!(dem_single.body["online_gpu_count"], 1);
+        assert_eq!(dem_single.body["free_online_gpu_count"], 0);
+        assert_eq!(dem_single.body["yield_requested"], true);
+        assert_eq!(dem_single.body["yield_mode"], "single_card_turn_yield");
+        assert_eq!(dem_single.body["target_max_cards"], 0);
+        assert_eq!(dem_single.body["yield_nodes"], json!(["gpu-primary"]));
     }
 }
