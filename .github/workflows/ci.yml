@@ -38,7 +38,9 @@ jobs:
           workspaces: native/opl-fleet-core -> target
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install Python dependencies
-        run: uv sync --frozen --group dev
+        run: |
+          uv sync --frozen --group dev
+          uv pip install pytest-xdist
       - name: Build and test native opl-fleet-core
         run: |
           if ! dpkg -s libsqlite3-dev >/dev/null 2>&1; then

@@ -22,3 +22,4 @@ package = false
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = [".", "scripts"]
+norecursedirs = [".*", ".worktrees", "native", "node_modules", "dist", "build", ".venv"]

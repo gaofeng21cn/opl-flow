@@ -84,7 +84,7 @@ class ExecutionBoundaryTests(unittest.TestCase):
 
     def test_owner_cli_translates_existing_fleet_receipts(self):
         from scripts import opl_workflow as workflow
-        from tests.test_task_owner_migration import TaskOwnerMigrationTests
+        from tests.test_task_owner_sovereignty import TaskOwnerMigrationTests
         fixture = TaskOwnerMigrationTests()
         issue, migration_id, _ = fixture.prepared()
         workspace = {'schema':'opl_fleet_workspace_readback.v1','profile_id':'target-profile',

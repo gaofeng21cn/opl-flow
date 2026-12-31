@@ -57,7 +57,7 @@ CORE_TEST_MODULES = (
     "tests/test_fleet_flow_baseline.py",
     "tests/test_fleet_workflow.py",
     "tests/test_fleet_adapter.py",
-    "tests/test_task_owner_migration.py",
+    "tests/test_task_owner_sovereignty.py",
     "tests/test_opl_ledger.py",
     "tests/test_execution_boundaries.py",
     "tests/test_fleet_boundaries.py",
@@ -345,8 +345,14 @@ def check_contract_tests(repo_root: Path, lane: str) -> list[str]:
     build_errs = ensure_native_core_built(repo_root)
     if build_errs:
         return build_errs
+    use_xdist = subprocess.run([sys.executable, "-c", "import pytest, xdist"], cwd=repo_root, capture_output=True).returncode == 0
+    runner_cmd = (
+        [sys.executable, "-m", "pytest", "-n", "auto", "--dist", "loadfile", "-q", *contract_test_modules(lane)]
+        if use_xdist
+        else [sys.executable, "-m", "unittest", "-v", *contract_test_modules(lane)]
+    )
     result = subprocess.run(
-        [sys.executable, "-m", "unittest", "-v", *contract_test_modules(lane)],
+        runner_cmd,
         cwd=repo_root, check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
     return [] if result.returncode == 0 else ["contract tests failed: " + (result.stdout + result.stderr).strip()]
