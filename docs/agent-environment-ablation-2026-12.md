@@ -39,6 +39,18 @@ FengGao Lab 的 `fenggaolab-onboarding`、`fenggaolab-hpc`、`fenggaolab-submiss
 
 因此，本次没有因为“自研”而自动保留，也没有因为低频而删除。结论基于每个能力是否有独立边界、当前调用方和可验证的源实现。
 
+其余能确认到自有仓库或本机适配的能力也逐项复核：
+
+| Skill | 证据与判定 |
+| --- | --- |
+| `mas-scholar-skills` | `med-scholar-skills` 的聚合路由，最近一年 335 个提交，保留为 MAS 入口。`academic-defense-prep` 是低频 specialist，按需保留，不放进常驻基线。 |
+| `mineru-document-extractor` | `one-person-lab-app` 的 companion metadata，负责复杂 PDF/OCR/表格抽取路由。保留为按需入口，不能和轻量 `officecli` 合并。 |
+| `netfleet-delivery` | `opl-netfleet` 的设备交付 Skill，过去一年有真实任务文本和持续源仓库提交。保留为按需领域入口。 |
+| `apple-mail` | `opl-persona` 的 L0 macOS 邮件适配，和跨端 `mailx-cloud` 职责不同。保留。 |
+| `u60-pro-enhanced` | `u60-pro-companion` 的设备专用交付入口，低频但有明确硬件边界。按需保留。 |
+| `zero-popup-exec` | 由 `opl-fleet-bridge` 管理的本机执行路由，负责 Git、测试和构建的无人值守通道。保留，但不把它当作业务 Skill。 |
+| `travel-planning`、`wechat-mp-gui`、`xiaohongshu-account-ops`、`xiaohongshu-medical-ops` | 当前是本机适配入口，分别绑定旅行、微信公众号 GUI 和两个小红书账号工作区。没有发现可独立维护的 canonical source，本次按需保留并在后续建立 owner 映射。 |
+
 ## Skill 逐项结果
 
 状态含义是：`保留` 表示有持续任务证据或属于基础入口，`按需` 表示低频但仍有明确领域价值，`待停用/修复` 表示当前无使用证据或入口校验失败。
