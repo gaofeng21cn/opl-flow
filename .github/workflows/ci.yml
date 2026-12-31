@@ -30,10 +30,10 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
-      - uses: gaofeng21cn/opl-release/.github/actions/setup-python-uv@943fecae21a5fcce7ca5a0720b8f6ec28b8389d9
+      - uses: gaofeng21cn/opl-release/.github/actions/setup-python-uv@0b87eee7b185917533473217f0bb26ea679e9298
         with:
           python-version: '3.12'
-      - uses: gaofeng21cn/opl-release/.github/actions/setup-rust-cached@943fecae21a5fcce7ca5a0720b8f6ec28b8389d9
+      - uses: gaofeng21cn/opl-release/.github/actions/setup-rust-cached@0b87eee7b185917533473217f0bb26ea679e9298
         with:
           workspaces: native/opl-fleet-core -> target
           save-if: ${{ github.ref == 'refs/heads/main' }}
