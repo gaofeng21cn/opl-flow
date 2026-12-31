@@ -276,6 +276,24 @@ For Full distribution, read the Framework-generated
 an App source manifest; it provides resolution hints only after Flow has
 selected a capability.
 
+## Ablation baseline (2026-12)
+
+The personal environment review keeps capability ownership separate from runtime
+activation. Session-text counts are evidence for prioritization, not a proof of a
+valid call. Keep a Skill when it has a current caller or a clear owner route,
+load low-frequency Skills on demand, and park zero-use entries before deleting
+their source. A Skill with invalid frontmatter is a repair candidate even when
+its domain remains useful.
+
+For the current Codex installation, the active MCP baseline is `node_repl`,
+`mailx-cloud`, `opl-apps`, and `opl-remote-compute`. Keep `decision-dashboard`
+inside the Flow Package because its manifest, server, and tests share one owner.
+Keep `openaiDeveloperDocs` and `qwennote` disabled while the local OpenAI docs
+Skill covers documentation and QwenNote has no authenticated session. Keep
+`rednote-steward` role-scoped instead of mounting it on every development node.
+Do not move active MCPs into CLI-only profiles because Codex App sessions do not
+pass those flags.
+
 ## Runtime Hygiene & Startup Budget
 
 Keep the Codex startup surface both full-capability for first-party OPL products and official runtimes, and lean against heavy redundant MCPs and stale Skill/cache bloat:
