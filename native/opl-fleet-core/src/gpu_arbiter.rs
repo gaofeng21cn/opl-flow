@@ -3742,7 +3742,23 @@ fn discover_render_nodes(ctx: &RuntimeContext) -> Vec<RenderNodeSpec> {
     out
 }
 
+fn render_nodes_cache() -> &'static std::sync::Mutex<HashMap<String, (Instant, Vec<Value>)>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, (Instant, Vec<Value>)>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+const RENDER_NODES_CACHE_TTL: Duration = Duration::from_secs(2);
+
 fn probe_render_nodes(ctx: &RuntimeContext) -> Vec<Value> {
+    let cache_key = ctx.fleet_root.to_string_lossy().to_string();
+    if let Ok(guard) = render_nodes_cache().lock() {
+        if let Some((ts, cached)) = guard.get(&cache_key) {
+            if ts.elapsed() < RENDER_NODES_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
     let specs = discover_render_nodes(ctx);
     let mut handles = Vec::with_capacity(specs.len());
     for sp in specs {
@@ -3818,7 +3834,11 @@ fn probe_render_nodes(ctx: &RuntimeContext) -> Vec<Value> {
             }
         }));
     }
-    handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    let results: Vec<Value> = handles.into_iter().filter_map(|h| h.join().ok()).collect();
+    if let Ok(mut guard) = render_nodes_cache().lock() {
+        guard.insert(cache_key, (Instant::now(), results.clone()));
+    }
+    results
 }
 
 pub(crate) fn parse_url_host_port_path_pub(raw_url: &str, default_host: &str, default_port: u16) -> (String, u16, String) {
@@ -4059,7 +4079,7 @@ pub(crate) fn acquire_for_gateway(
         "wait",
         wait_timeout_sec,
         priority,
-        180,
+        360,
         owner_tag.as_deref(),
         Some(std::process::id() as i64),
         true,
@@ -4576,8 +4596,10 @@ fn acquire_capability_or_gpu_v3(
             // Gateway fast path: reuse <= 2.0s cached hardware snapshot and overlay live leases so
             // 12 concurrent requests acquire in < 15ms and hit the same GPU 200ms coalescing window.
             let status_doc = if prefer_cached_snapshot && attempt == 1 {
-                load_fast_snapshot_overlay_leases(ctx, ctrl, &snap_path)?
-                    .unwrap_or(build_fresh_gpu_status_opts(ctx, ctrl, &snap_path, false, true)?)
+                match load_fast_snapshot_overlay_leases(ctx, ctrl, &snap_path)? {
+                    Some(doc) => doc,
+                    None => build_fresh_gpu_status_opts(ctx, ctrl, &snap_path, false, true)?,
+                }
             } else {
                 build_fresh_gpu_status_opts(ctx, ctrl, &snap_path, false, true)?
             };
@@ -7910,5 +7932,31 @@ mod tests {
         assert_eq!(tts_dir.target_max_cards, 1);
         assert_eq!(tts_dir.yield_nodes, vec!["gpu-3090".to_string()]);
         assert_eq!(tts_dir.retain_nodes, vec!["gpu-4090".to_string()]);
+    }
+
+    #[test]
+    fn test_render_nodes_cache_key_isolation_and_ttl() {
+        let key_a = "/tmp/opl-test-fleet-a".to_string();
+        let key_b = "/tmp/opl-test-fleet-b".to_string();
+        let val_a = vec![json!({"node_id": "node-a", "online": true, "slots_total": 2})];
+        let val_b = vec![json!({"node_id": "node-b", "online": true, "slots_total": 4})];
+        if let Ok(mut g) = render_nodes_cache().lock() {
+            g.insert(key_a.clone(), (Instant::now(), val_a.clone()));
+            g.insert(
+                key_b.clone(),
+                (Instant::now() - RENDER_NODES_CACHE_TTL - Duration::from_millis(50), val_b),
+            );
+        }
+        let guard = render_nodes_cache().lock().unwrap();
+        let (ts_a, cached_a) = guard.get(&key_a).unwrap();
+        assert!(ts_a.elapsed() < RENDER_NODES_CACHE_TTL);
+        assert_eq!(cached_a[0]["node_id"], "node-a");
+        let (ts_b, _) = guard.get(&key_b).unwrap();
+        assert!(ts_b.elapsed() >= RENDER_NODES_CACHE_TTL);
+        drop(guard);
+        if let Ok(mut g) = render_nodes_cache().lock() {
+            g.remove(&key_a);
+            g.remove(&key_b);
+        }
     }
 }
