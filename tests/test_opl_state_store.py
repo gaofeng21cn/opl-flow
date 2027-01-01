@@ -344,6 +344,8 @@ class OplStateStoreAndRuntimeTests(unittest.TestCase):
             self.assertEqual(state_store.read_run_history_sqlite(state_root), [])
             self.assertFalse(db_path.exists())
 
+            from datetime import datetime, timezone
+            month_str = f"{datetime.now(timezone.utc):%Y-%m}"
             for idx in range(1, 6):
                 state_store.append_run_history_sqlite(
                     state_root,
@@ -354,8 +356,8 @@ class OplStateStoreAndRuntimeTests(unittest.TestCase):
                         "executed_on": "fictional-ws",
                         "fallback": False,
                         "command_summary": f"pytest -k case_{idx}",
-                        "started_at": f"2026-12-03T00:0{idx}:00+00:00",
-                        "finished_at": f"2026-12-03T00:0{idx}:01+00:00",
+                        "started_at": f"{month_str}-03T00:0{idx}:00+00:00",
+                        "finished_at": f"{month_str}-03T00:0{idx}:01+00:00",
                         "duration_ms": 1000,
                     },
                     max_retained=3,
@@ -367,8 +369,7 @@ class OplStateStoreAndRuntimeTests(unittest.TestCase):
             rows = state_store.read_run_history_sqlite(state_root, limit=10)
             self.assertEqual([row["run_id"] for row in rows], ["run-5", "run-4", "run-3"])
 
-            from datetime import datetime, timezone
-            archive_file = state_store.run_history_archive_dir(state_root) / f"{datetime.now(timezone.utc):%Y-%m}.jsonl"
+            archive_file = state_store.run_history_archive_dir(state_root) / f"{month_str}.jsonl"
             self.assertTrue(archive_file.is_file())
             self.assertEqual(archive_file.stat().st_mode & 0o777, 0o600)
             with_archive = state_store.read_run_history_sqlite(state_root, limit=10, include_archive=True)
