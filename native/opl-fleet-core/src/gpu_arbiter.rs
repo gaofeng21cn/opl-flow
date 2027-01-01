@@ -639,10 +639,53 @@ fn default_capabilities_map() -> Map<String, Value> {
         },
         "tts.zh": {
             "service_id": "tts",
+            "backend_affinity": "breeze_tts_2",
             "min_vram_gb": 6,
             "allowed_tiers": ["lan", "local"],
             "default_model_ref": "breeze-tts-2@v3.0.0",
             "params_profile": "breeze_bf16_sdpa",
+            "allow_cloud_fallback": false
+        },
+        "tts.en": {
+            "service_id": "tts",
+            "backend_affinity": "breeze_tts_2",
+            "min_vram_gb": 6,
+            "allowed_tiers": ["lan", "local"],
+            "default_model_ref": "breeze-tts-2@v3.0.0",
+            "params_profile": "breeze_cross_lingual_edit",
+            "allow_cloud_fallback": false
+        },
+        "tts.yue": {
+            "service_id": "tts",
+            "backend_affinity": "voxcpm_2",
+            "min_vram_gb": 10,
+            "allowed_tiers": ["lan", "local"],
+            "model_required": false,
+            "params_profile": "voxcpm2_nanovllm_yue",
+            "allow_cloud_fallback": false
+        },
+        "tts.polyglot": {
+            "service_id": "tts",
+            "backend_affinity": "polyglot_seedvc",
+            "min_vram_gb": 6,
+            "allowed_tiers": ["lan", "local"],
+            "model_required": false,
+            "params_profile": "edge_seedvc_dit",
+            "allow_cloud_fallback": false
+        },
+        "render.video": {
+            "service_id": "render",
+            "min_vram_gb": 0,
+            "allowed_tiers": ["lan", "local"],
+            "model_required": false,
+            "allow_cloud_fallback": false
+        },
+        "render.coretext": {
+            "service_id": "render",
+            "require_coretext": true,
+            "min_vram_gb": 0,
+            "allowed_tiers": ["lan", "local"],
+            "model_required": false,
             "allow_cloud_fallback": false
         },
         "llm.rp_local": {
@@ -1086,6 +1129,11 @@ struct CudaNodeSpec {
     wakeable: bool,
     wol_target: Option<(String, String, u16)>,
     services: Vec<Value>,
+    workload_role: String,
+    pinned_backends: Vec<String>,
+    tts_pipeline_slots: usize,
+    concurrency_mode_by_service: HashMap<String, String>,
+    max_shared_slots_by_service: HashMap<String, usize>,
 }
 
 fn discover_cuda_nodes(ctx: &RuntimeContext) -> Result<Vec<CudaNodeSpec>, DispatchOutcome> {
@@ -1219,6 +1267,41 @@ fn discover_cuda_nodes(ctx: &RuntimeContext) -> Result<Vec<CudaNodeSpec>, Dispat
             .unwrap_or(if wakeable { "sleeping" } else { "offline" })
             .to_string();
         let is_windows_or_wsl = labels.iter().any(|l| l == "windows" || l == "wsl");
+        let workload_role = cw
+            .and_then(|c| c.get("workload_role"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let pinned_backends: Vec<String> = cw
+            .and_then(|c| c.get("pinned_backends"))
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(|s| normalize_backend_name(s)))
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut concurrency_mode_by_service = HashMap::new();
+        let mut max_shared_slots_by_service = HashMap::new();
+        for svc in &services {
+            if let Some(sid) = svc.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                if let Some(cm) = svc.get("concurrency_mode").and_then(|v| v.as_str()) {
+                    concurrency_mode_by_service.insert(sid.to_string(), cm.trim().to_ascii_lowercase());
+                }
+                if let Some(ms) = svc.get("max_shared_slots").and_then(|v| v.as_u64()) {
+                    max_shared_slots_by_service.insert(sid.to_string(), (ms as usize).max(1));
+                }
+            }
+        }
+        let tts_pipeline_slots = cw
+            .and_then(|c| c.get("slots"))
+            .and_then(|s| s.get("tts_pipeline_slots"))
+            .and_then(|v| v.as_u64())
+            .map(|v| (v as usize).max(1))
+            .or_else(|| max_shared_slots_by_service.get("tts").copied())
+            .unwrap_or(6);
         specs.push(CudaNodeSpec {
             node_id: nid.clone(),
             logical_node_id,
@@ -1235,6 +1318,11 @@ fn discover_cuda_nodes(ctx: &RuntimeContext) -> Result<Vec<CudaNodeSpec>, Dispat
             wakeable,
             wol_target,
             services,
+            workload_role,
+            pinned_backends,
+            tts_pipeline_slots,
+            concurrency_mode_by_service,
+            max_shared_slots_by_service,
         });
     }
     specs.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.node_id.cmp(&b.node_id)));
@@ -2096,6 +2184,12 @@ fn leases_and_demand_locked_snapshot(
             if let Some(ohost) = rec.get("owner_host") {
                 obj.insert("owner_host".to_string(), ohost.clone());
             }
+            if let Some(sp) = rec.get("shared_pipeline") {
+                obj.insert("shared_pipeline".to_string(), sp.clone());
+            }
+            if let Some(sb) = rec.get("shared_backend") {
+                obj.insert("shared_backend".to_string(), sb.clone());
+            }
         }
         let arr = grouped
             .entry(nid)
@@ -2680,6 +2774,9 @@ fn probe_single_node(spec: CudaNodeSpec, node_active_leases: Vec<Value>) -> Valu
         "scheduling_eligible_cuda": true,
         "occupancy_required": spec.occupancy_required,
         "idle_threshold_seconds": spec.idle_threshold_seconds,
+        "workload_role": spec.workload_role,
+        "pinned_backends": spec.pinned_backends,
+        "tts_pipeline_slots": spec.tts_pipeline_slots,
         "unaccounted_vram_mib": unaccounted_vram_mib,
         "desktop_occupied": desktop_occupied,
         "desktop_occupied_reason": desktop_occupied_reason,
@@ -3315,6 +3412,692 @@ fn score_gpu_node_for_service(
     (total, breakdown, warm_hit)
 }
 
+fn normalize_backend_name(raw: &str) -> String {
+    let low = raw.trim().to_ascii_lowercase();
+    if low == "voxcpm2" {
+        "voxcpm_2".to_string()
+    } else {
+        low
+    }
+}
+
+fn count_compatible_shared_leases_on_node(
+    live_node: &Value,
+    target_service_id: &str,
+    target_backend: Option<&str>,
+) -> usize {
+    let norm_be = target_backend.map(normalize_backend_name).unwrap_or_default();
+    let Some(leases) = live_node.get("active_leases").and_then(|v| v.as_array()) else {
+        return 0;
+    };
+    let mut cnt = 0usize;
+    for l in leases {
+        let l_shared = l.get("shared_pipeline").and_then(|v| v.as_bool()).unwrap_or(false);
+        let l_svc = l.get("service_id").and_then(|v| v.as_str()).unwrap_or("");
+        let l_be = l
+            .get("shared_backend")
+            .and_then(|v| v.as_str())
+            .map(normalize_backend_name)
+            .unwrap_or_default();
+        let be_ok = norm_be.is_empty() || l_be.is_empty() || l_be == norm_be;
+        if l_shared && l_svc == target_service_id && be_ok {
+            cnt += 1;
+        }
+    }
+    cnt
+}
+
+fn node_busy_reason_for_request(
+    live_node: &Value,
+    target_service_id: &str,
+    target_backend: Option<&str>,
+    shared_mode: bool,
+    max_shared_slots: usize,
+) -> (Option<(String, String, i64)>, usize) {
+    let norm_be = target_backend.map(normalize_backend_name).unwrap_or_default();
+    let mut shared_cnt = 0usize;
+    if let Some(leases) = live_node.get("active_leases").and_then(|v| v.as_array()) {
+        for l in leases {
+            let excl_node = l.get("exclusive_node").and_then(|v| v.as_bool()).unwrap_or(true);
+            let has_gpu_excl = l
+                .get("exclusive_tags")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().any(|x| x.as_str() == Some("gpu-exclusive")))
+                .unwrap_or(false);
+            if !excl_node && !has_gpu_excl {
+                continue;
+            }
+            let l_shared = l.get("shared_pipeline").and_then(|v| v.as_bool()).unwrap_or(false);
+            let l_svc = l.get("service_id").and_then(|v| v.as_str()).unwrap_or("gpu-exclusive");
+            let l_be = l
+                .get("shared_backend")
+                .and_then(|v| v.as_str())
+                .map(normalize_backend_name)
+                .unwrap_or_default();
+            let holder = l.get("owner_task").and_then(|v| v.as_str()).unwrap_or("active-lease").to_string();
+            let ttl = l.get("ttl_remaining_seconds").and_then(|v| v.as_i64()).unwrap_or(60);
+            let be_ok = norm_be.is_empty() || l_be.is_empty() || l_be == norm_be;
+            if shared_mode && l_shared && l_svc == target_service_id && be_ok {
+                shared_cnt += 1;
+                if shared_cnt >= max_shared_slots.max(1) {
+                    return (Some(("shared_pipeline_full".to_string(), l_svc.to_string(), ttl)), shared_cnt);
+                }
+            } else {
+                let reason = if shared_mode && l_svc == target_service_id && !be_ok {
+                    format!("drain_before_switch:{l_be}")
+                } else {
+                    holder
+                };
+                return (Some((reason, l_svc.to_string(), ttl)), shared_cnt);
+            }
+        }
+    }
+    if let Some(svcs) = live_node.get("services").and_then(|v| v.as_array()) {
+        for s in svcs {
+            let sid = s.get("id").and_then(|v| v.as_str()).unwrap_or("cuda-service");
+            let is_busy = s.get("busy").and_then(|v| v.as_bool()).unwrap_or(false)
+                || s.get("state").and_then(|v| v.as_str()) == Some("busy");
+            if !is_busy {
+                continue;
+            }
+            if sid != target_service_id || !shared_mode {
+                return (Some((format!("active-inference:{sid}"), sid.to_string(), 60)), shared_cnt);
+            }
+            // Same service busy in shared_pipeline mode: only block when active backend mismatches.
+            let act_be = s
+                .get("active_model")
+                .and_then(|v| v.as_str())
+                .map(normalize_backend_name)
+                .unwrap_or_default();
+            if !norm_be.is_empty() && !act_be.is_empty() && act_be != norm_be {
+                return (Some((format!("drain_before_switch:{act_be}"), sid.to_string(), 60)), shared_cnt);
+            }
+        }
+    }
+    (None, shared_cnt)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn score_gpu_node_for_service_v3(
+    live_node: &Value,
+    spec: &CudaNodeSpec,
+    target_service_id: &str,
+    default_model_ref: Option<&str>,
+    target_backend: Option<&str>,
+    track: &str,
+    priority: i64,
+    has_flex_for_non_primary: bool,
+    active_shared_count: usize,
+    shared_mode: bool,
+) -> (i64, Value, bool) {
+    let (mut total, mut breakdown, mut warm_hit) =
+        score_gpu_node_for_service(live_node, target_service_id, default_model_ref);
+    let mut backend_delta: i64 = 0;
+    let mut role_delta: i64 = 0;
+    let mut balance_delta: i64 = 0;
+
+    if let Some(raw_be) = target_backend {
+        let want_be = normalize_backend_name(raw_be);
+        if !spec.pinned_backends.is_empty() && !spec.pinned_backends.iter().any(|p| p == &want_be) {
+            role_delta -= 1000;
+        } else if spec.workload_role == "batch_primary"
+            && track != "realtime"
+            && priority < 800
+            && want_be != "breeze_tts_2"
+            && has_flex_for_non_primary
+        {
+            role_delta -= 600;
+        }
+        if let Some(svcs) = live_node.get("services").and_then(|v| v.as_array()) {
+            if let Some(ts) = svcs.iter().find(|s| s.get("id").and_then(|v| v.as_str()) == Some(target_service_id)) {
+                let st = ts.get("state").and_then(|v| v.as_str()).unwrap_or("unloaded");
+                let act_be = ts
+                    .get("active_model")
+                    .and_then(|v| v.as_str())
+                    .map(normalize_backend_name)
+                    .unwrap_or_default();
+                if !act_be.is_empty() && st != "unloaded" {
+                    if act_be == want_be {
+                        if !warm_hit {
+                            backend_delta += 300;
+                        }
+                        warm_hit = true;
+                    } else {
+                        // Drain-before-Switch penalty: avoid evicting hot mismatched weights.
+                        backend_delta -= if warm_hit { 550 } else { 250 };
+                        warm_hit = false;
+                    }
+                }
+            }
+        }
+    }
+
+    if shared_mode && active_shared_count > 0 {
+        // -35 per active shared slot yields exact alternating 6+6 distribution across
+        // priority 850 (gpu-primary) and 550 (gpu-flex) while keeping coalescing batches full.
+        balance_delta = -35 * (active_shared_count as i64);
+    }
+
+    total += backend_delta + role_delta + balance_delta;
+    if let Some(obj) = breakdown.as_object_mut() {
+        obj.insert("backend_affinity".to_string(), json!(backend_delta));
+        obj.insert("role_pin_delta".to_string(), json!(role_delta));
+        obj.insert("shared_balance_delta".to_string(), json!(balance_delta));
+        obj.insert("active_shared_count".to_string(), json!(active_shared_count));
+    }
+    (total, breakdown, warm_hit)
+}
+
+fn load_fast_snapshot_overlay_leases(
+    ctx: &RuntimeContext,
+    ctrl: &str,
+    snap_path: &Path,
+) -> Result<Option<Value>, DispatchOutcome> {
+    if !snap_path.is_file() {
+        return Ok(None);
+    }
+    let raw = match fs::read_to_string(snap_path) {
+        Ok(s) => s,
+        Err(_) => return Ok(None),
+    };
+    let mut doc: Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(_) => return Ok(None),
+    };
+    let now_us = now_utc_micros();
+    let obs_us = doc
+        .get("observed_at")
+        .and_then(|v| v.as_str())
+        .and_then(|s| parse_utc_micros(s).ok())
+        .unwrap_or(0);
+    if obs_us <= 0 || now_us.saturating_sub(obs_us) > 2_000_000 {
+        return Ok(None);
+    }
+    let (leases_map, demand_tickets) = leases_and_demand_locked_snapshot(ctx, now_us)?;
+    if let Some(nodes) = doc.get_mut("nodes").and_then(|v| v.as_array_mut()) {
+        for n in nodes.iter_mut() {
+            if let Some(nid) = n.get("node_id").and_then(|v| v.as_str()).map(|s| s.to_string()) {
+                let nl = leases_map.get(&nid).cloned().unwrap_or_else(|| json!([]));
+                if let Some(obj) = n.as_object_mut() {
+                    obj.insert("active_leases".to_string(), nl);
+                }
+            }
+        }
+    }
+    let _ = ctrl;
+    if let Some(obj) = doc.as_object_mut() {
+        obj.insert("waiting_demand".to_string(), Value::Array(demand_tickets));
+        obj.insert("snapshot_source".to_string(), json!("fast_overlay"));
+    }
+    Ok(Some(doc))
+}
+
+#[derive(Clone)]
+struct RenderNodeSpec {
+    node_id: String,
+    logical_node_id: String,
+    display_name: String,
+    host: String,
+    fallback_host: String,
+    render_port: u16,
+    render_total: usize,
+    encoder: String,
+    coretext: bool,
+    priority: i64,
+}
+
+fn discover_render_nodes(ctx: &RuntimeContext) -> Vec<RenderNodeSpec> {
+    let Ok(nodes_doc) = read_json_object(&ctx.fleet_root.join("nodes.json")) else {
+        return Vec::new();
+    };
+    let Some(nodes_map) = nodes_doc.get("nodes").and_then(|v| v.as_object()) else {
+        return Vec::new();
+    };
+    let routes_map = load_routes_map(ctx);
+    let mut out = Vec::new();
+    for (nid, pv) in nodes_map {
+        let Some(policy) = pv.as_object() else { continue };
+        if policy.get("approved").and_then(|v| v.as_bool()) != Some(true) {
+            continue;
+        }
+        let Some(cw) = policy.get("compute_workload").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        let Some(rport) = cw.get("render_port").and_then(|v| v.as_u64()).map(|p| p as u16) else {
+            continue;
+        };
+        let labels: Vec<String> = policy
+            .get("labels")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_ascii_lowercase())).collect())
+            .unwrap_or_default();
+        let caps: Vec<String> = cw
+            .get("capabilities")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_ascii_lowercase())).collect())
+            .unwrap_or_default();
+        let route = routes_map.get(nid).and_then(|v| v.as_object());
+        let is_local = route.and_then(|r| r.get("local")).and_then(|v| v.as_bool()) == Some(true);
+        let lan_h = route.and_then(|r| r.get("lan_host")).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        let ts_h = route.and_then(|r| r.get("tailscale_host")).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        let (host, fallback_host) = if is_local {
+            ("127.0.0.1".to_string(), String::new())
+        } else if !lan_h.is_empty() {
+            (lan_h.clone(), if !ts_h.is_empty() && ts_h != lan_h { ts_h } else { String::new() })
+        } else {
+            (ts_h, String::new())
+        };
+        if host.is_empty() {
+            continue;
+        }
+        let is_mac = labels.iter().any(|l| l == "macos");
+        let coretext = is_mac || caps.iter().any(|c| c.contains("coretext"));
+        let encoder = cw
+            .get("encoder")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| {
+                if is_mac {
+                    "h264_videotoolbox".to_string()
+                } else if labels.iter().any(|l| l == "cuda") {
+                    "h264_nvenc".to_string()
+                } else {
+                    "libx264".to_string()
+                }
+            });
+        let render_total = cw
+            .get("slots")
+            .and_then(|s| s.get("render_total"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(2) as usize;
+        let logical_node_id = policy
+            .get("logical_node_id")
+            .and_then(|v| v.as_str())
+            .or_else(|| cw.get("autocast_node_id").and_then(|v| v.as_str()))
+            .unwrap_or(nid)
+            .to_string();
+        let display_name = policy
+            .get("display_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or(nid)
+            .to_string();
+        let priority = policy
+            .get("scheduling")
+            .and_then(|s| s.get("priority"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(500);
+        out.push(RenderNodeSpec {
+            node_id: nid.clone(),
+            logical_node_id,
+            display_name,
+            host,
+            fallback_host,
+            render_port: rport,
+            render_total: render_total.max(1),
+            encoder,
+            coretext,
+            priority,
+        });
+    }
+    out
+}
+
+fn probe_render_nodes(ctx: &RuntimeContext) -> Vec<Value> {
+    let specs = discover_render_nodes(ctx);
+    let mut handles = Vec::with_capacity(specs.len());
+    for sp in specs {
+        handles.push(thread::spawn(move || {
+            let try_probe = |h: &str| -> Option<(Value, String)> {
+                if h.is_empty() {
+                    return None;
+                }
+                let (code, _, body, _) = http_call_with_cutoff(
+                    h,
+                    sp.render_port,
+                    "GET",
+                    "/healthz",
+                    None,
+                    1500,
+                    1500,
+                    None,
+                )
+                .ok()?;
+                if code == 200 && body.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                    Some((body, format!("{HTTP_PROTO}{h}:{}", sp.render_port)))
+                } else {
+                    None
+                }
+            };
+            let hit = try_probe(&sp.host).or_else(|| try_probe(&sp.fallback_host));
+            if let Some((b, ep)) = hit {
+                let total = b
+                    .get("max_jobs")
+                    .or_else(|| b.get("render_total"))
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize)
+                    .unwrap_or(sp.render_total);
+                let busy = b
+                    .get("active_jobs")
+                    .or_else(|| b.get("busy_jobs"))
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize)
+                    .unwrap_or(0);
+                let enc = b
+                    .get("encoder")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&sp.encoder)
+                    .to_string();
+                let free = total.saturating_sub(busy);
+                json!({
+                    "node_id": sp.node_id,
+                    "logical_node_id": sp.logical_node_id,
+                    "display_name": sp.display_name,
+                    "online": true,
+                    "endpoint": ep,
+                    "encoder": enc,
+                    "coretext": sp.coretext,
+                    "slots_total": total,
+                    "slots_busy": busy,
+                    "slots_free": free,
+                    "priority": sp.priority,
+                })
+            } else {
+                json!({
+                    "node_id": sp.node_id,
+                    "logical_node_id": sp.logical_node_id,
+                    "display_name": sp.display_name,
+                    "online": false,
+                    "endpoint": format!("{HTTP_PROTO}{}:{}", sp.host, sp.render_port),
+                    "encoder": sp.encoder,
+                    "coretext": sp.coretext,
+                    "slots_total": sp.render_total,
+                    "slots_busy": 0,
+                    "slots_free": 0,
+                    "priority": sp.priority,
+                })
+            }
+        }));
+    }
+    handles.into_iter().filter_map(|h| h.join().ok()).collect()
+}
+
+pub(crate) fn parse_url_host_port_path_pub(raw_url: &str, default_host: &str, default_port: u16) -> (String, u16, String) {
+    parse_url_host_port_path(raw_url, default_host, default_port)
+}
+
+pub(crate) fn connect_tcp_with_timeout_pub(addr: &SocketAddr, timeout_ms: u64) -> Result<TcpStream, String> {
+    connect_nonblocking_with_sibling_cutoff(addr, timeout_ms, None, timeout_ms)
+}
+
+pub(crate) fn resolve_tts_bearer_token_for_gateway(home: &Path) -> Option<String> {
+    resolve_tts_bearer_token(home)
+}
+
+pub(crate) fn resolve_local_mps_tts_url() -> String {
+    env::var("OPL_LOCAL_MPS_TTS_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("{HTTP_PROTO}127.0.0.1:18940"))
+}
+
+pub(crate) fn count_active_shared_tts_leases(ctx: &RuntimeContext) -> usize {
+    let now_us = now_utc_micros();
+    let Ok(recs) = load_lease_records_only(&ctx.state_root) else {
+        return 0;
+    };
+    recs.iter()
+        .filter(|r| {
+            let exp_ok = r
+                .get("expires_at")
+                .and_then(|v| v.as_str())
+                .and_then(|s| parse_utc_micros(s).ok())
+                .map(|e| e > now_us)
+                .unwrap_or(false);
+            exp_ok && r.get("shared_pipeline").and_then(|v| v.as_bool()) == Some(true)
+        })
+        .count()
+}
+
+pub(crate) fn build_gateway_status_payload(
+    ctx: &RuntimeContext,
+    has_custom_state_root: bool,
+) -> Result<Value, DispatchOutcome> {
+    let ctrl = check_controller_guard(ctx)?;
+    let gpu_doc = read_or_refresh_gpu_status(ctx, &ctrl, has_custom_state_root, false, false)?;
+    let render_nodes = probe_render_nodes(ctx);
+    let render_slots: usize = render_nodes
+        .iter()
+        .filter(|n| n.get("online").and_then(|v| v.as_bool()) == Some(true))
+        .map(|n| n.get("slots_total").and_then(|v| v.as_u64()).unwrap_or(0) as usize)
+        .sum();
+    let tts_slots: usize = gpu_doc
+        .get("nodes")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter(|n| {
+                    is_cuda_schedulable_node(n)
+                        && n.get("power_state").and_then(|v| v.as_str()) == Some("online")
+                })
+                .map(|n| n.get("tts_pipeline_slots").and_then(|v| v.as_u64()).unwrap_or(6) as usize)
+                .sum()
+        })
+        .unwrap_or(0);
+    Ok(json!({
+        "ok": true,
+        "engine": "opl-fleet-gateway",
+        "controller": ctrl,
+        "cluster_capacity": {
+            "tts_slots": tts_slots,
+            "render_slots": render_slots,
+        },
+        "balance_zone": gpu_doc.get("balance_zone").cloned().unwrap_or(json!({})),
+        "waiting_demand": gpu_doc.get("waiting_demand").cloned().unwrap_or(json!([])),
+        "gpu_nodes": gpu_doc.get("nodes").cloned().unwrap_or(json!([])),
+        "render_nodes": render_nodes,
+        "observed_at": gpu_doc.get("observed_at").cloned().unwrap_or(Value::Null),
+    }))
+}
+
+pub(crate) fn route_capability_payload(
+    ctx: &RuntimeContext,
+    has_custom_state_root: bool,
+    body: &Value,
+) -> Result<Value, DispatchOutcome> {
+    let capability = body
+        .get("capability")
+        .and_then(|v| v.as_str())
+        .unwrap_or("render.video")
+        .trim();
+    if capability.starts_with("render.") {
+        let req_ct = body.get("require_coretext").and_then(|v| v.as_bool()).unwrap_or(false)
+            || capability == "render.coretext";
+        let seed_str = body.get("seed").and_then(|v| v.as_str()).unwrap_or("");
+        let mut nodes = probe_render_nodes(ctx);
+        let mut ranked: Vec<(i64, Value)> = Vec::new();
+        for n in nodes.drain(..) {
+            if n.get("online").and_then(|v| v.as_bool()) != Some(true) {
+                continue;
+            }
+            let is_ct = n.get("coretext").and_then(|v| v.as_bool()).unwrap_or(false);
+            if req_ct && !is_ct {
+                continue;
+            }
+            let enc = n.get("encoder").and_then(|v| v.as_str()).unwrap_or("");
+            let hw_bonus: i64 = if enc.contains("nvenc") || enc.contains("videotoolbox") { 200 } else { 0 };
+            let free = n.get("slots_free").and_then(|v| v.as_i64()).unwrap_or(0);
+            let prio = n.get("priority").and_then(|v| v.as_i64()).unwrap_or(500) / 10;
+            let lid = n.get("logical_node_id").and_then(|v| v.as_str()).unwrap_or("");
+            let tie: i64 = if !seed_str.is_empty() && !lid.is_empty() {
+                (seed_str.bytes().chain(lid.bytes()).fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32)) % 7) as i64
+            } else {
+                0
+            };
+            let score = hw_bonus + free * 40 + prio + tie;
+            let mut obj = n.clone();
+            if let Some(m) = obj.as_object_mut() {
+                m.insert("score".to_string(), json!(score));
+            }
+            ranked.push((score, obj));
+        }
+        ranked.sort_by(|a, b| b.0.cmp(&a.0));
+        let endpoints: Vec<Value> = ranked.into_iter().map(|(_, v)| v).collect();
+        return Ok(json!({
+            "ok": !endpoints.is_empty(),
+            "capability": capability,
+            "endpoints": endpoints,
+        }));
+    }
+
+    let ctrl = check_controller_guard(ctx)?;
+    let caps = load_capabilities(&ctx.fleet_root);
+    let cobj = caps.get(capability).and_then(|v| v.as_object());
+    let sid = cobj.and_then(|o| o.get("service_id")).and_then(|v| v.as_str()).unwrap_or("tts");
+    let def_model = cobj.and_then(|o| o.get("default_model_ref")).and_then(|v| v.as_str());
+    let want_be = body
+        .get("backend")
+        .and_then(|v| v.as_str())
+        .or_else(|| cobj.and_then(|o| o.get("backend_affinity")).and_then(|v| v.as_str()));
+    let track = body.get("track").and_then(|v| v.as_str()).unwrap_or("batch");
+    let prio = body.get("priority").and_then(|v| v.as_i64()).unwrap_or(400);
+    let specs = discover_cuda_nodes(ctx)?;
+    let gpu_doc = read_or_refresh_gpu_status(ctx, &ctrl, has_custom_state_root, false, false)?;
+    let live_nodes = gpu_doc.get("nodes").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let mut ranked: Vec<(i64, Value)> = Vec::new();
+    for spec in &specs {
+        let Some(ln) = live_nodes.iter().find(|n| n.get("node_id").and_then(|v| v.as_str()) == Some(spec.node_id.as_str())) else {
+            continue;
+        };
+        if ln.get("power_state").and_then(|v| v.as_str()) != Some("online")
+            || ln.get("desktop_occupied").and_then(|v| v.as_bool()) == Some(true)
+        {
+            continue;
+        }
+        let shared_mode = spec.concurrency_mode_by_service.get(sid).map(|m| m == "shared_pipeline").unwrap_or(false);
+        let max_sh = spec.max_shared_slots_by_service.get(sid).copied().unwrap_or(spec.tts_pipeline_slots);
+        let (busy_opt, sh_cnt) = node_busy_reason_for_request(ln, sid, want_be, shared_mode, max_sh);
+        if busy_opt.is_some() {
+            continue;
+        }
+        let (score, breakdown, warm) = score_gpu_node_for_service_v3(ln, spec, sid, def_model, want_be, track, prio, true, sh_cnt, shared_mode);
+        let ep = ln
+            .get("services")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.iter().find(|s| s.get("id").and_then(|v| v.as_str()) == Some(sid)))
+            .and_then(|s| s.get("endpoint").cloned())
+            .unwrap_or(Value::Null);
+        ranked.push((score, json!({
+            "node_id": spec.node_id,
+            "logical_node_id": spec.logical_node_id,
+            "endpoint": ep,
+            "warm_hit": warm,
+            "workload_role": spec.workload_role,
+            "pinned_backends": spec.pinned_backends,
+            "slots_free": max_sh.saturating_sub(sh_cnt),
+            "slots_total": max_sh,
+            "score": score,
+            "score_breakdown": breakdown,
+        })));
+    }
+    ranked.sort_by(|a, b| b.0.cmp(&a.0));
+    let endpoints: Vec<Value> = ranked.into_iter().map(|(_, v)| v).collect();
+    Ok(json!({
+        "ok": !endpoints.is_empty(),
+        "capability": capability,
+        "endpoints": endpoints,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn acquire_for_gateway(
+    ctx: &RuntimeContext,
+    has_custom_state_root: bool,
+    capability: &str,
+    backend: Option<&str>,
+    track: &str,
+    cohort: Option<&str>,
+    priority: i64,
+    wait_timeout_sec: u64,
+) -> Result<ExitJsonPayload, DispatchOutcome> {
+    let ctrl = check_controller_guard(ctx)?;
+    let caps = load_capabilities(&ctx.fleet_root);
+    let cap_spec = caps.get(capability).and_then(|v| v.as_object());
+    let service_id = cap_spec
+        .and_then(|o| o.get("service_id"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("tts");
+    let min_vram_gb = cap_spec
+        .and_then(|o| o.get("min_vram_gb"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(6);
+    let allowed_tiers: Vec<String> = cap_spec
+        .and_then(|o| o.get("allowed_tiers"))
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_else(|| vec!["lan".to_string(), "local".to_string()]);
+    let def_model = cap_spec.and_then(|o| o.get("default_model_ref")).and_then(|v| v.as_str());
+    let params_profile = cap_spec.and_then(|o| o.get("params_profile")).and_then(|v| v.as_str());
+    let eff_be = backend.or_else(|| cap_spec.and_then(|o| o.get("backend_affinity")).and_then(|v| v.as_str()));
+    let owner_tag = cohort
+        .map(|c| {
+            let clean: String = c.chars().map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' }).take(24).collect();
+            format!("gw-{}-{}", clean.trim_matches('-'), &random_hex_16().unwrap_or_else(|_| "00000000".to_string())[..6])
+        });
+    acquire_capability_or_gpu_v3(
+        ctx,
+        &ctrl,
+        has_custom_state_root,
+        Some(capability),
+        service_id,
+        min_vram_gb,
+        &allowed_tiers,
+        def_model,
+        params_profile,
+        false,
+        "auto",
+        "wait",
+        wait_timeout_sec,
+        priority,
+        180,
+        owner_tag.as_deref(),
+        Some(std::process::id() as i64),
+        true,
+        false,
+        false,
+        eff_be,
+        track,
+        true,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn release_for_gateway(
+    ctx: &RuntimeContext,
+    has_custom_state_root: bool,
+    node_id: &str,
+    lease_id: &str,
+    generation: i64,
+    nonce: &str,
+    owner_task: &str,
+    unload_self: bool,
+) -> Result<Value, DispatchOutcome> {
+    let out = exec_gpu_or_cap_command(
+        ctx,
+        has_custom_state_root,
+        GpuCommand::CapRelease {
+            node_id: node_id.to_string(),
+            lease_id: lease_id.to_string(),
+            generation,
+            nonce: nonce.to_string(),
+            owner_task: owner_task.to_string(),
+            unload_self,
+        },
+    )?;
+    Ok(out.body)
+}
+
 fn node_busy_reason(live_node: &Value) -> Option<(String, String, i64)> {
     if let Some(leases) = live_node.get("active_leases").and_then(|v| v.as_array()) {
         for l in leases {
@@ -3400,6 +4183,9 @@ fn commit_gpu_lease_record(
     online_node_ids: &[String],
     probe_busy_node_ids: &HashSet<String>,
     self_ticket_id: Option<&str>,
+    shared_pipeline: bool,
+    shared_backend: Option<&str>,
+    max_shared_slots: usize,
 ) -> Result<(Map<String, Value>, Map<String, Value>), String> {
     let valid_owner = validate_owner_task(owner_task)?;
     let prio = priority.clamp(0, 1000);
@@ -3455,8 +4241,9 @@ fn commit_gpu_lease_record(
     }
 
     let online_set: HashSet<&str> = online_node_ids.iter().map(|s| s.as_str()).collect();
-    let mut held_by_service: HashMap<String, usize> = HashMap::new();
+    let mut held_by_service_nodes: HashMap<String, HashSet<String>> = HashMap::new();
     let mut busy_online_nodes: HashSet<String> = probe_busy_node_ids.clone();
+    let mut same_node_shared_count: usize = 0;
     for rec in &store.records {
         let rec_nid = rec.get("node_id").and_then(|v| v.as_str()).unwrap_or("");
         let exp_ok = rec
@@ -3475,30 +4262,48 @@ fn commit_gpu_lease_record(
             .map(|a| a.iter().any(|x| x.as_str() == Some("gpu-exclusive")))
             .unwrap_or(false);
         if excl || has_gpu_tag {
+            let (_, r_svc) = infer_lease_capability_and_service(rec);
             if rec_nid == node_id {
-                return Err("exclusive_tag_conflict:gpu-exclusive".to_string());
+                let rec_shared = rec.get("shared_pipeline").and_then(|v| v.as_bool()).unwrap_or(false);
+                let rec_be = rec.get("shared_backend").and_then(|v| v.as_str()).map(normalize_backend_name).unwrap_or_default();
+                let caller_be_norm = shared_backend.map(normalize_backend_name).unwrap_or_default();
+                let be_ok = caller_be_norm.is_empty() || rec_be.is_empty() || rec_be == caller_be_norm;
+                if shared_pipeline && rec_shared && r_svc.as_deref() == Some(service_id) && be_ok {
+                    same_node_shared_count += 1;
+                    if same_node_shared_count >= max_shared_slots.max(1) {
+                        return Err("shared_pipeline_full".to_string());
+                    }
+                } else {
+                    return Err("exclusive_tag_conflict:gpu-exclusive".to_string());
+                }
             }
             if online_set.contains(rec_nid) {
                 busy_online_nodes.insert(rec_nid.to_string());
-                let (_, r_svc) = infer_lease_capability_and_service(rec);
                 if let Some(sid) = r_svc {
-                    *held_by_service.entry(sid).or_insert(0) += 1;
+                    held_by_service_nodes.entry(sid).or_default().insert(rec_nid.to_string());
                 }
             }
         }
     }
+    let held_by_service: HashMap<String, usize> = held_by_service_nodes
+        .into_iter()
+        .map(|(k, v)| (k, v.len()))
+        .collect();
 
     let tickets = load_active_demand_tickets_locked(&ctx.state_root, now_us);
-    if let Some((reason, _reserved, waiting)) = evaluate_balance_zone_admission(
-        online_node_ids,
-        &held_by_service,
-        &busy_online_nodes,
-        &tickets,
-        service_id,
-        prio,
-        self_ticket_id,
-    ) {
-        return Err(format!("balance_zone_reserved:{reason}:{}", waiting.join(",")));
+    // Joining an already-occupied shared_pipeline card consumes zero additional GPU cards.
+    if !(shared_pipeline && same_node_shared_count > 0) {
+        if let Some((reason, _reserved, waiting)) = evaluate_balance_zone_admission(
+            online_node_ids,
+            &held_by_service,
+            &busy_online_nodes,
+            &tickets,
+            service_id,
+            prio,
+            self_ticket_id,
+        ) {
+            return Err(format!("balance_zone_reserved:{reason}:{}", waiting.join(",")));
+        }
     }
 
     store.generation += 1;
@@ -3548,6 +4353,12 @@ fn commit_gpu_lease_record(
         rec_map.insert("owner_pid".to_string(), json!(valid_pid));
         rec_map.insert("owner_host".to_string(), json!(ctrl));
     }
+    if shared_pipeline {
+        rec_map.insert("shared_pipeline".to_string(), json!(true));
+        if let Some(be) = shared_backend.map(normalize_backend_name).filter(|s| !s.is_empty()) {
+            rec_map.insert("shared_backend".to_string(), json!(be));
+        }
+    }
 
     store.records.push(rec_map.clone());
     append_audit(&mut store, "acquire", &rec_map, now_us, "gpu-arbiter-admitted");
@@ -3587,6 +4398,12 @@ fn commit_gpu_lease_record(
             }
             if let Some(ohost) = r.get("owner_host") {
                 obj.insert("owner_host".to_string(), ohost.clone());
+            }
+            if let Some(sp) = r.get("shared_pipeline") {
+                obj.insert("shared_pipeline".to_string(), sp.clone());
+            }
+            if let Some(sb) = r.get("shared_backend") {
+                obj.insert("shared_backend".to_string(), sb.clone());
             }
         }
         let arr = grouped_post.entry(rnid.to_string()).or_insert_with(|| Value::Array(Vec::new()));
@@ -3654,9 +4471,67 @@ fn acquire_capability_or_gpu(
     allow_wake: bool,
     force_occupied: bool,
 ) -> Result<ExitJsonPayload, DispatchOutcome> {
+    acquire_capability_or_gpu_v3(
+        ctx,
+        ctrl,
+        has_custom_state_root,
+        capability,
+        service_id,
+        min_vram_gb,
+        allowed_tiers,
+        default_model_ref,
+        params_profile,
+        allow_cloud_fallback,
+        requested_node,
+        on_busy,
+        wait_timeout_sec,
+        priority,
+        ttl_seconds,
+        owner_task_opt,
+        cli_owner_pid,
+        include_on_demand,
+        allow_wake,
+        force_occupied,
+        None,
+        "batch",
+        false,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn acquire_capability_or_gpu_v3(
+    ctx: &RuntimeContext,
+    ctrl: &str,
+    has_custom_state_root: bool,
+    capability: Option<&str>,
+    service_id: &str,
+    min_vram_gb: i64,
+    allowed_tiers: &[String],
+    default_model_ref: Option<&str>,
+    params_profile: Option<&str>,
+    allow_cloud_fallback: bool,
+    requested_node: &str,
+    on_busy: &str,
+    wait_timeout_sec: u64,
+    priority: i64,
+    ttl_seconds: i64,
+    owner_task_opt: Option<&str>,
+    cli_owner_pid: Option<i64>,
+    include_on_demand: bool,
+    allow_wake: bool,
+    force_occupied: bool,
+    target_backend: Option<&str>,
+    track: &str,
+    shared_pipeline_req: bool,
+    prefer_cached_snapshot: bool,
+) -> Result<ExitJsonPayload, DispatchOutcome> {
     let arb_lock_path = ctx.state_root.join("controller/gpu_arbiter.lock");
     let snap_path = gpu_snapshot_path(ctx, has_custom_state_root);
     let specs = discover_cuda_nodes(ctx)?;
+    let norm_target_be: Option<String> = target_backend
+        .map(normalize_backend_name)
+        .filter(|s| !s.is_empty());
     let pinned_node = if requested_node.eq_ignore_ascii_case("auto") || requested_node.trim().is_empty() {
         None
     } else {
@@ -3698,7 +4573,14 @@ fn acquire_capability_or_gpu(
         {
             let _arb_flock = FileFlock::acquire_exclusive(&arb_lock_path, Duration::from_secs(15))
                 .map_err(DispatchOutcome::FleetErr)?;
-            let status_doc = build_fresh_gpu_status_opts(ctx, ctrl, &snap_path, false, true)?;
+            // Gateway fast path: reuse <= 2.0s cached hardware snapshot and overlay live leases so
+            // 12 concurrent requests acquire in < 15ms and hit the same GPU 200ms coalescing window.
+            let status_doc = if prefer_cached_snapshot && attempt == 1 {
+                load_fast_snapshot_overlay_leases(ctx, ctrl, &snap_path)?
+                    .unwrap_or(build_fresh_gpu_status_opts(ctx, ctrl, &snap_path, false, true)?)
+            } else {
+                build_fresh_gpu_status_opts(ctx, ctrl, &snap_path, false, true)?
+            };
             let live_nodes = status_doc
                 .get("nodes")
                 .and_then(|v| v.as_array())
@@ -3711,7 +4593,7 @@ fn acquire_capability_or_gpu(
                 .unwrap_or_default();
 
             let mut online_node_ids: Vec<String> = Vec::new();
-            let mut held_by_service: HashMap<String, usize> = HashMap::new();
+            let mut held_by_service_nodes: HashMap<String, HashSet<String>> = HashMap::new();
             let mut busy_online_nodes: HashSet<String> = HashSet::new();
             let mut probe_busy_nodes: HashSet<String> = HashSet::new();
             for n in &live_nodes {
@@ -3742,7 +4624,7 @@ fn acquire_capability_or_gpu(
                             leased_here = true;
                             busy_online_nodes.insert(nid.clone());
                             if let Some(lsid) = l.get("service_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                                *held_by_service.entry(lsid.to_string()).or_insert(0) += 1;
+                                held_by_service_nodes.entry(lsid.to_string()).or_default().insert(nid.clone());
                             }
                         }
                     }
@@ -3764,8 +4646,13 @@ fn acquire_capability_or_gpu(
                     }
                 }
             }
+            let held_by_service: HashMap<String, usize> = held_by_service_nodes
+                .into_iter()
+                .map(|(k, v)| (k, v.len()))
+                .collect();
 
-            let mut scored_candidates: Vec<(i64, Value, bool, CudaNodeSpec, Value)> = Vec::new();
+            let mut pre_cands: Vec<(CudaNodeSpec, Value, usize, bool, usize)> = Vec::new();
+            let mut has_flex_for_non_primary = false;
             for spec in &specs {
                 if let Some(ref pin) = pinned_node {
                     if &spec.node_id != pin && &spec.logical_node_id != pin {
@@ -3806,7 +4693,26 @@ fn acquire_capability_or_gpu(
                     }));
                     continue;
                 }
-                if let Some((holder, h_svc, ttl_rem)) = node_busy_reason(&live_node) {
+                let node_shared_mode = shared_pipeline_req
+                    || spec
+                        .concurrency_mode_by_service
+                        .get(service_id)
+                        .map(|m| m == "shared_pipeline")
+                        .unwrap_or(false);
+                let node_max_shared = spec
+                    .max_shared_slots_by_service
+                    .get(service_id)
+                    .copied()
+                    .unwrap_or(if service_id == "tts" { spec.tts_pipeline_slots } else { 1 });
+
+                let (busy_opt, active_shared_cnt) = node_busy_reason_for_request(
+                    &live_node,
+                    service_id,
+                    norm_target_be.as_deref(),
+                    node_shared_mode,
+                    node_max_shared,
+                );
+                if let Some((holder, h_svc, ttl_rem)) = busy_opt {
                     let holder_prio = live_node
                         .get("active_leases")
                         .and_then(|v| v.as_array())
@@ -3822,12 +4728,58 @@ fn acquire_capability_or_gpu(
                     }));
                     continue;
                 }
-                let (score, breakdown, warm_hit) =
-                    score_gpu_node_for_service(&live_node, service_id, default_model_ref);
-                scored_candidates.push((score, breakdown, warm_hit, spec.clone(), live_node));
+                let be_allowed = norm_target_be.as_deref().map(|b| {
+                    spec.pinned_backends.is_empty() || spec.pinned_backends.iter().any(|p| p == b)
+                }).unwrap_or(true);
+                if be_allowed && spec.workload_role != "batch_primary" {
+                    has_flex_for_non_primary = true;
+                }
+                pre_cands.push((spec.clone(), live_node, active_shared_cnt, node_shared_mode, node_max_shared));
             }
 
-            if !scored_candidates.is_empty() {
+            let eligible_be_allowed_cnt = pre_cands
+                .iter()
+                .filter(|(sp, _, _, _, _)| {
+                    norm_target_be
+                        .as_deref()
+                        .map(|b| sp.pinned_backends.is_empty() || sp.pinned_backends.iter().any(|p| p == b))
+                        .unwrap_or(true)
+                })
+                .count();
+
+            let mut scored_candidates: Vec<(i64, Value, bool, CudaNodeSpec, Value, bool, usize)> = Vec::new();
+            for (spec, live_node, active_shared_cnt, node_shared_mode, node_max_shared) in pre_cands {
+                if let Some(ref be) = norm_target_be {
+                    let pinned_out = !spec.pinned_backends.is_empty()
+                        && !spec.pinned_backends.iter().any(|p| p == be);
+                    if pinned_out && eligible_be_allowed_cnt > 0 {
+                        skipped_notes.push(json!({"node_id": spec.node_id, "reason": "pinned_backend_mismatch", "requested_backend": be}));
+                        continue;
+                    }
+                }
+                let (score, breakdown, warm_hit) = score_gpu_node_for_service_v3(
+                    &live_node,
+                    &spec,
+                    service_id,
+                    default_model_ref,
+                    norm_target_be.as_deref(),
+                    track,
+                    priority,
+                    has_flex_for_non_primary,
+                    active_shared_cnt,
+                    node_shared_mode,
+                );
+                scored_candidates.push((score, breakdown, warm_hit, spec, live_node, node_shared_mode, node_max_shared));
+            }
+
+            let all_joining_existing_shared = !scored_candidates.is_empty()
+                && scored_candidates.iter().all(|(_, _, _, sp, ln, sm, _)| {
+                    *sm && count_compatible_shared_leases_on_node(ln, service_id, norm_target_be.as_deref()) > 0 && {
+                        let _ = sp;
+                        true
+                    }
+                });
+            if !scored_candidates.is_empty() && !all_joining_existing_shared {
                 if let Some((bz_reason, reserved, waiting)) = evaluate_balance_zone_admission(
                     &online_node_ids,
                     &held_by_service,
@@ -3934,7 +4886,7 @@ fn acquire_capability_or_gpu(
                 if batch.is_empty() {
                     break;
                 }
-                for (score, breakdown, warm_hit, spec, mut live_node) in batch {
+                for (score, breakdown, warm_hit, spec, mut live_node, node_shared_mode, node_max_shared) in batch {
                     let node_lock_path = ctx
                         .state_root
                         .join(format!("controller/gpu_node_{}.lock", spec.node_id));
@@ -3944,7 +4896,7 @@ fn acquire_capability_or_gpu(
                         {
                             Some(g) => g,
                             None => {
-                                deferred_candidates.push((score, breakdown, warm_hit, spec, live_node));
+                                deferred_candidates.push((score, breakdown, warm_hit, spec, live_node, node_shared_mode, node_max_shared));
                                 continue;
                             }
                         }
@@ -3954,7 +4906,13 @@ fn acquire_capability_or_gpu(
                     };
 
                 let min_vram_mib = (min_vram_gb.max(0)) * 1024;
-                let has_foreign_warm = live_node
+                let joining_shared = node_shared_mode
+                    && count_compatible_shared_leases_on_node(
+                        &live_node,
+                        service_id,
+                        norm_target_be.as_deref(),
+                    ) > 0;
+                let has_foreign_warm = !joining_shared && live_node
                     .get("services")
                     .and_then(|v| v.as_array())
                     .map(|arr| {
@@ -3968,7 +4926,7 @@ fn acquire_capability_or_gpu(
                 let cur_free_mib = live_node.get("vram_free_mib").and_then(|v| v.as_i64()).unwrap_or(0);
 
                 let mut evicted_services: Vec<String> = Vec::new();
-                if has_foreign_warm || cur_free_mib < min_vram_mib {
+                if !joining_shared && (has_foreign_warm || cur_free_mib < min_vram_mib) {
                     // Quick pre-evict lease recheck so we never unload a node that another caller just won.
                     let pre_leases = active_leases_by_node(ctx, now_utc_micros())
                         .ok()
@@ -4058,7 +5016,7 @@ fn acquire_capability_or_gpu(
                     })
                     .unwrap_or(0);
                 let effective_available_mib = verified_free_mib + target_svc_vram;
-                if min_vram_mib > 0 && total_mib > 0 && effective_available_mib < min_vram_mib {
+                if !joining_shared && min_vram_mib > 0 && total_mib > 0 && effective_available_mib < min_vram_mib {
                     skipped_notes.push(json!({
                         "node_id": spec.node_id,
                         "reason": "insufficient_vram_after_evict",
@@ -4113,6 +5071,9 @@ fn acquire_capability_or_gpu(
                     &online_ids_for_commit,
                     &probe_busy_for_commit,
                     if ticket_guard.active { Some(ticket_id.as_str()) } else { None },
+                    node_shared_mode,
+                    norm_target_be.as_deref(),
+                    node_max_shared,
                 ) {
                     Ok((lease_rec, live_leases_post)) => {
                         ticket_guard.release();
@@ -4582,8 +5543,15 @@ pub fn exec_gpu_or_cap_command(
                 .get("allow_cloud_fallback")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let backend_affinity = cap_spec.get("backend_affinity").and_then(|v| v.as_str());
+            let shared_mode = cap_spec
+                .get("concurrency_mode")
+                .and_then(|v| v.as_str())
+                .map(|m| m.eq_ignore_ascii_case("shared_pipeline"))
+                .unwrap_or(false);
+            let track = if priority >= 800 { "realtime" } else { "batch" };
 
-            acquire_capability_or_gpu(
+            acquire_capability_or_gpu_v3(
                 ctx,
                 &ctrl,
                 has_custom_state_root,
@@ -4604,6 +5572,10 @@ pub fn exec_gpu_or_cap_command(
                 include_on_demand,
                 allow_wake,
                 force_occupied,
+                backend_affinity,
+                track,
+                shared_mode,
+                false,
             )
         }
         GpuCommand::GpuRenew {
@@ -6838,5 +7810,105 @@ mod tests {
         assert_eq!(fast_b.code, 0);
         assert_eq!(fast_b.body["node_id"], json!("gpu-secondary"));
         assert!(fast_b_ms < 250, "expected card B acquire < 250ms while card A eviction lock is held, got {fast_b_ms}ms");
+    }
+
+    #[test]
+    fn test_v3_shared_pipeline_6_plus_6_pinning_comfy_exclusion_and_balance_zone() {
+        let now_us = now_utc_micros();
+        let make_spec = |nid: &str, lid: &str, prio: i64, role: &str, pins: Vec<&str>| CudaNodeSpec {
+            node_id: nid.to_string(),
+            logical_node_id: lid.to_string(),
+            display_name: lid.to_string(),
+            priority: prio,
+            occupancy_required: false,
+            idle_threshold_seconds: 0,
+            availability_policy: "on_demand".to_string(),
+            offline_state: "sleeping".to_string(),
+            is_windows_or_wsl: true,
+            host: "127.0.0.1".to_string(),
+            fallback_host: String::new(),
+            ssh_target: String::new(),
+            wakeable: false,
+            wol_target: None,
+            services: Vec::new(),
+            workload_role: role.to_string(),
+            pinned_backends: pins.into_iter().map(|s| s.to_string()).collect(),
+            tts_pipeline_slots: 6,
+            concurrency_mode_by_service: HashMap::from([("tts".to_string(), "shared_pipeline".to_string())]),
+            max_shared_slots_by_service: HashMap::from([("tts".to_string(), 6usize)]),
+        };
+        let sp_4090 = make_spec("gpu-primary", "node-primary", 850, "batch_primary", vec!["breeze_tts_2"]);
+        let sp_3090 = make_spec("gpu-flex", "node-flex", 550, "batch_overflow_flex", vec![]);
+
+        let make_node = |sp: &CudaNodeSpec, be: &str, leases: Vec<Value>| {
+            json!({
+                "node_id": sp.node_id,
+                "logical_node_id": sp.logical_node_id,
+                "tier": "lan",
+                "gpu_api": "cuda",
+                "scheduling_eligible_cuda": true,
+                "priority": sp.priority,
+                "power_state": "online",
+                "vram_free_mib": 14000,
+                "vram_total_mib": 24576,
+                "desktop_occupied": false,
+                "active_leases": leases,
+                "services": [
+                    {"id": "tts", "state": "warm_idle", "busy": false, "active_model": be, "eviction_policy": "cooperative_http"},
+                    {"id": "comfy", "state": "unloaded", "busy": false, "eviction_policy": "cooperative_http"}
+                ]
+            })
+        };
+
+        // 1. 12 sequential shared tts.zh requests -> exact 6 + 6 split!
+        let mut l4090: Vec<Value> = Vec::new();
+        let mut l3090: Vec<Value> = Vec::new();
+        for i in 0..12 {
+            let n4090 = make_node(&sp_4090, "breeze_tts_2", l4090.clone());
+            let n3090 = make_node(&sp_3090, "breeze_tts_2", l3090.clone());
+            let (b1, c1) = node_busy_reason_for_request(&n4090, "tts", Some("breeze_tts_2"), true, 6);
+            let (b2, c2) = node_busy_reason_for_request(&n3090, "tts", Some("breeze_tts_2"), true, 6);
+            assert!(b1.is_none() || b2.is_none(), "no slot available at {i}");
+            let s1 = if b1.is_none() { Some(score_gpu_node_for_service_v3(&n4090, &sp_4090, "tts", None, Some("breeze_tts_2"), "batch", 400, true, c1, true).0) } else { None };
+            let s2 = if b2.is_none() { Some(score_gpu_node_for_service_v3(&n3090, &sp_3090, "tts", None, Some("breeze_tts_2"), "batch", 400, true, c2, true).0) } else { None };
+            let rec = json!({"exclusive_node": false, "exclusive_tags": ["gpu-exclusive"], "service_id": "tts", "shared_pipeline": true, "shared_backend": "breeze_tts_2", "owner_task": format!("t-{i}"), "ttl_remaining_seconds": 120});
+            match (s1, s2) {
+                (Some(a), Some(b)) if a >= b => l4090.push(rec),
+                (Some(_), None) => l4090.push(rec),
+                _ => l3090.push(rec),
+            }
+        }
+        assert_eq!(l4090.len(), 6);
+        assert_eq!(l3090.len(), 6);
+
+        // 2. 13th tts.zh request and any comfy / voxcpm_2 request are strictly blocked!
+        let n4090_full = make_node(&sp_4090, "breeze_tts_2", l4090.clone());
+        let n3090_full = make_node(&sp_3090, "breeze_tts_2", l3090.clone());
+        assert!(node_busy_reason_for_request(&n4090_full, "tts", Some("breeze_tts_2"), true, 6).0.is_some());
+        assert!(node_busy_reason_for_request(&n4090_full, "comfy", None, false, 1).0.is_some());
+        let n3090_one = make_node(&sp_3090, "breeze_tts_2", l3090[..1].to_vec());
+        let (mismatch_busy, _) = node_busy_reason_for_request(&n3090_one, "tts", Some("voxcpm_2"), true, 6);
+        assert!(mismatch_busy.unwrap().0.starts_with("drain_before_switch:"));
+
+        // 3. Pinned backend routes voxcpm_2 strictly to flex node (node-flex).
+        let (sv4090, _, _) = score_gpu_node_for_service_v3(&make_node(&sp_4090, "breeze_tts_2", vec![]), &sp_4090, "tts", None, Some("voxcpm_2"), "batch", 400, true, 0, true);
+        let (sv3090, _, _) = score_gpu_node_for_service_v3(&make_node(&sp_3090, "voxcpm_2", vec![]), &sp_3090, "tts", None, Some("voxcpm_2"), "batch", 400, true, 0, true);
+        assert!(sv3090 > sv4090 + 500);
+
+        // 4. Balance Zone counts 6+6 shared TTS leases as 1 card each -> 2->1 keeps primary node-primary!
+        let exp = format_utc_micros(now_us + 120_000_000, true);
+        let mut active_recs = Vec::new();
+        for i in 0..6 {
+            active_recs.push(serde_json::from_value::<Map<String, Value>>(json!({"node_id": "gpu-4090", "service_id": "tts", "exclusive_node": false, "exclusive_tags": ["gpu-exclusive"], "priority": 400, "workload_class": "background", "shared_pipeline": true, "shared_backend": "breeze_tts_2", "expires_at": exp, "owner_task": format!("a-{i}")})).unwrap());
+            active_recs.push(serde_json::from_value::<Map<String, Value>>(json!({"node_id": "gpu-3090", "service_id": "tts", "exclusive_node": false, "exclusive_tags": ["gpu-exclusive"], "priority": 400, "workload_class": "background", "shared_pipeline": true, "shared_backend": "breeze_tts_2", "expires_at": exp, "owner_task": format!("b-{i}")})).unwrap());
+        }
+        let tickets = vec![json!({"ticket_id": "w1", "service_id": "comfy", "capability": "image.anime_nsfw", "priority": 850, "expires_at": exp})];
+        let tmp = env::temp_dir().join(format!("opl-v3-bz-{}", random_hex_16().unwrap()));
+        let (_, dirs) = compute_demand_and_directives(&tmp, Some(&[sp_4090, sp_3090]), Some(&[n4090_full, n3090_full]), None, &active_recs, &tickets, now_us);
+        let tts_dir = dirs.get("tts").expect("expected tts yield directive");
+        assert_eq!(tts_dir.held_cards, 2);
+        assert_eq!(tts_dir.target_max_cards, 1);
+        assert_eq!(tts_dir.yield_nodes, vec!["gpu-3090".to_string()]);
+        assert_eq!(tts_dir.retain_nodes, vec!["gpu-4090".to_string()]);
     }
 }

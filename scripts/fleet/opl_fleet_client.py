@@ -80,6 +80,22 @@ def query_gpu_status(*, fresh: bool = False, node: str | None = None, state_root
     return doc
 
 
+def resolve_gateway_url(explicit_url: str | None = None) -> str:
+    raw = str(explicit_url or os.environ.get("OPL_FLEET_GATEWAY_URL") or "").strip().rstrip("/")
+    return raw or "http://127.0.0.1:18945"
+
+
+def route_capability(capability: str, *, require_coretext: bool = False, seed: str = "", gateway_url: str | None = None, timeout_sec: float = 2.0) -> dict[str, Any]:
+    """Query the loopback L2 OPL Fleet Inference & Media Gateway (`POST /v1/route`)."""
+    import urllib.request
+
+    url = f"{resolve_gateway_url(gateway_url)}/v1/route"
+    body = json.dumps({"capability": capability, "require_coretext": bool(require_coretext), "seed": seed}).encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
 def _empty_yield(service_id: str) -> dict[str, Any]:
     return {"service_id": service_id, "yield_requested": False, "yield_mode": None, "target_max_cards": None, "yield_nodes": [], "directive": None}
 
