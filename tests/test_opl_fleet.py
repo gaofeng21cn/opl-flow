@@ -4131,7 +4131,7 @@ class CodexFleetTests(unittest.TestCase):
 
         def _store_with(*recs: dict) -> dict:
             return {
-                "schema": "opl_fleet_leases.v3",
+                "schema": "codex_fleet_leases.v3",
                 "generation": 10,
                 "leases": {"fictional-workstation": recs[0]},
                 "lease_records": {r["lease_id"]: r for r in recs},
