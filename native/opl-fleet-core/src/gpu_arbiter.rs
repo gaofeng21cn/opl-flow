@@ -4025,6 +4025,8 @@ fn render_nodes_cache() -> &'static std::sync::Mutex<HashMap<String, (Instant, V
 }
 
 const RENDER_NODES_CACHE_TTL: Duration = Duration::from_secs(2);
+const RENDER_PROBE_CONNECT_TIMEOUT_MS: u64 = 500;
+const RENDER_PROBE_IO_TIMEOUT_MS: u64 = 2000;
 
 fn probe_single_render_node(sp: &RenderNodeSpec) -> Value {
     let try_probe = |h: &str| -> Option<(Value, String)> {
@@ -4037,8 +4039,8 @@ fn probe_single_render_node(sp: &RenderNodeSpec) -> Value {
             "GET",
             "/healthz",
             None,
-            450,
-            600,
+            RENDER_PROBE_CONNECT_TIMEOUT_MS,
+            RENDER_PROBE_IO_TIMEOUT_MS,
             None,
         )
         .ok()?;
@@ -11921,5 +11923,44 @@ mod tests {
 
         rpllm_stop_flag.store(true, Ordering::Relaxed);
         let _ = rpllm_thr.join();
+    }
+
+    #[test]
+    fn test_render_probe_tolerates_slow_healthy_renderd() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            if let Ok((mut sock, _)) = listener.accept() {
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf);
+                thread::sleep(Duration::from_millis(750));
+                let payload = r#"{"ok":true,"max_jobs":4,"active_jobs":1,"encoder":"h264_nvenc"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = sock.write_all(resp.as_bytes());
+                let _ = sock.flush();
+            }
+        });
+        let spec = RenderNodeSpec {
+            node_id: "node-render-slow".to_string(),
+            logical_node_id: "render-slow".to_string(),
+            display_name: "Slow Render Node".to_string(),
+            host: "127.0.0.1".to_string(),
+            fallback_host: String::new(),
+            render_port: port,
+            render_total: 4,
+            encoder: "h264_nvenc".to_string(),
+            coretext: false,
+            priority: 500,
+        };
+        let probed = probe_single_render_node(&spec);
+        let _ = srv.join();
+        assert_eq!(probed["online"], json!(true), "slow healthy renderd must stay online: {probed}");
+        assert_eq!(probed["slots_total"], json!(4));
+        assert_eq!(probed["slots_busy"], json!(1));
+        assert_eq!(probed["slots_free"], json!(3));
     }
 }
