@@ -3757,8 +3757,8 @@ fn probe_render_nodes(ctx: &RuntimeContext) -> Vec<Value> {
                     "GET",
                     "/healthz",
                     None,
-                    600,
-                    FAST_JSON_PROBE_IO_TIMEOUT_MS,
+                    1500,
+                    1500,
                     None,
                 )
                 .ok()?;
