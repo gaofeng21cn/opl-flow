@@ -1,3 +1,4 @@
+mod gateway;
 mod gpu_arbiter;
 mod sqlite_ffi;
 
@@ -76,6 +77,10 @@ enum FastCommand {
         category: Option<String>,
         status: Option<String>,
         since: Option<String>,
+    },
+    Gateway {
+        listen: String,
+        max_threads: usize,
     },
     Gpu(gpu_arbiter::GpuCommand),
 }
@@ -1723,6 +1728,25 @@ fn parse_fast_cli(args: &[String], home: &Path) -> Result<(RootOpts, FastCommand
             }
         }
         "gpu" | "cap" => Ok((root, FastCommand::Gpu(gpu_arbiter::parse_gpu_or_cap_cli(cmd, args, i)?))),
+        "gateway" => {
+            let mut listen = "127.0.0.1:18945".to_string();
+            let mut max_threads: usize = 64;
+            while i < args.len() {
+                let (flag, inline) = split_flag(&args[i]);
+                match flag {
+                    "--listen" => listen = next_opt_val(args, &mut i, inline)?,
+                    "--max-threads" => {
+                        let v = next_opt_val(args, &mut i, inline)?;
+                        max_threads = v
+                            .parse::<usize>()
+                            .map_err(|_| DispatchOutcome::FleetErr("invalid --max-threads".to_string()))?;
+                    }
+                    _ => return Err(DispatchOutcome::FleetErr(format!("unknown gateway option: {flag}"))),
+                }
+                i += 1;
+            }
+            Ok((root, FastCommand::Gateway { listen, max_threads }))
+        }
         _ => Err(DispatchOutcome::Fallback),
     }
 }
@@ -1842,6 +1866,7 @@ fn run_fast(raw_args: &[String]) -> Result<(i32, Value), DispatchOutcome> {
     }
     let writes_state = match &cmd {
         FastCommand::LeaseRenew { .. } | FastCommand::LeaseRelease { .. } | FastCommand::LeaseReap { .. } => true,
+        FastCommand::Gateway { .. } => true,
         FastCommand::Gpu(gcmd) => gpu_arbiter::gpu_command_writes_state(gcmd),
         _ => false,
     };
@@ -1929,6 +1954,10 @@ fn run_fast(raw_args: &[String]) -> Result<(i32, Value), DispatchOutcome> {
             let res = exec_lease_reap(&ctx.state_root, &ctrl, node_id.as_deref(), None)?;
             write_lease_cache_best_effort(&ctx.state_root, &ctrl);
             Ok((0, res))
+        }
+        FastCommand::Gateway { listen, max_threads } => {
+            gateway::run_gateway_server(&ctx, has_custom_state_root, &listen, max_threads)?;
+            Ok((0, json!({"ok": true})))
         }
         FastCommand::Gpu(gcmd) => {
             let out = gpu_arbiter::exec_gpu_or_cap_command(&ctx, has_custom_state_root, gcmd)?;
