@@ -28,6 +28,19 @@ pub const CAP_STATUS_SCHEMA: &str = "opl_fleet_cap_status.v1";
 pub const GPU_DEMAND_SCHEMA: &str = "opl_fleet_gpu_demand.v1";
 const YIELD_HINT_TTL_SECS: i64 = 25;
 const RENEW_YIELD_CAP_SECS: i64 = 30;
+const GPU_EXCLUSIVE_TAG: &str = "gpu-exclusive";
+const GPU_SHARED_TAG: &str = "gpu-shared";
+
+fn lease_tags_occupy_gpu(tags: Option<&Value>, shared_pipeline: bool) -> bool {
+    shared_pipeline
+        || tags
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .any(|x| matches!(x.as_str(), Some(GPU_EXCLUSIVE_TAG) | Some(GPU_SHARED_TAG)))
+            })
+            .unwrap_or(false)
+}
 const HTTP_PROTO: &str = concat!("ht", "tp://");
 const HTTPS_PROTO: &str = concat!("ht", "tps://");
 const DEFAULT_SNAPSHOT_TTL_MICROS: i64 = 4_000_000;
@@ -1573,11 +1586,8 @@ fn compute_demand_and_directives(
             continue;
         }
         let excl = rec.get("exclusive_node").and_then(|v| v.as_bool()).unwrap_or(true);
-        let has_gpu_tag = rec
-            .get("exclusive_tags")
-            .and_then(|v| v.as_array())
-            .map(|a| a.iter().any(|x| x.as_str() == Some("gpu-exclusive")))
-            .unwrap_or(false);
+        let is_shared = rec.get("shared_pipeline").and_then(|v| v.as_bool()).unwrap_or(false);
+        let has_gpu_tag = lease_tags_occupy_gpu(rec.get("exclusive_tags"), is_shared);
         if !excl && !has_gpu_tag {
             continue;
         }
@@ -3735,15 +3745,11 @@ fn node_busy_reason_for_request(
     if let Some(leases) = live_node.get("active_leases").and_then(|v| v.as_array()) {
         for l in leases {
             let excl_node = l.get("exclusive_node").and_then(|v| v.as_bool()).unwrap_or(true);
-            let has_gpu_excl = l
-                .get("exclusive_tags")
-                .and_then(|v| v.as_array())
-                .map(|a| a.iter().any(|x| x.as_str() == Some("gpu-exclusive")))
-                .unwrap_or(false);
+            let l_shared = l.get("shared_pipeline").and_then(|v| v.as_bool()).unwrap_or(false);
+            let has_gpu_excl = lease_tags_occupy_gpu(l.get("exclusive_tags"), l_shared);
             if !excl_node && !has_gpu_excl {
                 continue;
             }
-            let l_shared = l.get("shared_pipeline").and_then(|v| v.as_bool()).unwrap_or(false);
             let l_svc = l.get("service_id").and_then(|v| v.as_str()).unwrap_or("gpu-exclusive");
             let l_be = l
                 .get("shared_backend")
@@ -4200,6 +4206,43 @@ pub(crate) struct LocalPinRecord {
 }
 
 impl LocalPinRecord {
+    fn to_persisted_json(&self) -> Value {
+        json!({
+            "lease_id": self.lease_id,
+            "node_id": self.node_id,
+            "logical_node_id": self.logical_node_id,
+            "service_id": self.service_id,
+            "capability": self.capability,
+            "port": self.port,
+            "endpoint": self.endpoint,
+            "generation": self.generation,
+            "nonce": self.nonce,
+            "owner_task": self.owner_task,
+            "expires_at_us": self.expires_at_us,
+        })
+    }
+
+    fn from_persisted_json(v: &Value) -> Option<Self> {
+        let obj = v.as_object()?;
+        Some(Self {
+            lease_id: obj.get("lease_id")?.as_str()?.to_string(),
+            node_id: obj.get("node_id")?.as_str()?.to_string(),
+            logical_node_id: obj
+                .get("logical_node_id")
+                .and_then(|x| x.as_str())
+                .unwrap_or("local")
+                .to_string(),
+            service_id: obj.get("service_id")?.as_str()?.to_string(),
+            capability: obj.get("capability").and_then(|x| x.as_str()).map(|s| s.to_string()),
+            port: obj.get("port")?.as_u64()? as u16,
+            endpoint: obj.get("endpoint")?.as_str()?.to_string(),
+            generation: obj.get("generation")?.as_i64()?,
+            nonce: obj.get("nonce")?.as_str()?.to_string(),
+            owner_task: obj.get("owner_task")?.as_str()?.to_string(),
+            expires_at_us: obj.get("expires_at_us")?.as_i64()?,
+        })
+    }
+
     fn to_json(&self, include_nonce: bool, now_us: i64) -> Value {
         let ttl_rem = ((self.expires_at_us - now_us) / 1_000_000).max(0);
         let mut obj = json!({
@@ -4252,7 +4295,86 @@ pub(crate) struct LeaseMirrorState {
     pub(crate) fp_db: FileFingerprint,
     pub(crate) fp_wal: FileFingerprint,
     pub(crate) fp_demand: FileFingerprint,
+    pub(crate) fp_local_pins: FileFingerprint,
+    pub(crate) local_pins_gen: u64,
     pub(crate) local_pins: HashMap<String, LocalPinRecord>,
+}
+
+fn local_pins_path(state_root: &Path) -> PathBuf {
+    state_root.join("controller/local_pins.json")
+}
+
+fn local_pins_lock_path(state_root: &Path) -> PathBuf {
+    state_root.join("controller/local_pins.lock")
+}
+
+fn load_local_pins_from_disk(state_root: &Path, now_us: i64) -> (u64, HashMap<String, LocalPinRecord>) {
+    let path = local_pins_path(state_root);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return (0, HashMap::new());
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+        return (0, HashMap::new());
+    };
+    let gen = parsed.get("generation").and_then(|v| v.as_u64()).unwrap_or(0);
+    let mut pins = HashMap::new();
+    if let Some(obj) = parsed.get("pins").and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            if let Some(rec) = LocalPinRecord::from_persisted_json(v) {
+                if rec.expires_at_us > now_us {
+                    pins.insert(k.clone(), rec);
+                }
+            }
+        }
+    }
+    (gen, pins)
+}
+
+fn save_local_pins_to_disk(
+    state_root: &Path,
+    gen: u64,
+    pins: &HashMap<String, LocalPinRecord>,
+) -> Result<FileFingerprint, String> {
+    let path = local_pins_path(state_root);
+    let mut obj = Map::new();
+    for (k, v) in pins {
+        obj.insert(k.clone(), v.to_persisted_json());
+    }
+    let doc = json!({
+        "schema": "opl_fleet_local_pins.v1",
+        "generation": gen,
+        "pins": Value::Object(obj),
+    });
+    write_atomic_json_0600(&path, &doc)?;
+    Ok(stat_fingerprint(&path))
+}
+
+fn apply_mirror_db_load(
+    m: &mut LeaseMirrorState,
+    gen: i64,
+    recs: Vec<Map<String, Value>>,
+    fp_db_pre: FileFingerprint,
+    fp_wal_pre: FileFingerprint,
+    fp_db_post: FileFingerprint,
+    fp_wal_post: FileFingerprint,
+) -> bool {
+    let fp_stable = fp_db_post == fp_db_pre && fp_wal_post == fp_wal_pre;
+    // Monotonic generation guard prevents stale reads from regressing mirror.
+    // Never bind post-read stat fingerprints to an unlocked DB read; only advance
+    // fingerprints when pre/post stat match so concurrent writes trigger a refresh.
+    if !m.initialized || gen > m.generation {
+        m.generation = gen;
+        m.records = recs;
+        if fp_stable {
+            m.fp_db = fp_db_pre;
+            m.fp_wal = fp_wal_pre;
+        }
+    } else if gen == m.generation && fp_stable && (fp_db_pre != m.fp_db || fp_wal_pre != m.fp_wal) {
+        m.records = recs;
+        m.fp_db = fp_db_pre;
+        m.fp_wal = fp_wal_pre;
+    }
+    fp_stable
 }
 
 pub(crate) struct GatewayState {
@@ -4550,106 +4672,146 @@ fn refresh_lease_mirror_if_needed(gw: &GatewayState) -> Result<(), DispatchOutco
     let db_path = gw.ctx.state_root.join("controller/leases.sqlite3");
     let wal_path = gw.ctx.state_root.join("controller/leases.sqlite3-wal");
     let dem_path = gpu_demand_path(&gw.ctx.state_root);
+    let lp_path = local_pins_path(&gw.ctx.state_root);
 
-    let fp_db = stat_fingerprint(&db_path);
-    let fp_wal = stat_fingerprint(&wal_path);
-    let fp_demand = stat_fingerprint(&dem_path);
-    let now_us = now_utc_micros();
+    for attempt in 0..2 {
+        let fp_db = stat_fingerprint(&db_path);
+        let fp_wal = stat_fingerprint(&wal_path);
+        let fp_demand = stat_fingerprint(&dem_path);
+        let fp_lp = stat_fingerprint(&lp_path);
+        let now_us = now_utc_micros();
 
-    let mut need_db = false;
-    let mut need_demand = false;
-    let mut has_dead_local_pid = false;
-    if let Ok(m) = gw.lease_mirror.read() {
-        if !m.initialized || fp_db != m.fp_db || fp_wal != m.fp_wal {
+        let mut need_db = false;
+        let mut need_demand = false;
+        let mut need_lp = false;
+        let mut has_dead_local_pid = false;
+        if let Ok(m) = gw.lease_mirror.read() {
+            if !m.initialized || fp_db != m.fp_db || fp_wal != m.fp_wal {
+                need_db = true;
+            }
+            if !m.initialized || fp_demand != m.fp_demand {
+                need_demand = true;
+            }
+            if !m.initialized || fp_lp != m.fp_local_pins {
+                need_lp = true;
+            }
+            if !need_db {
+                has_dead_local_pid = m.records.iter().any(|rec| {
+                    let active = rec
+                        .get("expires_at")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| parse_utc_micros(s).ok())
+                        .map(|exp| exp > now_us)
+                        .unwrap_or(false);
+                    active && crate::lease_has_dead_local_owner_pid(rec, &gw.controller)
+                });
+            }
+        } else {
             need_db = true;
-        }
-        if !m.initialized || fp_demand != m.fp_demand {
             need_demand = true;
+            need_lp = true;
         }
-        if !need_db {
-            has_dead_local_pid = m.records.iter().any(|rec| {
+
+        if !need_db && !need_demand && !need_lp && !has_dead_local_pid {
+            return Ok(());
+        }
+
+        let mut loaded_db: Option<(i64, Vec<Map<String, Value>>, FileFingerprint, FileFingerprint, FileFingerprint, FileFingerprint)> = None;
+        if has_dead_local_pid {
+            let lock_path = gw.ctx.state_root.join("controller/leases.lock");
+            let _flock = FileFlock::acquire_exclusive(&lock_path, Duration::from_secs(5))
+                .map_err(DispatchOutcome::FleetErr)?;
+            let mut st = load_lease_store(&gw.ctx.state_root)?;
+            let mut retained = Vec::with_capacity(st.records.len());
+            let mut dead_reaped = Vec::new();
+            for rec in st.records.drain(..) {
                 let active = rec
                     .get("expires_at")
                     .and_then(|v| v.as_str())
                     .and_then(|s| parse_utc_micros(s).ok())
                     .map(|exp| exp > now_us)
                     .unwrap_or(false);
-                active && crate::lease_has_dead_local_owner_pid(rec, &gw.controller)
-            });
+                if active && crate::lease_has_dead_local_owner_pid(&rec, &gw.controller) {
+                    dead_reaped.push(rec);
+                } else {
+                    retained.push(rec);
+                }
+            }
+            st.records = retained;
+            if !dead_reaped.is_empty() {
+                for r in &dead_reaped {
+                    append_audit(&mut st, "reap", r, now_us, "owner-pid-dead");
+                }
+                st.generation += 1;
+                save_lease_store(&gw.ctx.state_root, &mut st)?;
+            }
+            // Stat while still holding exclusive leases.lock so fingerprint matches loaded state.
+            let fp_db_locked = stat_fingerprint(&db_path);
+            let fp_wal_locked = stat_fingerprint(&wal_path);
+            loaded_db = Some((st.generation, st.records, fp_db_locked, fp_wal_locked, fp_db_locked, fp_wal_locked));
+        } else if need_db {
+            let fp_db_pre = stat_fingerprint(&db_path);
+            let fp_wal_pre = stat_fingerprint(&wal_path);
+            let (gen, recs) = crate::load_lease_meta_and_records(&gw.ctx.state_root)?;
+            let fp_db_post = stat_fingerprint(&db_path);
+            let fp_wal_post = stat_fingerprint(&wal_path);
+            loaded_db = Some((gen, recs, fp_db_pre, fp_wal_pre, fp_db_post, fp_wal_post));
         }
-    } else {
-        need_db = true;
-        need_demand = true;
-    }
 
-    if !need_db && !need_demand && !has_dead_local_pid {
-        return Ok(());
-    }
+        let loaded_demand = if need_demand {
+            let fp_dem_pre = stat_fingerprint(&dem_path);
+            let tickets = read_demand_tickets_nonlocking(&gw.ctx.state_root, now_us);
+            let fp_dem_post = stat_fingerprint(&dem_path);
+            Some((tickets, fp_dem_pre, fp_dem_post))
+        } else {
+            None
+        };
 
-    let mut loaded_db: Option<(i64, Vec<Map<String, Value>>)> = None;
-    if has_dead_local_pid {
-        let lock_path = gw.ctx.state_root.join("controller/leases.lock");
-        let _flock = FileFlock::acquire_exclusive(&lock_path, Duration::from_secs(5))
-            .map_err(DispatchOutcome::FleetErr)?;
-        let mut st = load_lease_store(&gw.ctx.state_root)?;
-        let mut retained = Vec::with_capacity(st.records.len());
-        let mut dead_reaped = Vec::new();
-        for rec in st.records.drain(..) {
-            let active = rec
-                .get("expires_at")
-                .and_then(|v| v.as_str())
-                .and_then(|s| parse_utc_micros(s).ok())
-                .map(|exp| exp > now_us)
-                .unwrap_or(false);
-            if active && crate::lease_has_dead_local_owner_pid(&rec, &gw.controller) {
-                dead_reaped.push(rec);
-            } else {
-                retained.push(rec);
+        let loaded_lp = if need_lp {
+            let fp_lp_pre = stat_fingerprint(&lp_path);
+            let (lp_gen, lp_pins) = load_local_pins_from_disk(&gw.ctx.state_root, now_us);
+            let fp_lp_post = stat_fingerprint(&lp_path);
+            Some((lp_gen, lp_pins, fp_lp_pre, fp_lp_post))
+        } else {
+            None
+        };
+
+        let mut all_stable = true;
+        if let Ok(mut m) = gw.lease_mirror.write() {
+            let mut db_stable = true;
+            if let Some((gen, recs, fp_db_pre, fp_wal_pre, fp_db_post, fp_wal_post)) = loaded_db {
+                db_stable = apply_mirror_db_load(&mut m, gen, recs, fp_db_pre, fp_wal_pre, fp_db_post, fp_wal_post);
+                all_stable &= db_stable;
+            }
+            if let Some((tickets, fp_dem_pre, fp_dem_post)) = loaded_demand {
+                if fp_dem_post == fp_dem_pre {
+                    m.demand_tickets = tickets;
+                    m.fp_demand = fp_dem_pre;
+                } else {
+                    all_stable = false;
+                }
+            }
+            if let Some((lp_gen, lp_pins, fp_lp_pre, fp_lp_post)) = loaded_lp {
+                if fp_lp_post == fp_lp_pre {
+                    if lp_gen > m.local_pins_gen
+                        || (lp_gen == m.local_pins_gen && fp_lp_pre != m.fp_local_pins)
+                    {
+                        m.local_pins_gen = lp_gen;
+                        m.local_pins = lp_pins;
+                        m.fp_local_pins = fp_lp_pre;
+                    }
+                } else {
+                    all_stable = false;
+                }
+            }
+            m.local_pins.retain(|_, p| p.expires_at_us > now_us);
+            if db_stable || m.initialized {
+                m.initialized = true;
             }
         }
-        st.records = retained;
-        if !dead_reaped.is_empty() {
-            for r in &dead_reaped {
-                append_audit(&mut st, "reap", r, now_us, "owner-pid-dead");
-            }
-            st.generation += 1;
-            save_lease_store(&gw.ctx.state_root, &mut st)?;
+        if all_stable || attempt == 1 {
+            break;
         }
-        loaded_db = Some((st.generation, st.records));
-    } else if need_db {
-        loaded_db = Some(crate::load_lease_meta_and_records(&gw.ctx.state_root)?);
-    }
-
-    let loaded_demand = if need_demand {
-        Some(read_demand_tickets_nonlocking(&gw.ctx.state_root, now_us))
-    } else {
-        None
-    };
-
-    let fp_db_post = stat_fingerprint(&db_path);
-    let fp_wal_post = stat_fingerprint(&wal_path);
-    let fp_dem_post = stat_fingerprint(&dem_path);
-
-    if let Ok(mut m) = gw.lease_mirror.write() {
-        if let Some((gen, recs)) = loaded_db {
-            // Monotonic generation guard prevents stale reads from regressing mirror.
-            if !m.initialized || gen > m.generation {
-                m.generation = gen;
-                m.records = recs;
-                m.fp_db = fp_db_post;
-                m.fp_wal = fp_wal_post;
-            } else if gen == m.generation && (fp_db_post != m.fp_db || fp_wal_post != m.fp_wal) {
-                m.records = recs;
-                m.fp_db = fp_db_post;
-                m.fp_wal = fp_wal_post;
-            }
-        }
-        if let Some(tickets) = loaded_demand {
-            m.demand_tickets = tickets;
-            m.fp_demand = fp_dem_post;
-        }
-        m.local_pins.retain(|_, p| p.expires_at_us > now_us);
-        m.initialized = true;
     }
     Ok(())
 }
@@ -5424,6 +5586,7 @@ pub(crate) fn route_capability_from_state(
 #[allow(clippy::too_many_arguments)]
 fn issue_local_pin_lease(
     gw: Option<&GatewayState>,
+    ctx: &RuntimeContext,
     ctrl: &str,
     capability: Option<&str>,
     service_id: &str,
@@ -5454,10 +5617,21 @@ fn issue_local_pin_lease(
         expires_at_us: now_us + ttl * 1_000_000,
     };
     let lease_json = rec.to_json(true, now_us);
-    if let Some(gw_state) = gw {
-        if let Ok(mut m) = gw_state.lease_mirror.write() {
-            m.local_pins.retain(|_, p| p.expires_at_us > now_us);
-            m.local_pins.insert(rec.lease_id.clone(), rec);
+    {
+        let lp_lock = local_pins_lock_path(&ctx.state_root);
+        let _lp_flock = FileFlock::acquire_exclusive(&lp_lock, Duration::from_secs(5))
+            .map_err(DispatchOutcome::FleetErr)?;
+        let (prev_gen, mut pins) = load_local_pins_from_disk(&ctx.state_root, now_us);
+        let next_gen = prev_gen.saturating_add(1);
+        pins.insert(rec.lease_id.clone(), rec);
+        let fp_lp = save_local_pins_to_disk(&ctx.state_root, next_gen, &pins)
+            .map_err(DispatchOutcome::FleetErr)?;
+        if let Some(gw_state) = gw {
+            if let Ok(mut m) = gw_state.lease_mirror.write() {
+                m.local_pins_gen = next_gen;
+                m.local_pins = pins;
+                m.fp_local_pins = fp_lp;
+            }
         }
     }
     let mut body = json!({
@@ -5597,6 +5771,7 @@ pub(crate) fn acquire_for_gateway_v3(
         if let Some((lp, lep)) = try_probe_local_tier0_endpoint_ports(local_port, service_id) {
             return issue_local_pin_lease(
                 Some(gw),
+                &gw.ctx,
                 &gw.controller,
                 Some(capability),
                 service_id,
@@ -5659,7 +5834,7 @@ pub(crate) fn acquire_for_gateway_v3(
         let mut wake_specs: Vec<CudaNodeSpec> = Vec::new();
         let mut balance_zone_blocked: Option<(String, usize, Vec<String>)> = None;
         let mut all_busy_low_prio = false;
-        let mut slow_candidates: Vec<(i64, Value, bool, CudaNodeSpec, Value, bool, usize)> = Vec::new();
+        let mut slow_candidates: Vec<(i64, Value, bool, CudaNodeSpec, Value, bool, usize, bool)> = Vec::new();
         let mut online_ids_for_commit: Vec<String> = Vec::new();
         let mut probe_busy_for_commit: HashSet<String> = HashSet::new();
 
@@ -5729,11 +5904,8 @@ pub(crate) fn acquire_for_gateway_v3(
                 if let Some(leases) = n.get("active_leases").and_then(|v| v.as_array()) {
                     for l in leases {
                         let excl = l.get("exclusive_node").and_then(|v| v.as_bool()).unwrap_or(true);
-                        let has_tag = l
-                            .get("exclusive_tags")
-                            .and_then(|v| v.as_array())
-                            .map(|a| a.iter().any(|x| x.as_str() == Some("gpu-exclusive")))
-                            .unwrap_or(false);
+                        let is_shared = l.get("shared_pipeline").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let has_tag = lease_tags_occupy_gpu(l.get("exclusive_tags"), is_shared);
                         if excl || has_tag {
                             leased_here = true;
                             busy_online_nodes.insert(nid.to_string());
@@ -5997,7 +6169,32 @@ pub(crate) fn acquire_for_gateway_v3(
                 let vram_ok = joining_shared || min_vram_mib == 0 || total_mib == 0 || (cur_free_mib + target_svc_vram) >= min_vram_mib;
 
                 if !has_foreign_warm && vram_ok && !needs_start {
-                    // Commit directly inside leases.lock — zero extra RTTs!
+                    // Enforce canonical lock order (gpu_node_<id>.lock -> leases.lock) without blocking
+                    // while leases.lock is held: if node lock is busy (e.g. unload_self or eviction),
+                    // defer to slow path and re-probe after acquiring gpu_node_<id>.lock.
+                    let node_lock_path = gw
+                        .ctx
+                        .state_root
+                        .join(format!("controller/gpu_node_{}.lock", spec.node_id));
+                    let _node_flock = match FileFlock::try_acquire_exclusive(&node_lock_path)
+                        .map_err(DispatchOutcome::FleetErr)?
+                    {
+                        Some(g) => g,
+                        None => {
+                            slow_candidates.push((
+                                score,
+                                breakdown,
+                                warm_hit,
+                                spec,
+                                live_node,
+                                node_shared_mode,
+                                _node_max_shared,
+                                true,
+                            ));
+                            continue;
+                        }
+                    };
+                    // Commit directly inside gpu_node_<id>.lock + leases.lock — zero extra RTTs!
                     let lease_id = random_uuid_v4().map_err(DispatchOutcome::FleetErr)?;
                     let nonce = random_hex_16().map_err(DispatchOutcome::FleetErr)?;
                     let prio_c = priority.clamp(0, 1000);
@@ -6014,6 +6211,7 @@ pub(crate) fn acquire_for_gateway_v3(
                     store.generation += 1;
                     let gen = store.generation;
                     let gpu_name_str = live_node.get("gpu_name").and_then(|v| v.as_str());
+                    let excl_tag = if node_shared_mode { GPU_SHARED_TAG } else { GPU_EXCLUSIVE_TAG };
                     let mut rec_map: Map<String, Value> = serde_json::from_value(json!({
                         "acquired_at": now_iso,
                         "admission": {
@@ -6034,7 +6232,7 @@ pub(crate) fn acquire_for_gateway_v3(
                         "control_commit": control_commit,
                         "dispatch_adapter": "lease-only",
                         "exclusive_node": false,
-                        "exclusive_tags": ["gpu-exclusive"],
+                        "exclusive_tags": [excl_tag],
                         "expires_at": exp_iso,
                         "generation": gen,
                         "lease_id": lease_id,
@@ -6076,6 +6274,7 @@ pub(crate) fn acquire_for_gateway_v3(
                     let mirror_recs = store.records.clone();
                     let mirror_gen = store.generation;
                     drop(_flock);
+                    drop(_node_flock);
 
                     update_lease_mirror_after_write(gw, mirror_gen, mirror_recs, Some(rem_tickets));
                     ticket_guard.release();
@@ -6119,16 +6318,23 @@ pub(crate) fn acquire_for_gateway_v3(
                         }),
                     });
                 } else {
-                    slow_candidates.push((score, breakdown, warm_hit, spec, live_node, node_shared_mode, _node_max_shared));
+                    slow_candidates.push((score, breakdown, warm_hit, spec, live_node, node_shared_mode, _node_max_shared, false));
                 }
             }
         }
 
         // Slow path: eviction or start_hook outside leases.lock inside per-node gpu_node_<id>.lock
-        for (score, breakdown, warm_hit, spec, mut live_node, node_shared_mode, node_max_shared) in slow_candidates {
+        for (score, breakdown, warm_hit, spec, mut live_node, node_shared_mode, node_max_shared, reprobe_after_lock) in slow_candidates {
             let node_lock_path = gw.ctx.state_root.join(format!("controller/gpu_node_{}.lock", spec.node_id));
             let _node_flock = FileFlock::acquire_exclusive(&node_lock_path, Duration::from_secs(15))
                 .map_err(DispatchOutcome::FleetErr)?;
+            if reprobe_after_lock {
+                let nl = active_leases_by_node(&gw.ctx, now_utc_micros())
+                    .ok()
+                    .and_then(|m| m.get(&spec.node_id).and_then(|v| v.as_array()).cloned())
+                    .unwrap_or_default();
+                live_node = probe_single_node(spec.clone(), nl);
+            }
 
             if let Some(reason_err) = pre_check_gpu_lease_admission(
                 &gw.ctx,
@@ -6414,6 +6620,7 @@ pub(crate) fn acquire_for_gateway_v3(
             if let Some((lp, lep)) = try_probe_local_tier0_endpoint_ports(local_port, service_id) {
                 return issue_local_pin_lease(
                     Some(gw),
+                    &gw.ctx,
                     &gw.controller,
                     Some(capability),
                     service_id,
@@ -6553,6 +6760,170 @@ pub(crate) fn gateway_acquire_lease(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn renew_local_pin_core(
+    gw: Option<&GatewayState>,
+    ctx: &RuntimeContext,
+    ctrl: &str,
+    lease_id: &str,
+    node_raw: &str,
+    generation: i64,
+    nonce: &str,
+    owner_task: &str,
+    ttl_seconds: i64,
+) -> Result<(u16, Value), DispatchOutcome> {
+    let now_us = now_utc_micros();
+    let lp_lock = local_pins_lock_path(&ctx.state_root);
+    let _lp_flock = FileFlock::acquire_exclusive(&lp_lock, Duration::from_secs(5))
+        .map_err(DispatchOutcome::FleetErr)?;
+    let (prev_gen, mut pins) = load_local_pins_from_disk(&ctx.state_root, now_us);
+    let Some(pin) = pins.get(lease_id).cloned() else {
+        return Ok((
+            404,
+            json!({"ok": false, "error_code": "lease_not_found", "message": "local lease not found"}),
+        ));
+    };
+    if pin.expires_at_us <= now_us {
+        pins.remove(lease_id);
+        let next_gen = prev_gen.saturating_add(1);
+        if let Ok(fp_lp) = save_local_pins_to_disk(&ctx.state_root, next_gen, &pins) {
+            if let Some(gw_state) = gw {
+                if let Ok(mut m) = gw_state.lease_mirror.write() {
+                    m.local_pins_gen = next_gen;
+                    m.local_pins = pins;
+                    m.fp_local_pins = fp_lp;
+                }
+            }
+        }
+        return Ok((
+            409,
+            json!({"ok": false, "error_code": "lease_expired", "message": "local lease expired"}),
+        ));
+    }
+    let node_ok = node_raw.is_empty()
+        || node_raw.eq_ignore_ascii_case("local")
+        || node_raw == pin.node_id;
+    if !node_ok
+        || pin.generation != generation
+        || pin.owner_task != owner_task
+        || !crate::constant_time_eq(&pin.nonce, nonce)
+    {
+        return Ok((
+            409,
+            json!({"ok": false, "error_code": "lease_cas_mismatch", "message": "lease compare-and-swap mismatch"}),
+        ));
+    }
+    let new_nonce = random_hex_16().map_err(DispatchOutcome::FleetErr)?;
+    let mut updated = pin;
+    updated.generation += 1;
+    updated.nonce = new_nonce;
+    updated.expires_at_us = now_us + ttl_seconds.clamp(5, 86_400) * 1_000_000;
+    let out_json = updated.to_json(true, now_us);
+    pins.insert(lease_id.to_string(), updated);
+    let next_gen = prev_gen.saturating_add(1);
+    let fp_lp = save_local_pins_to_disk(&ctx.state_root, next_gen, &pins)
+        .map_err(DispatchOutcome::FleetErr)?;
+    if let Some(gw_state) = gw {
+        if let Ok(mut m) = gw_state.lease_mirror.write() {
+            m.local_pins_gen = next_gen;
+            m.local_pins = pins;
+            m.fp_local_pins = fp_lp;
+        }
+    }
+    Ok((
+        200,
+        json!({
+            "schema": CAP_LEASE_SCHEMA,
+            "ok": true,
+            "action": "renew",
+            "controller": ctrl,
+            "yield_requested": false,
+            "this_node_yield_recommended": false,
+            "target_max_cards": Value::Null,
+            "yield_nodes": [],
+            "yield_mode": Value::Null,
+            "lease": out_json,
+        }),
+    ))
+}
+
+fn release_local_pin_core(
+    gw: Option<&GatewayState>,
+    ctx: &RuntimeContext,
+    ctrl: &str,
+    lease_id: &str,
+    node_raw: &str,
+    generation: i64,
+    nonce: &str,
+    owner_task: &str,
+) -> Result<(u16, Value), DispatchOutcome> {
+    let now_us = now_utc_micros();
+    let lp_lock = local_pins_lock_path(&ctx.state_root);
+    let _lp_flock = FileFlock::acquire_exclusive(&lp_lock, Duration::from_secs(5))
+        .map_err(DispatchOutcome::FleetErr)?;
+    let (prev_gen, mut pins) = load_local_pins_from_disk(&ctx.state_root, now_us);
+    let Some(pin) = pins.get(lease_id).cloned() else {
+        return Ok((
+            404,
+            json!({"ok": false, "error_code": "lease_not_found", "message": "local lease not found"}),
+        ));
+    };
+    if pin.expires_at_us <= now_us {
+        pins.remove(lease_id);
+        let next_gen = prev_gen.saturating_add(1);
+        if let Ok(fp_lp) = save_local_pins_to_disk(&ctx.state_root, next_gen, &pins) {
+            if let Some(gw_state) = gw {
+                if let Ok(mut m) = gw_state.lease_mirror.write() {
+                    m.local_pins_gen = next_gen;
+                    m.local_pins = pins;
+                    m.fp_local_pins = fp_lp;
+                }
+            }
+        }
+        return Ok((
+            409,
+            json!({"ok": false, "error_code": "lease_expired", "message": "local lease expired"}),
+        ));
+    }
+    let node_ok = node_raw.is_empty()
+        || node_raw.eq_ignore_ascii_case("local")
+        || node_raw == pin.node_id;
+    if !node_ok
+        || pin.generation != generation
+        || pin.owner_task != owner_task
+        || !crate::constant_time_eq(&pin.nonce, nonce)
+    {
+        return Ok((
+            409,
+            json!({"ok": false, "error_code": "lease_cas_mismatch", "message": "lease compare-and-swap mismatch"}),
+        ));
+    }
+    pins.remove(lease_id);
+    let next_gen = prev_gen.saturating_add(1);
+    let fp_lp = save_local_pins_to_disk(&ctx.state_root, next_gen, &pins)
+        .map_err(DispatchOutcome::FleetErr)?;
+    if let Some(gw_state) = gw {
+        if let Ok(mut m) = gw_state.lease_mirror.write() {
+            m.local_pins_gen = next_gen;
+            m.local_pins = pins;
+            m.fp_local_pins = fp_lp;
+        }
+    }
+    let pub_rel = pin.to_json(false, now_us);
+    Ok((
+        200,
+        json!({
+            "schema": CAP_LEASE_SCHEMA,
+            "ok": true,
+            "action": "release",
+            "controller": ctrl,
+            "sticky_warm": true,
+            "unloaded_self": false,
+            "released": pub_rel,
+        }),
+    ))
+}
+
 pub(crate) fn gateway_heartbeat_lease(
     gw: &GatewayState,
     body: &Value,
@@ -6588,59 +6959,17 @@ pub(crate) fn gateway_heartbeat_lease(
         .clamp(5, 86_400);
 
     if lease_id.starts_with("local-") {
-        let now_us = now_utc_micros();
-        let mut m = gw
-            .lease_mirror
-            .write()
-            .map_err(|_| DispatchOutcome::FleetErr("lease_mirror_poisoned".to_string()))?;
-        let Some(pin) = m.local_pins.get(lease_id).cloned() else {
-            return Ok((
-                404,
-                json!({"ok": false, "error_code": "lease_not_found", "message": "local lease not found"}),
-            ));
-        };
-        if pin.expires_at_us <= now_us {
-            m.local_pins.remove(lease_id);
-            return Ok((
-                409,
-                json!({"ok": false, "error_code": "lease_expired", "message": "local lease expired"}),
-            ));
-        }
-        let node_ok = node_raw.is_empty()
-            || node_raw.eq_ignore_ascii_case("local")
-            || node_raw == pin.node_id;
-        if !node_ok
-            || pin.generation != generation
-            || pin.owner_task != owner_task
-            || !crate::constant_time_eq(&pin.nonce, nonce)
-        {
-            return Ok((
-                409,
-                json!({"ok": false, "error_code": "lease_cas_mismatch", "message": "lease compare-and-swap mismatch"}),
-            ));
-        }
-        let new_nonce = random_hex_16().map_err(DispatchOutcome::FleetErr)?;
-        let mut updated = pin;
-        updated.generation += 1;
-        updated.nonce = new_nonce;
-        updated.expires_at_us = now_us + ttl_seconds * 1_000_000;
-        let out_json = updated.to_json(true, now_us);
-        m.local_pins.insert(lease_id.to_string(), updated);
-        return Ok((
-            200,
-            json!({
-                "schema": CAP_LEASE_SCHEMA,
-                "ok": true,
-                "action": "renew",
-                "controller": gw.controller,
-                "yield_requested": false,
-                "this_node_yield_recommended": false,
-                "target_max_cards": Value::Null,
-                "yield_nodes": [],
-                "yield_mode": Value::Null,
-                "lease": out_json,
-            }),
-        ));
+        return renew_local_pin_core(
+            Some(gw),
+            &gw.ctx,
+            &gw.controller,
+            lease_id,
+            node_raw,
+            generation,
+            nonce,
+            owner_task,
+            ttl_seconds,
+        );
     }
 
     if node_raw.trim().is_empty() {
@@ -6706,51 +7035,16 @@ pub(crate) fn gateway_release_lease(
     let unload_self = body.get("unload_self").and_then(|v| v.as_bool()).unwrap_or(false);
 
     if lease_id.starts_with("local-") {
-        let now_us = now_utc_micros();
-        let mut m = gw
-            .lease_mirror
-            .write()
-            .map_err(|_| DispatchOutcome::FleetErr("lease_mirror_poisoned".to_string()))?;
-        let Some(pin) = m.local_pins.get(lease_id).cloned() else {
-            return Ok((
-                404,
-                json!({"ok": false, "error_code": "lease_not_found", "message": "local lease not found"}),
-            ));
-        };
-        if pin.expires_at_us <= now_us {
-            m.local_pins.remove(lease_id);
-            return Ok((
-                409,
-                json!({"ok": false, "error_code": "lease_expired", "message": "local lease expired"}),
-            ));
-        }
-        let node_ok = node_raw.is_empty()
-            || node_raw.eq_ignore_ascii_case("local")
-            || node_raw == pin.node_id;
-        if !node_ok
-            || pin.generation != generation
-            || pin.owner_task != owner_task
-            || !crate::constant_time_eq(&pin.nonce, nonce)
-        {
-            return Ok((
-                409,
-                json!({"ok": false, "error_code": "lease_cas_mismatch", "message": "lease compare-and-swap mismatch"}),
-            ));
-        }
-        m.local_pins.remove(lease_id);
-        let pub_rel = pin.to_json(false, now_us);
-        return Ok((
-            200,
-            json!({
-                "schema": CAP_LEASE_SCHEMA,
-                "ok": true,
-                "action": "release",
-                "controller": gw.controller,
-                "sticky_warm": true,
-                "unloaded_self": false,
-                "released": pub_rel,
-            }),
-        ));
+        return release_local_pin_core(
+            Some(gw),
+            &gw.ctx,
+            &gw.controller,
+            lease_id,
+            node_raw,
+            generation,
+            nonce,
+            owner_task,
+        );
     }
 
     if node_raw.trim().is_empty() {
@@ -6802,6 +7096,20 @@ fn release_cap_lease_core(
 ) -> Result<(ExitJsonPayload, i64, Vec<Map<String, Value>>), DispatchOutcome> {
     let target_node = normalize_node_id(node_id).map_err(DispatchOutcome::FleetErr)?;
     let observed = now_utc_micros();
+    // Canonical lock order: gpu_node_<id>.lock -> leases.lock.
+    // Hold gpu_node_<id>.lock across delete + unload_hook so no concurrent acquire
+    // can admit a new lease for the same service before unload completes.
+    let _node_flock = if unload_self {
+        let node_lock_path = ctx
+            .state_root
+            .join(format!("controller/gpu_node_{target_node}.lock"));
+        Some(
+            FileFlock::acquire_exclusive(&node_lock_path, Duration::from_secs(15))
+                .map_err(DispatchOutcome::FleetErr)?,
+        )
+    } else {
+        None
+    };
     let lock_path = ctx.state_root.join("controller/leases.lock");
     let (removed, other_same_svc_active, store_gen, store_records) = {
         let _flock = FileFlock::acquire_exclusive(&lock_path, Duration::from_secs(15))
@@ -6848,9 +7156,6 @@ fn release_cap_lease_core(
         }
         (removed, other_active, store.generation, store.records)
     };
-    if write_cache {
-        write_lease_cache_best_effort(&ctx.state_root, ctrl);
-    }
 
     let mut unloaded_self = false;
     if unload_self && !other_same_svc_active {
@@ -6868,6 +7173,13 @@ fn release_cap_lease_core(
                 }
             }
         }
+    }
+    drop(_node_flock);
+
+    if write_cache {
+        write_lease_cache_best_effort(&ctx.state_root, ctrl);
+    }
+    if unload_self && !other_same_svc_active {
         let _ = build_fresh_gpu_status(ctx, ctrl, snap_path, true);
     }
 
@@ -6932,6 +7244,7 @@ pub(crate) fn validate_bound_lease_for_gateway(
     let now_us = now_utc_micros();
 
     if lease_id.starts_with("local-") {
+        let _ = refresh_lease_mirror_if_needed(gw);
         let m = gw.lease_mirror.read().map_err(|_| {
             (
                 500,
@@ -6962,7 +7275,20 @@ pub(crate) fn validate_bound_lease_for_gateway(
             ));
         }
         let ep = if let Some(lp) = local_port {
-            format!("{HTTP_PROTO}127.0.0.1:{lp}")
+            if pin.port == 0 || lp != pin.port {
+                return Err((
+                    409,
+                    json!({
+                        "ok": false,
+                        "error_code": "invalid_bound_lease",
+                        "message": format!(
+                            "bound local lease port mismatch: requested {lp}, bound {}",
+                            pin.port
+                        ),
+                    }),
+                ));
+            }
+            pin.endpoint.clone()
         } else {
             pin.endpoint.clone()
         };
@@ -7162,11 +7488,8 @@ fn pre_check_gpu_lease_admission(
             continue;
         }
         let excl = rec.get("exclusive_node").and_then(|v| v.as_bool()).unwrap_or(true);
-        let has_gpu_tag = rec
-            .get("exclusive_tags")
-            .and_then(|v| v.as_array())
-            .map(|a| a.iter().any(|x| x.as_str() == Some("gpu-exclusive")))
-            .unwrap_or(false);
+        let is_shared = rec.get("shared_pipeline").and_then(|v| v.as_bool()).unwrap_or(false);
+        let has_gpu_tag = lease_tags_occupy_gpu(rec.get("exclusive_tags"), is_shared);
         if excl || has_gpu_tag {
             let (_, r_svc) = infer_lease_capability_and_service(rec);
             if rec_nid == node_id {
@@ -7361,11 +7684,8 @@ fn node_busy_reason(live_node: &Value) -> Option<(String, String, i64)> {
     if let Some(leases) = live_node.get("active_leases").and_then(|v| v.as_array()) {
         for l in leases {
             let excl_node = l.get("exclusive_node").and_then(|v| v.as_bool()).unwrap_or(true);
-            let has_gpu_excl = l
-                .get("exclusive_tags")
-                .and_then(|v| v.as_array())
-                .map(|a| a.iter().any(|x| x.as_str() == Some("gpu-exclusive")))
-                .unwrap_or(false);
+            let l_shared = l.get("shared_pipeline").and_then(|v| v.as_bool()).unwrap_or(false);
+            let has_gpu_excl = lease_tags_occupy_gpu(l.get("exclusive_tags"), l_shared);
             if excl_node || has_gpu_excl {
                 let holder = l
                     .get("owner_task")
@@ -7537,11 +7857,8 @@ fn commit_gpu_lease_record(
             continue;
         }
         let excl = rec.get("exclusive_node").and_then(|v| v.as_bool()).unwrap_or(true);
-        let has_gpu_tag = rec
-            .get("exclusive_tags")
-            .and_then(|v| v.as_array())
-            .map(|a| a.iter().any(|x| x.as_str() == Some("gpu-exclusive")))
-            .unwrap_or(false);
+        let is_shared = rec.get("shared_pipeline").and_then(|v| v.as_bool()).unwrap_or(false);
+        let has_gpu_tag = lease_tags_occupy_gpu(rec.get("exclusive_tags"), is_shared);
         if excl || has_gpu_tag {
             let (_, r_svc) = infer_lease_capability_and_service(rec);
             if rec_nid == node_id {
@@ -7589,6 +7906,7 @@ fn commit_gpu_lease_record(
 
     store.generation += 1;
     let gen = store.generation;
+    let excl_tag = if shared_pipeline { GPU_SHARED_TAG } else { GPU_EXCLUSIVE_TAG };
     let mut rec_map: Map<String, Value> = serde_json::from_value(json!({
         "acquired_at": now_iso,
         "admission": {
@@ -7609,7 +7927,7 @@ fn commit_gpu_lease_record(
         "control_commit": control_commit,
         "dispatch_adapter": "lease-only",
         "exclusive_node": false,
-        "exclusive_tags": ["gpu-exclusive"],
+        "exclusive_tags": [excl_tag],
         "expires_at": exp_iso,
         "generation": gen,
         "lease_id": lease_id,
@@ -7853,6 +8171,7 @@ fn acquire_capability_or_gpu_v3(
         if let Some((local_port, local_ep)) = try_probe_local_tier0_endpoint_ports(None, service_id) {
             return issue_local_pin_lease(
                 None,
+                ctx,
                 ctrl,
                 capability,
                 service_id,
@@ -7951,11 +8270,8 @@ fn acquire_capability_or_gpu_v3(
                 if let Some(leases) = n.get("active_leases").and_then(|v| v.as_array()) {
                     for l in leases {
                         let excl = l.get("exclusive_node").and_then(|v| v.as_bool()).unwrap_or(true);
-                        let has_tag = l
-                            .get("exclusive_tags")
-                            .and_then(|v| v.as_array())
-                            .map(|a| a.iter().any(|x| x.as_str() == Some("gpu-exclusive")))
-                            .unwrap_or(false);
+                        let is_shared = l.get("shared_pipeline").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let has_tag = lease_tags_occupy_gpu(l.get("exclusive_tags"), is_shared);
                         if excl || has_tag {
                             leased_here = true;
                             busy_online_nodes.insert(nid.clone());
@@ -8280,11 +8596,9 @@ fn acquire_capability_or_gpu_v3(
                         .and_then(|m| m.get(&spec.node_id).and_then(|v| v.as_array()).cloned())
                         .unwrap_or_default();
                     let peer_claimed = pre_leases.iter().any(|l| {
-                        l.get("exclusive_node").and_then(|v| v.as_bool()).unwrap_or(true)
-                            || l.get("exclusive_tags")
-                                .and_then(|v| v.as_array())
-                                .map(|a| a.iter().any(|x| x.as_str() == Some("gpu-exclusive")))
-                                .unwrap_or(false)
+                        let excl = l.get("exclusive_node").and_then(|v| v.as_bool()).unwrap_or(true);
+                        let is_shared = l.get("shared_pipeline").and_then(|v| v.as_bool()).unwrap_or(false);
+                        excl || lease_tags_occupy_gpu(l.get("exclusive_tags"), is_shared)
                     });
                     if peer_claimed {
                         busy_holders.push(json!({
@@ -8635,6 +8949,7 @@ fn acquire_capability_or_gpu_v3(
             if let Some((local_port, local_ep)) = try_probe_local_tier0_endpoint_ports(None, service_id) {
                 return issue_local_pin_lease(
                     None,
+                    ctx,
                     ctrl,
                     capability,
                     service_id,
@@ -8983,32 +9298,26 @@ pub fn exec_gpu_or_cap_command(
             let target_node = normalize_node_id(&node_id).map_err(DispatchOutcome::FleetErr)?;
             let observed = now_utc_micros();
             if lease_id.starts_with("local-") {
-                let new_nonce = random_hex_16().map_err(DispatchOutcome::FleetErr)?;
-                let new_exp = format_utc_micros(observed + eff_ttl * 1_000_000, true);
-                return Ok(ExitJsonPayload {
-                    code: 0,
-                    body: json!({
-                        "schema": CAP_LEASE_SCHEMA,
-                        "ok": true,
-                        "action": "renew",
-                        "controller": ctrl,
-                        "yield_requested": false,
-                        "this_node_yield_recommended": false,
-                        "target_max_cards": Value::Null,
-                        "yield_nodes": [],
-                        "yield_mode": Value::Null,
-                        "lease": {
-                            "lease_id": lease_id,
-                            "node_id": target_node,
-                            "logical_node_id": "local",
-                            "tier": "local",
-                            "generation": generation + 1,
-                            "nonce": new_nonce,
-                            "owner_task": owner_task,
-                            "expires_at": new_exp,
-                        },
-                    }),
-                });
+                let (code, body) = renew_local_pin_core(
+                    None,
+                    ctx,
+                    &ctrl,
+                    &lease_id,
+                    &target_node,
+                    generation,
+                    &nonce,
+                    &owner_task,
+                    eff_ttl,
+                )?;
+                if code == 200 {
+                    return Ok(ExitJsonPayload { code: 0, body });
+                }
+                let msg = body
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("local lease renew failed")
+                    .to_string();
+                return Err(DispatchOutcome::FleetErr(msg));
             }
             let specs_opt = discover_cuda_nodes(ctx).ok();
             let snap_nodes_vec = if snap_path.is_file() {
@@ -9133,25 +9442,25 @@ pub fn exec_gpu_or_cap_command(
         } => {
             if lease_id.starts_with("local-") {
                 let target_node = normalize_node_id(&node_id).map_err(DispatchOutcome::FleetErr)?;
-                return Ok(ExitJsonPayload {
-                    code: 0,
-                    body: json!({
-                        "schema": CAP_LEASE_SCHEMA,
-                        "ok": true,
-                        "action": "release",
-                        "controller": ctrl,
-                        "sticky_warm": true,
-                        "unloaded_self": false,
-                        "released": {
-                            "lease_id": lease_id,
-                            "node_id": target_node,
-                            "logical_node_id": "local",
-                            "tier": "local",
-                            "generation": generation,
-                            "owner_task": owner_task,
-                        },
-                    }),
-                });
+                let (code, body) = release_local_pin_core(
+                    None,
+                    ctx,
+                    &ctrl,
+                    &lease_id,
+                    &target_node,
+                    generation,
+                    &nonce,
+                    &owner_task,
+                )?;
+                if code == 200 {
+                    return Ok(ExitJsonPayload { code: 0, body });
+                }
+                let msg = body
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("local lease release failed")
+                    .to_string();
+                return Err(DispatchOutcome::FleetErr(msg));
             }
             let (out, _, _) = release_cap_lease_core(
                 ctx,
@@ -11544,6 +11853,7 @@ mod tests {
         // 3. Tier 0 local pin (`local-...`), heartbeat, bound validation, cross-service 409, and release
         let lpin = issue_local_pin_lease(
             Some(&gw),
+            &gw.ctx,
             &gw.controller,
             Some("image.anime_nsfw"),
             "comfy",
@@ -11962,5 +12272,372 @@ mod tests {
         assert_eq!(probed["slots_total"], json!(4));
         assert_eq!(probed["slots_busy"], json!(1));
         assert_eq!(probed["slots_free"], json!(3));
+    }
+
+    #[test]
+    fn test_inv_s03_01_shared_pipeline_tags_and_legacy_compat() {
+        let comfy_a = MockGpuServer::start(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(512)),
+            24564,
+        );
+        let tts_a = MockGpuServer::start(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(Mutex::new(6144)),
+            24564,
+        );
+        let comfy_b = MockGpuServer::start(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(512)),
+            24564,
+        );
+        let ctx = build_two_gpu_ctx("inv-s03-01", comfy_a.port, tts_a.port, comfy_b.port, 0);
+        let gw = GatewayState::new(ctx.clone(), true, "127.0.0.1:0".to_string()).unwrap();
+        run_probe_cycle(&gw, true);
+        gw.wait_initial_probe(Duration::from_millis(300));
+
+        // Enable shared_pipeline for tts on gpu-primary
+        let mut nodes_doc: Value = serde_json::from_str(&fs::read_to_string(ctx.fleet_root.join("nodes.json")).unwrap()).unwrap();
+        nodes_doc["nodes"]["gpu-primary"]["compute_workload"]["cuda_services"][1]["concurrency_mode"] = json!("shared_pipeline");
+        fs::write(ctx.fleet_root.join("nodes.json"), serde_json::to_vec_pretty(&nodes_doc).unwrap()).unwrap();
+        let caps_doc = json!({
+            "schema": "opl_fleet_capabilities.v1",
+            "capabilities": {
+                "tts.zh": {
+                    "service_id": "tts",
+                    "min_vram_gb": 6,
+                    "allowed_tiers": ["lan", "local"],
+                    "concurrency_mode": "shared_pipeline",
+                    "backend_affinity": "breeze_tts_2"
+                },
+                "image.anime_nsfw": {
+                    "service_id": "comfy",
+                    "min_vram_gb": 10,
+                    "allowed_tiers": ["lan", "local"]
+                }
+            }
+        });
+        fs::write(ctx.fleet_root.join("capabilities.json"), serde_json::to_vec_pretty(&caps_doc).unwrap()).unwrap();
+
+        // Fast-path acquire writes ["gpu-shared"]
+        let a1 = acquire_for_gateway_v3(&gw, "tts.zh", "gpu-primary", "reject", 5, 400, 60, Some("shared-1"), None, true, false, false, None, None, Some("breeze_tts_2"), "batch", None).unwrap();
+        assert_eq!(a1.code, 0, "first shared acquire failed: {}", a1.body);
+        assert_eq!(a1.body["lease"]["exclusive_tags"], json!(["gpu-shared"]));
+
+        // commit_gpu_lease_record also writes ["gpu-shared"] and allows concurrent shared lease
+        let (rec2, _) = commit_gpu_lease_record(
+            &ctx,
+            &gw.controller,
+            "gpu-primary",
+            "shared-2",
+            None,
+            Some("tts.zh"),
+            "tts",
+            400,
+            60,
+            6,
+            None,
+            &["gpu-primary".to_string()],
+            &HashSet::new(),
+            None,
+            true,
+            Some("breeze_tts_2"),
+            6,
+        )
+        .unwrap();
+        assert_eq!(rec2["exclusive_tags"], json!(["gpu-shared"]));
+
+        // Non-shared comfy lease MUST still collide with active ["gpu-shared"] TTS leases
+        let comfy_err = commit_gpu_lease_record(
+            &ctx,
+            &gw.controller,
+            "gpu-primary",
+            "comfy-blocker",
+            None,
+            Some("image.anime_nsfw"),
+            "comfy",
+            850,
+            60,
+            10,
+            None,
+            &["gpu-primary".to_string()],
+            &HashSet::new(),
+            None,
+            false,
+            None,
+            1,
+        )
+        .unwrap_err();
+        assert_eq!(comfy_err, "exclusive_tag_conflict:gpu-exclusive");
+
+        // Legacy ["gpu-exclusive"] + shared_pipeline=true is still recognized as occupying GPU
+        let node_legacy = json!({
+            "active_leases": [{
+                "exclusive_node": false,
+                "exclusive_tags": ["gpu-exclusive"],
+                "shared_pipeline": true,
+                "shared_backend": "breeze_tts_2",
+                "service_id": "tts",
+                "owner_task": "legacy-tts",
+                "ttl_remaining_seconds": 60
+            }],
+            "services": []
+        });
+        assert!(node_busy_reason_for_request(&node_legacy, "comfy", None, false, 1).0.is_some());
+        let node_new = json!({
+            "active_leases": [{
+                "exclusive_node": false,
+                "exclusive_tags": ["gpu-shared"],
+                "shared_pipeline": true,
+                "shared_backend": "breeze_tts_2",
+                "service_id": "tts",
+                "owner_task": "new-tts",
+                "ttl_remaining_seconds": 60
+            }],
+            "services": []
+        });
+        assert!(node_busy_reason_for_request(&node_new, "comfy", None, false, 1).0.is_some());
+    }
+
+    #[test]
+    fn test_inv_s03_02_mirror_never_binds_post_stat_on_race() {
+        let fp1 = FileFingerprint { exists: true, len: 100, mtime_ns: 1 };
+        let fp2 = FileFingerprint { exists: true, len: 200, mtime_ns: 2 };
+        let fp3 = FileFingerprint { exists: true, len: 300, mtime_ns: 3 };
+        let mut m = LeaseMirrorState {
+            initialized: true,
+            generation: 1,
+            records: Vec::new(),
+            fp_db: fp1,
+            fp_wal: FileFingerprint::default(),
+            ..Default::default()
+        };
+        // Simulate external commit advancing DB from fp2 -> fp3 between unlocked read (gen=2) and post-stat (fp3).
+        let stable = apply_mirror_db_load(&mut m, 2, Vec::new(), fp2, FileFingerprint::default(), fp3, FileFingerprint::default());
+        assert!(!stable);
+        assert_eq!(m.generation, 2);
+        assert_eq!(m.fp_db, fp1, "mirror must NOT bind post-stat fp3 to earlier read gen=2");
+
+        // Subsequent stable read at gen=3, fp3 advances both generation and fingerprint.
+        let stable2 = apply_mirror_db_load(&mut m, 3, Vec::new(), fp3, FileFingerprint::default(), fp3, FileFingerprint::default());
+        assert!(stable2);
+        assert_eq!(m.generation, 3);
+        assert_eq!(m.fp_db, fp3);
+    }
+
+    #[test]
+    fn test_inv_s03_03_unload_hook_blocks_concurrent_fast_path_acquire() {
+        let comfy_a = MockGpuServer::start(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(512)),
+            24564,
+        );
+        let tts_a = MockGpuServer::start(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(Mutex::new(6144)),
+            24564,
+        );
+        let comfy_b = MockGpuServer::start(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(512)),
+            24564,
+        );
+        let ctx = build_two_gpu_ctx("inv-s03-03", comfy_a.port, tts_a.port, comfy_b.port, 0);
+
+        let unload_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let unload_port = unload_listener.local_addr().unwrap().port();
+        let _ = unload_listener.set_nonblocking(true);
+        let unload_entered = Arc::new(AtomicBool::new(false));
+        let unload_finished = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let ue = Arc::clone(&unload_entered);
+        let uf = Arc::clone(&unload_finished);
+        let ss = Arc::clone(&stop_srv);
+        let srv_thr = thread::spawn(move || {
+            while !ss.load(Ordering::Relaxed) {
+                match unload_listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let mut buf = [0u8; 1024];
+                        let n = s.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        if req.starts_with("POST /hook/unload") {
+                            ue.store(true, Ordering::SeqCst);
+                            thread::sleep(Duration::from_millis(180));
+                            uf.store(true, Ordering::SeqCst);
+                            let resp = "HTTP/1.0 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
+                            let _ = s.write_all(resp.as_bytes());
+                        } else {
+                            let body = r#"{"status":"ok","streams_busy":0,"vram_used_mib":4096}"#;
+                            let resp = format!("HTTP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n{}", body.len(), body);
+                            let _ = s.write_all(resp.as_bytes());
+                        }
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+
+        let mut nodes_doc: Value = serde_json::from_str(&fs::read_to_string(ctx.fleet_root.join("nodes.json")).unwrap()).unwrap();
+        nodes_doc["nodes"]["gpu-primary"]["compute_workload"]["cuda_services"][1]["unload_hook"] = json!({
+            "type": "http_post",
+            "url": format!("{HTTP_PROTO}{{host}}:{unload_port}/hook/unload"),
+        });
+        fs::write(ctx.fleet_root.join("nodes.json"), serde_json::to_vec_pretty(&nodes_doc).unwrap()).unwrap();
+
+        let gw = Arc::new(GatewayState::new(ctx.clone(), true, "127.0.0.1:0".to_string()).unwrap());
+        run_probe_cycle(&gw, true);
+        gw.wait_initial_probe(Duration::from_millis(300));
+
+        let acq_a = acquire_for_gateway_v3(&gw, "tts.zh", "gpu-primary", "reject", 5, 800, 60, Some("lease-a"), None, true, false, false, None, None, None, "batch", None).unwrap();
+        assert_eq!(acq_a.code, 0);
+        let la = acq_a.body["lease"].clone();
+        let snap_path = gpu_snapshot_path(&ctx, true);
+
+        let ctx_rel = ctx.clone();
+        let ctrl_rel = gw.controller.clone();
+        let snap_rel = snap_path.clone();
+        let t_rel = thread::spawn(move || {
+            release_cap_lease_core(
+                &ctx_rel,
+                &ctrl_rel,
+                &snap_rel,
+                "gpu-primary",
+                la["lease_id"].as_str().unwrap(),
+                la["generation"].as_i64().unwrap(),
+                la["nonce"].as_str().unwrap(),
+                "lease-a",
+                true,
+                false,
+            )
+            .unwrap()
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !unload_entered.load(Ordering::SeqCst) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(unload_entered.load(Ordering::SeqCst), "unload hook should have started");
+
+        // Concurrent acquire B while A has dropped leases.lock and is executing invoke_unload_hook:
+        // B MUST block on gpu_node_gpu-primary.lock until unload finishes!
+        let acq_b = acquire_for_gateway_v3(&gw, "tts.zh", "gpu-primary", "reject", 5, 800, 60, Some("lease-b"), None, true, false, false, None, None, None, "batch", None).unwrap();
+        assert_eq!(acq_b.code, 0, "lease B acquire failed: {}", acq_b.body);
+        assert!(
+            unload_finished.load(Ordering::SeqCst),
+            "lease B must NOT be admitted while lease A unload_hook is still running"
+        );
+        let _ = t_rel.join().unwrap();
+        stop_srv.store(true, Ordering::Relaxed);
+        let _ = srv_thr.join();
+    }
+
+    #[test]
+    fn test_inv_s03_05_local_port_whitelist_and_cli_pin_persistence() {
+        let comfy_a = MockGpuServer::start(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(512)),
+            24564,
+        );
+        let tts_a = MockGpuServer::start(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(Mutex::new(6144)),
+            24564,
+        );
+        let comfy_b = MockGpuServer::start(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(512)),
+            24564,
+        );
+        let ctx = build_two_gpu_ctx("inv-s03-05", comfy_a.port, tts_a.port, comfy_b.port, 0);
+        let gw = GatewayState::new(ctx.clone(), true, "127.0.0.1:0".to_string()).unwrap();
+
+        let lpin = issue_local_pin_lease(
+            Some(&gw),
+            &gw.ctx,
+            &gw.controller,
+            Some("image.anime_nsfw"),
+            "comfy",
+            None,
+            None,
+            false,
+            comfy_a.port,
+            format!("{HTTP_PROTO}127.0.0.1:{}", comfy_a.port),
+            "local-sync-owner",
+            120,
+            false,
+        )
+        .unwrap();
+        let lid = lpin.body["lease"]["lease_id"].as_str().unwrap().to_string();
+        let gen1 = lpin.body["lease"]["generation"].as_i64().unwrap();
+        let nonce1 = lpin.body["lease"]["nonce"].as_str().unwrap().to_string();
+
+        // Matching port succeeds; arbitrary mismatched port (e.g. 9999) is rejected with 409!
+        assert!(validate_bound_lease_for_gateway(&gw, "image.anime_nsfw", &lid, "local", Some(comfy_a.port)).is_ok());
+        let bad_port = validate_bound_lease_for_gateway(&gw, "image.anime_nsfw", &lid, "local", Some(9999)).unwrap_err();
+        assert_eq!(bad_port.0, 409);
+        assert_eq!(bad_port.1["error_code"], "invalid_bound_lease");
+
+        // Bogus local-* ID must fail CLI CapRenew/CapRelease instead of faking ok:true
+        assert!(exec_gpu_or_cap_command(
+            &ctx,
+            true,
+            GpuCommand::CapRelease {
+                node_id: "local".to_string(),
+                lease_id: "local-does-not-exist".to_string(),
+                generation: 1,
+                nonce: "deadbeef".to_string(),
+                owner_task: "nobody".to_string(),
+                unload_self: false,
+            },
+        )
+        .is_err());
+
+        // Real CLI CapRenew updates persisted local_pins.json
+        let ren = exec_gpu_or_cap_command(
+            &ctx,
+            true,
+            GpuCommand::CapRenew {
+                node_id: "local".to_string(),
+                lease_id: lid.clone(),
+                generation: gen1,
+                nonce: nonce1,
+                owner_task: "local-sync-owner".to_string(),
+                ttl_seconds: 180,
+            },
+        )
+        .unwrap();
+        assert_eq!(ren.code, 0);
+        let gen2 = ren.body["lease"]["generation"].as_i64().unwrap();
+        let nonce2 = ren.body["lease"]["nonce"].as_str().unwrap().to_string();
+        assert_eq!(gen2, gen1 + 1);
+
+        // Real CLI CapRelease removes persisted pin -> gateway immediately rejects proxying!
+        let rel = exec_gpu_or_cap_command(
+            &ctx,
+            true,
+            GpuCommand::CapRelease {
+                node_id: "local".to_string(),
+                lease_id: lid.clone(),
+                generation: gen2,
+                nonce: nonce2,
+                owner_task: "local-sync-owner".to_string(),
+                unload_self: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(rel.code, 0);
+        let post_rel_err = validate_bound_lease_for_gateway(&gw, "image.anime_nsfw", &lid, "local", None).unwrap_err();
+        assert_eq!(post_rel_err.0, 409);
+        assert_eq!(post_rel_err.1["error_code"], "invalid_bound_lease");
     }
 }

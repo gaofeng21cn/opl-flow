@@ -4097,6 +4097,59 @@ class CodexFleetTests(unittest.TestCase):
         }
         self.assertEqual(fleet.validate_lease_store(store)["future_store_meta"], {"version": 2})
 
+        # INV-S03-01: shared_pipeline concurrent leases (gpu-shared, legacy gpu-exclusive, mixed)
+        def _mk_shared_lease(lid: str, gen: int, tags: list[str], *, shared: bool = True, svc: str = "tts") -> dict:
+            rec = {
+                **lease,
+                "lease_id": lid,
+                "node_id": "fictional-workstation",
+                "generation": gen,
+                "exclusive_node": False,
+                "exclusive_tags": sorted(tags),
+                "service_id": svc,
+            }
+            if shared:
+                rec["shared_pipeline"] = True
+            return rec
+
+        l1_new = _mk_shared_lease("11111111-1111-4111-8111-111111111111", 1, ["gpu-shared"])
+        l2_new = _mk_shared_lease("22222222-2222-4222-8222-222222222222", 2, ["gpu-shared"])
+        l3_legacy = _mk_shared_lease("33333333-3333-4333-8333-333333333333", 3, ["gpu-exclusive"])
+        l4_legacy = _mk_shared_lease("44444444-4444-4444-8444-444444444444", 4, ["gpu-exclusive"])
+        l5_nonshared = _mk_shared_lease(
+            "55555555-5555-4555-8555-555555555555", 5, ["gpu-exclusive"], shared=False, svc="comfy"
+        )
+        l6_diff_svc = _mk_shared_lease(
+            "66666666-6666-4666-8666-666666666666", 6, ["gpu-shared"], shared=True, svc="comfy"
+        )
+        l7_other_tag_a = _mk_shared_lease(
+            "77777777-7777-4777-8777-777777777777", 7, ["custom-lock", "gpu-shared"]
+        )
+        l8_other_tag_b = _mk_shared_lease(
+            "88888888-8888-4888-8888-888888888888", 8, ["custom-lock", "gpu-shared"]
+        )
+
+        def _store_with(*recs: dict) -> dict:
+            return {
+                "schema": "codex_fleet_leases.v3",
+                "generation": 10,
+                "leases": {"fictional-workstation": recs[0]},
+                "lease_records": {r["lease_id"]: r for r in recs},
+                "audit": [],
+            }
+
+        fleet.validate_lease_store(_store_with(l1_new, l2_new))
+        fleet.validate_lease_store(_store_with(l3_legacy, l4_legacy))
+        fleet.validate_lease_store(_store_with(l1_new, l3_legacy))
+        with self.assertRaises(fleet.FleetError):
+            fleet.validate_lease_store(_store_with(l1_new, l5_nonshared))
+        with self.assertRaises(fleet.FleetError):
+            fleet.validate_lease_store(_store_with(l3_legacy, l5_nonshared))
+        with self.assertRaises(fleet.FleetError):
+            fleet.validate_lease_store(_store_with(l1_new, l6_diff_svc))
+        with self.assertRaises(fleet.FleetError):
+            fleet.validate_lease_store(_store_with(l7_other_tag_a, l8_other_tag_b))
+
         req = fleet.validate_execution_requirements(
             {
                 "schema": "opl_execution_requirements.v1",

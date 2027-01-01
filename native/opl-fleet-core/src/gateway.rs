@@ -235,7 +235,7 @@ fn read_chunked_body<R: BufRead>(reader: &mut R, limit: usize) -> Result<Vec<u8>
             }
             break;
         }
-        if out.len() + sz > limit {
+        if sz > limit.saturating_sub(out.len()) {
             return Err("body_too_large".to_string());
         }
         let mut buf = vec![0u8; sz];
@@ -1598,5 +1598,31 @@ mod tests {
         let req = read_http_request(&mut srv_s).unwrap();
         assert_eq!(req.body, b"hello");
         cli.join().unwrap();
+    }
+
+    #[test]
+    fn read_chunked_body_rejects_overflow_sizes_without_panic() {
+        use std::io::Cursor;
+        // Exact Z3 counterexample: out_len = 105242769, sz = usize::MAX - 105242768 (wraps to 1)
+        let first_len = 105_242_769usize;
+        let wrap_sz = usize::MAX - first_len + 2;
+        assert_eq!(first_len.wrapping_add(wrap_sz), 1);
+
+        let mut single_huge = Cursor::new(format!("{:x}\r\n", usize::MAX).into_bytes());
+        assert_eq!(
+            read_chunked_body(&mut single_huge, MAX_REQ_BODY_BYTES).unwrap_err(),
+            "body_too_large"
+        );
+
+        let mut payload = format!("{:x}\r\n", 16usize).into_bytes();
+        payload.extend_from_slice(&[b'a'; 16]);
+        payload.extend_from_slice(b"\r\n");
+        let second_wrap = usize::MAX - 16 + 2;
+        payload.extend_from_slice(format!("{:x}\r\n", second_wrap).as_bytes());
+        let mut cursor = Cursor::new(payload);
+        assert_eq!(
+            read_chunked_body(&mut cursor, MAX_REQ_BODY_BYTES).unwrap_err(),
+            "body_too_large"
+        );
     }
 }

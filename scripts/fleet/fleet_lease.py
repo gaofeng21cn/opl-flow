@@ -374,11 +374,30 @@ def validate_lease_store(payload: dict[str, Any]) -> dict[str, Any]:
                 if any(bool(r.get("exclusive_node", True)) for r in recs):
                     raise FleetError(f"lease store exclusive_node conflict on {nid}")
                 held_tags: set[str] = set()
+                shared_gpu_services: set[str] = set()
+                has_non_shared_gpu_tag = False
                 for r in recs:
                     r_tags = set(r.get("exclusive_tags") or [])
-                    if held_tags & r_tags:
+                    is_shared = bool(r.get("shared_pipeline", False))
+                    gpu_tags = r_tags & {"gpu-shared", "gpu-exclusive"}
+                    non_gpu_tags = r_tags - {"gpu-shared", "gpu-exclusive"}
+                    if held_tags & non_gpu_tags:
                         raise FleetError(f"lease store exclusive_tags conflict on {nid}")
-                    held_tags |= r_tags
+                    held_tags |= non_gpu_tags
+                    if gpu_tags:
+                        if is_shared:
+                            # shared_pipeline leases share a single GPU card (new "gpu-shared"
+                            # or legacy "gpu-exclusive"); only compatible with same-service shared leases.
+                            if has_non_shared_gpu_tag:
+                                raise FleetError(f"lease store exclusive_tags conflict on {nid}")
+                            svc_key = str(r.get("service_id") or "")
+                            if shared_gpu_services and svc_key not in shared_gpu_services:
+                                raise FleetError(f"lease store exclusive_tags conflict on {nid}")
+                            shared_gpu_services.add(svc_key)
+                        else:
+                            if has_non_shared_gpu_tag or shared_gpu_services:
+                                raise FleetError(f"lease store exclusive_tags conflict on {nid}")
+                            has_non_shared_gpu_tag = True
         payload["lease_records"] = normalized_records
         payload["leases"] = project_primary_leases(normalized_records)
     else:
