@@ -1,86 +1,191 @@
 //! Zero-dependency L2 Inference & Media Gateway (`opl-fleet-core gateway :18945`).
 //!
-//! Sits strictly on loopback (`127.0.0.1:18945`) between stateless L3 clients (`opl-autocast`,
-//! `opl-content-matrix`) and the L1/L2 `gpu_arbiter` scheduler. Uses only Rust stdlib + `libc` +
-//! `serde_json` (no tokio/hyper/reqwest).
+//! Sits strictly on loopback (`127.0.0.1:18945`) between stateless L3 clients and the L1/L2
+//! `gpu_arbiter` scheduler. Uses only Rust stdlib + `libc` + `serde_json` (no tokio/hyper/reqwest).
 //!
-//! Endpoints:
+//! Endpoints (v3.1):
 //! - `GET  /healthz`
 //! - `GET  /v1/status`
 //! - `POST /v1/route`
+//! - `POST /v1/leases/{acquire,heartbeat,release}`
+//! - `ANY  /v1/cap/{capability}` & `ANY /v1/cap/{capability}/{*upstream_path}`
+//! - `POST /v1/chat/completions` (alias: `POST /chat/completions`)
 //! - `POST /v1/tts/synthesize-shard[?...]` (alias: `POST /synthesize-shard[?...]`)
 
-use crate::gpu_arbiter;
+use crate::gpu_arbiter::{self, GatewayState};
 use crate::{DispatchOutcome, RuntimeContext};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::env;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
-pub const GATEWAY_VERSION: &str = "3.0.0";
+pub const GATEWAY_VERSION: &str = "3.1.0";
 const DEFAULT_LISTEN: &str = "127.0.0.1:18945";
 const DEFAULT_MAX_THREADS: usize = 64;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
-const MAX_REQ_BODY_BYTES: usize = 32 * 1024 * 1024;
+const MAX_REQ_BODY_BYTES: usize = 128 * 1024 * 1024;
 const UPSTREAM_CONNECT_TIMEOUT_MS: u64 = 2_000;
-const UPSTREAM_IO_TIMEOUT_MS: u64 = 300_000;
+const DEFAULT_STREAM_IO_TIMEOUT_MS: u64 = 600_000;
 
-struct LeaseGuard<'a> {
-    ctx: &'a RuntimeContext,
-    has_custom_state_root: bool,
+fn stream_io_timeout_ms() -> u64 {
+    env::var("OPL_GATEWAY_STREAM_IO_TIMEOUT_MS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|v| v.max(1_000))
+        .unwrap_or(DEFAULT_STREAM_IO_TIMEOUT_MS)
+}
+
+fn heartbeat_interval_duration(ttl_seconds: i64) -> Duration {
+    if let Ok(raw) = env::var("OPL_GATEWAY_HEARTBEAT_SEC") {
+        if let Ok(secs) = raw.trim().parse::<f64>() {
+            if secs.is_finite() && secs >= 0.05 {
+                return Duration::from_secs_f64(secs.clamp(0.05, 120.0));
+            }
+        }
+    }
+    let default_secs = (ttl_seconds / 3).clamp(10, 90) as u64;
+    Duration::from_secs(default_secs)
+}
+
+#[derive(Clone, Debug)]
+struct ActiveLeaseCreds {
     node_id: String,
     lease_id: String,
     generation: i64,
     nonce: String,
     owner_task: String,
-    active: bool,
 }
 
-impl<'a> LeaseGuard<'a> {
+struct GatewayHeartbeatGuard {
+    gw: Arc<GatewayState>,
+    creds: Arc<Mutex<Option<ActiveLeaseCreds>>>,
+    stop_pair: Arc<(Mutex<bool>, Condvar)>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl GatewayHeartbeatGuard {
     fn from_acquire_body(
-        ctx: &'a RuntimeContext,
-        has_custom_state_root: bool,
+        gw: Arc<GatewayState>,
         body: &Value,
+        ttl_seconds: i64,
     ) -> Option<Self> {
         let lease = body.get("lease")?.as_object()?;
-        let node_id = body.get("node_id").and_then(|v| v.as_str())?.to_string();
+        let node_id = body
+            .get("node_id")
+            .or_else(|| lease.get("node_id"))
+            .and_then(|v| v.as_str())?
+            .to_string();
         let lease_id = lease.get("lease_id").and_then(|v| v.as_str())?.to_string();
         let generation = lease.get("generation").and_then(|v| v.as_i64())?;
         let nonce = lease.get("nonce").and_then(|v| v.as_str())?.to_string();
         let owner_task = lease.get("owner_task").and_then(|v| v.as_str())?.to_string();
-        Some(Self {
-            ctx,
-            has_custom_state_root,
+
+        let creds = Arc::new(Mutex::new(Some(ActiveLeaseCreds {
             node_id,
             lease_id,
             generation,
             nonce,
             owner_task,
-            active: true,
+        })));
+        let stop_pair = Arc::new((Mutex::new(false), Condvar::new()));
+        let interval = heartbeat_interval_duration(ttl_seconds);
+
+        let gw_c = Arc::clone(&gw);
+        let creds_c = Arc::clone(&creds);
+        let stop_c = Arc::clone(&stop_pair);
+
+        let handle = thread::Builder::new()
+            .name("opl-gw-heartbeat".to_string())
+            .spawn(move || loop {
+                let (lock, cv) = &*stop_c;
+                let guard = match lock.lock() {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+                if *guard {
+                    return;
+                }
+                let (guard, _) = match cv.wait_timeout_while(guard, interval, |s| !*s) {
+                    Ok(res) => res,
+                    Err(_) => return,
+                };
+                if *guard {
+                    return;
+                }
+                drop(guard);
+
+                let snap = match creds_c.lock() {
+                    Ok(g) => g.clone(),
+                    Err(_) => return,
+                };
+                let Some(cur) = snap else {
+                    return;
+                };
+                match gpu_arbiter::renew_for_gateway_creds(
+                    &gw_c,
+                    &cur.node_id,
+                    &cur.lease_id,
+                    cur.generation,
+                    &cur.nonce,
+                    &cur.owner_task,
+                    ttl_seconds,
+                ) {
+                    Ok((new_gen, new_nonce)) => {
+                        if let Ok(mut g) = creds_c.lock() {
+                            if let Some(ref mut c) = *g {
+                                c.generation = new_gen;
+                                c.nonce = new_nonce;
+                            }
+                        }
+                    }
+                    Err(_) => return,
+                }
+            })
+            .ok();
+
+        Some(Self {
+            gw,
+            creds,
+            stop_pair,
+            thread: handle,
         })
+    }
+
+    fn lease_id(&self) -> Option<String> {
+        self.creds
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|c| c.lease_id.clone()))
     }
 }
 
-impl<'a> Drop for LeaseGuard<'a> {
+impl Drop for GatewayHeartbeatGuard {
     fn drop(&mut self) {
-        if !self.active {
-            return;
+        let (lock, cv) = &*self.stop_pair;
+        if let Ok(mut stopped) = lock.lock() {
+            *stopped = true;
+            cv.notify_all();
         }
-        self.active = false;
-        let _ = gpu_arbiter::release_for_gateway(
-            self.ctx,
-            self.has_custom_state_root,
-            &self.node_id,
-            &self.lease_id,
-            self.generation,
-            &self.nonce,
-            &self.owner_task,
-            false,
-        );
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+        let creds_opt = self.creds.lock().ok().and_then(|mut g| g.take());
+        if let Some(cur) = creds_opt {
+            let _ = gpu_arbiter::release_for_gateway_creds(
+                &self.gw,
+                &cur.node_id,
+                &cur.lease_id,
+                cur.generation,
+                &cur.nonce,
+                &cur.owner_task,
+                false,
+            );
+        }
     }
 }
 
@@ -104,6 +209,7 @@ struct HttpRequest {
     path: String,
     query: String,
     headers: HashMap<String, String>,
+    raw_headers: Vec<(String, String)>,
     body: Vec<u8>,
 }
 
@@ -115,18 +221,12 @@ fn read_chunked_body<R: BufRead>(reader: &mut R, limit: usize) -> Result<Vec<u8>
             .read_line(&mut line)
             .map_err(|e| format!("chunk_size_read_failed:{e}"))?;
         if n == 0 {
-            break;
+            return Err("truncated_chunked_body".to_string());
         }
-        let size_hex = line
-            .trim()
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim();
+        let size_hex = line.trim().split(';').next().unwrap_or("").trim();
         let sz = usize::from_str_radix(size_hex, 16)
             .map_err(|_| format!("invalid_chunk_size:{size_hex}"))?;
         if sz == 0 {
-            // Drain trailing headers until empty line
             loop {
                 let mut tr = String::new();
                 if reader.read_line(&mut tr).unwrap_or(0) == 0 || tr.trim().is_empty() {
@@ -170,6 +270,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
     };
 
     let mut headers = HashMap::new();
+    let mut raw_headers = Vec::new();
     let mut header_bytes = req_line.len();
     loop {
         let mut line = String::new();
@@ -188,8 +289,20 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
             break;
         }
         if let Some((k, v)) = trimmed.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            let key_clean = k.trim().to_string();
+            let val_clean = v.trim().to_string();
+            headers.insert(key_clean.to_ascii_lowercase(), val_clean.clone());
+            raw_headers.push((key_clean, val_clean));
         }
+    }
+
+    if headers
+        .get("expect")
+        .map(|v| v.to_ascii_lowercase().contains("100-continue"))
+        .unwrap_or(false)
+    {
+        let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+        let _ = stream.flush();
     }
 
     let is_chunked = headers
@@ -222,6 +335,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
         path,
         query,
         headers,
+        raw_headers,
         body,
     })
 }
@@ -275,6 +389,13 @@ fn write_json_response(stream: &mut TcpStream, status: u16, payload: &Value) {
     write_http_response(stream, status, "application/json", &[], &raw);
 }
 
+fn parse_bool_header(headers: &HashMap<String, String>, name: &str, default_val: bool) -> bool {
+    headers
+        .get(name)
+        .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(default_val)
+}
+
 fn infer_tts_routing_intent(
     headers: &HashMap<String, String>,
     body: &[u8],
@@ -311,13 +432,16 @@ fn infer_tts_routing_intent(
         }
     };
     let (def_cap, def_be) = inferred_from_lang();
-    let backend = hdr_be.or(body_be).map(|b| {
-        if b == "voxcpm2" {
-            "voxcpm_2".to_string()
-        } else {
-            b
-        }
-    }).or_else(|| Some(def_be.to_string()));
+    let backend = hdr_be
+        .or(body_be)
+        .map(|b| {
+            if b == "voxcpm2" {
+                "voxcpm_2".to_string()
+            } else {
+                b
+            }
+        })
+        .or_else(|| Some(def_be.to_string()));
 
     let capability = hdr_cap.unwrap_or_else(|| match backend.as_deref() {
         Some("voxcpm_2") => "tts.yue".to_string(),
@@ -340,90 +464,146 @@ fn infer_tts_routing_intent(
         .get("x-opl-cohort")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let allow_mps_fallback = headers
-        .get("x-opl-allow-mps-fallback")
-        .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
-        .unwrap_or(false);
+    let allow_mps_fallback = parse_bool_header(headers, "x-opl-allow-mps-fallback", false);
     let wait_sec = headers
         .get("x-opl-wait-timeout")
         .and_then(|s| s.trim().parse::<u64>().ok())
         .unwrap_or(45)
         .clamp(1, 180);
 
-    (capability, backend, track, cohort, priority, allow_mps_fallback, wait_sec)
+    (
+        capability,
+        backend,
+        track,
+        cohort,
+        priority,
+        allow_mps_fallback,
+        wait_sec,
+    )
 }
 
-struct UpstreamResponse {
-    status: u16,
-    content_type: String,
-    receipt_hdr: Option<String>,
-    body: Vec<u8>,
+fn is_hop_by_hop_header(low_name: &str) -> bool {
+    matches!(
+        low_name,
+        "connection"
+            | "keep-alive"
+            | "proxy-connection"
+            | "transfer-encoding"
+            | "te"
+            | "trailer"
+            | "upgrade"
+    )
 }
 
-fn forward_raw_post(
+fn extract_caller_bearer(headers: &HashMap<String, String>) -> Option<String> {
+    headers
+        .get("authorization")
+        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !s.contains('\r') && !s.contains('\n'))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn proxy_streaming_request(
+    down_stream: &mut TcpStream,
     endpoint_base: &str,
-    path_and_query: &str,
-    body: &[u8],
+    method: &str,
+    upstream_path_and_query: &str,
+    raw_headers: &[(String, String)],
+    req_body: &[u8],
     bearer_token: Option<&str>,
-    extra_accept: Option<&str>,
-) -> Result<UpstreamResponse, String> {
-    let (host, port, _) = gpu_arbiter::parse_url_host_port_path_pub(endpoint_base, "127.0.0.1", 18940);
+    routed_node_label: &str,
+    capability: &str,
+    lease_id_opt: Option<&str>,
+) -> Result<(), String> {
+    let io_ms = stream_io_timeout_ms();
+    let io_dur = Duration::from_millis(io_ms);
+    let _ = down_stream.set_write_timeout(Some(io_dur));
+
+    let (host, port, base_path) =
+        gpu_arbiter::parse_url_host_port_path_pub(endpoint_base, "127.0.0.1", 80);
     let host_port = format!("{host}:{port}");
     let addr = host_port
         .to_socket_addrs()
         .map_err(|e| format!("upstream_resolve_failed:{e}"))?
         .next()
         .ok_or_else(|| "upstream_no_addr".to_string())?;
-    let mut stream = gpu_arbiter::connect_tcp_with_timeout_pub(&addr, UPSTREAM_CONNECT_TIMEOUT_MS)?;
-    crate::set_tcp_keepalive(&stream);
-    let io_dur = Duration::from_millis(UPSTREAM_IO_TIMEOUT_MS);
-    let _ = stream.set_read_timeout(Some(io_dur));
-    let _ = stream.set_write_timeout(Some(io_dur));
+    let mut up_stream = gpu_arbiter::connect_tcp_with_timeout_pub(&addr, UPSTREAM_CONNECT_TIMEOUT_MS)?;
+    crate::set_tcp_keepalive(&up_stream);
+    let _ = up_stream.set_read_timeout(Some(io_dur));
+    let _ = up_stream.set_write_timeout(Some(io_dur));
 
-    let mut req_head = format!(
-        "POST {path_and_query} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
-        body.len()
-    );
-    if let Some(tok) = bearer_token {
-        if !tok.is_empty() {
-            req_head.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    let base_trimmed = base_path.trim_end_matches('/');
+    let full_path = if base_trimmed.is_empty() || base_trimmed == "/" {
+        upstream_path_and_query.to_string()
+    } else if upstream_path_and_query.starts_with('/') {
+        format!("{base_trimmed}{upstream_path_and_query}")
+    } else {
+        format!("{base_trimmed}/{upstream_path_and_query}")
+    };
+
+    let mut req_head = format!("{method} {full_path} HTTP/1.1\r\nHost: {host_port}\r\n");
+    let mut has_auth = false;
+    for (k, v) in raw_headers {
+        let low = k.to_ascii_lowercase();
+        if is_hop_by_hop_header(&low) || low == "host" || low == "content-length" || low == "expect" {
+            continue;
+        }
+        if low == "authorization" {
+            has_auth = true;
+        }
+        let clean_v = v.replace(&['\r', '\n'][..], " ");
+        req_head.push_str(&format!("{k}: {clean_v}\r\n"));
+    }
+    if !has_auth {
+        if let Some(tok) = bearer_token {
+            if !tok.is_empty() && !tok.contains('\r') && !tok.contains('\n') {
+                req_head.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+            }
         }
     }
-    if let Some(acc) = extra_accept {
-        req_head.push_str(&format!("Accept: {acc}\r\n"));
+    if !req_body.is_empty() || matches!(method, "POST" | "PUT" | "PATCH") {
+        req_head.push_str(&format!("Content-Length: {}\r\n", req_body.len()));
     }
-    req_head.push_str("\r\n");
-    stream
+    req_head.push_str("Connection: close\r\n\r\n");
+
+    up_stream
         .write_all(req_head.as_bytes())
         .map_err(|e| format!("upstream_write_head_failed:{e}"))?;
-    if !body.is_empty() {
-        stream
-            .write_all(body)
+    if !req_body.is_empty() {
+        up_stream
+            .write_all(req_body)
             .map_err(|e| format!("upstream_write_body_failed:{e}"))?;
     }
-    stream.flush().map_err(|e| format!("upstream_flush_failed:{e}"))?;
+    up_stream
+        .flush()
+        .map_err(|e| format!("upstream_flush_failed:{e}"))?;
 
-    let mut reader = BufReader::new(stream);
+    let mut up_reader = BufReader::new(up_stream);
     let mut status_line = String::new();
-    let sn = reader
+    let sn = up_reader
         .read_line(&mut status_line)
         .map_err(|e| format!("upstream_read_status_failed:{e}"))?;
     if sn == 0 {
         return Err("upstream_empty_response".to_string());
     }
-    let status: u16 = status_line
-        .split_whitespace()
-        .nth(1)
+    let mut status_parts = status_line.trim_end_matches(&['\r', '\n'][..]).splitn(3, ' ');
+    let _proto = status_parts.next().unwrap_or("HTTP/1.1");
+    let status_code: u16 = status_parts
+        .next()
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| format!("upstream_invalid_status:{status_line}"))?;
+    let reason = status_parts
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| reason_phrase(status_code));
 
-    let mut content_type = "application/octet-stream".to_string();
-    let mut receipt_hdr: Option<String> = None;
-    let mut content_length: Option<usize> = None;
+    let mut up_headers: Vec<(String, String)> = Vec::new();
     let mut is_chunked = false;
+    let mut content_length: Option<u64> = None;
     loop {
         let mut line = String::new();
-        let hn = reader
+        let hn = up_reader
             .read_line(&mut line)
             .map_err(|e| format!("upstream_read_header_failed:{e}"))?;
         if hn == 0 {
@@ -434,53 +614,465 @@ fn forward_raw_post(
             break;
         }
         if let Some((k, v)) = trimmed.split_once(':') {
-            let kl = k.trim().to_ascii_lowercase();
-            let vv = v.trim();
-            match kl.as_str() {
-                "content-type" => content_type = vv.to_string(),
-                "x-opl-tts-receipt" => receipt_hdr = Some(vv.to_string()),
-                "content-length" => content_length = vv.parse::<usize>().ok(),
-                "transfer-encoding" if vv.to_ascii_lowercase().contains("chunked") => is_chunked = true,
-                _ => {}
+            let ks = k.trim().to_string();
+            let vs = v.trim().to_string();
+            let kl = ks.to_ascii_lowercase();
+            if kl == "transfer-encoding" && vs.to_ascii_lowercase().contains("chunked") {
+                is_chunked = true;
+            } else if kl == "content-length" {
+                if let Ok(cl) = vs.parse::<u64>() {
+                    content_length = Some(cl);
+                }
+            }
+            up_headers.push((ks, vs));
+        }
+    }
+
+    let mut down_head = format!("HTTP/1.1 {status_code} {reason}\r\n");
+    for (k, v) in &up_headers {
+        let kl = k.to_ascii_lowercase();
+        if is_hop_by_hop_header(&kl) {
+            continue;
+        }
+        // Strip conflicting Content-Length whenever Transfer-Encoding: chunked is active
+        if is_chunked && kl == "content-length" {
+            continue;
+        }
+        if matches!(
+            kl.as_str(),
+            "x-opl-routed-node" | "x-opl-capability" | "x-opl-lease-id"
+        ) {
+            continue;
+        }
+        let clean_v = v.replace(&['\r', '\n'][..], " ");
+        down_head.push_str(&format!("{k}: {clean_v}\r\n"));
+    }
+    if is_chunked {
+        down_head.push_str("Transfer-Encoding: chunked\r\n");
+    }
+    down_head.push_str("Connection: close\r\n");
+    down_head.push_str(&format!(
+        "X-Opl-Routed-Node: {}\r\n",
+        routed_node_label.replace(&['\r', '\n'][..], " ")
+    ));
+    down_head.push_str(&format!(
+        "X-Opl-Capability: {}\r\n",
+        capability.replace(&['\r', '\n'][..], " ")
+    ));
+    if let Some(lid) = lease_id_opt {
+        down_head.push_str(&format!(
+            "X-Opl-Lease-Id: {}\r\n",
+            lid.replace(&['\r', '\n'][..], " ")
+        ));
+    }
+    down_head.push_str("\r\n");
+
+    if down_stream.write_all(down_head.as_bytes()).is_err() || down_stream.flush().is_err() {
+        return Ok(());
+    }
+
+    if method == "HEAD" || status_code == 204 || status_code == 304 {
+        return Ok(());
+    }
+
+    // Zero-buffer 8 KiB stack-buffered streaming copy + immediate flush
+    let mut buf = [0u8; 8192];
+    if is_chunked {
+        loop {
+            let mut sz_line = String::new();
+            let n = match up_reader.read_line(&mut sz_line) {
+                Ok(n) => n,
+                Err(_) => {
+                    let _ = down_stream.shutdown(Shutdown::Both);
+                    return Ok(());
+                }
+            };
+            if n == 0 {
+                // Upstream closed before `0\r\n\r\n` terminator: DO NOT fake terminator!
+                let _ = down_stream.shutdown(Shutdown::Both);
+                return Ok(());
+            }
+            let size_hex = sz_line.trim().split(';').next().unwrap_or("").trim();
+            let Ok(chunk_sz) = usize::from_str_radix(size_hex, 16) else {
+                let _ = down_stream.shutdown(Shutdown::Both);
+                return Ok(());
+            };
+            if chunk_sz == 0 {
+                // Verify trailer terminator line from upstream before writing `0\r\n\r\n`
+                let mut trailer_ok = false;
+                let mut trailers = String::new();
+                loop {
+                    let mut tr = String::new();
+                    match up_reader.read_line(&mut tr) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            if tr.trim().is_empty() {
+                                trailer_ok = true;
+                                break;
+                            }
+                            trailers.push_str(&tr);
+                        }
+                    }
+                }
+                if trailer_ok {
+                    let end_frame = format!("0\r\n{trailers}\r\n");
+                    let _ = down_stream.write_all(end_frame.as_bytes());
+                    let _ = down_stream.flush();
+                } else {
+                    let _ = down_stream.shutdown(Shutdown::Both);
+                }
+                return Ok(());
+            }
+
+            let hdr = format!("{chunk_sz:x}\r\n");
+            if down_stream.write_all(hdr.as_bytes()).is_err() {
+                return Ok(());
+            }
+            let mut rem = chunk_sz;
+            while rem > 0 {
+                let to_read = rem.min(buf.len());
+                let rn = match up_reader.read(&mut buf[..to_read]) {
+                    Ok(rn) => rn,
+                    Err(_) => {
+                        let _ = down_stream.shutdown(Shutdown::Both);
+                        return Ok(());
+                    }
+                };
+                if rn == 0 {
+                    // Upstream truncated mid-chunk: close downstream without `0\r\n\r\n`
+                    let _ = down_stream.shutdown(Shutdown::Both);
+                    return Ok(());
+                }
+                if down_stream.write_all(&buf[..rn]).is_err() || down_stream.flush().is_err() {
+                    return Ok(());
+                }
+                rem -= rn;
+            }
+            let mut crlf_line = String::new();
+            match up_reader.read_line(&mut crlf_line) {
+                Ok(0) | Err(_) => {
+                    let _ = down_stream.shutdown(Shutdown::Both);
+                    return Ok(());
+                }
+                Ok(_) => {
+                    if down_stream.write_all(b"\r\n").is_err() || down_stream.flush().is_err() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    } else if let Some(mut rem) = content_length {
+        while rem > 0 {
+            let to_read = (rem as usize).min(buf.len());
+            let rn = match up_reader.read(&mut buf[..to_read]) {
+                Ok(rn) => rn,
+                Err(_) => break,
+            };
+            if rn == 0 {
+                break;
+            }
+            if down_stream.write_all(&buf[..rn]).is_err() || down_stream.flush().is_err() {
+                return Ok(());
+            }
+            rem -= rn as u64;
+        }
+    } else {
+        loop {
+            let rn = match up_reader.read(&mut buf) {
+                Ok(rn) => rn,
+                Err(_) => break,
+            };
+            if rn == 0 {
+                break;
+            }
+            if down_stream.write_all(&buf[..rn]).is_err() || down_stream.flush().is_err() {
+                return Ok(());
             }
         }
     }
 
-    let resp_body = if is_chunked {
-        read_chunked_body(&mut reader, 256 * 1024 * 1024)?
-    } else if let Some(cl) = content_length {
-        let mut buf = vec![0u8; cl];
-        if cl > 0 {
-            reader
-                .read_exact(&mut buf)
-                .map_err(|e| format!("upstream_read_body_failed:{e}"))?;
+    Ok(())
+}
+
+fn handle_capability_proxy(
+    stream: &mut TcpStream,
+    gw: &Arc<GatewayState>,
+    req: &HttpRequest,
+    capability: &str,
+    upstream_path_and_query: &str,
+) {
+    let cap_clean = capability.trim();
+    if cap_clean.is_empty() {
+        write_json_response(
+            stream,
+            400,
+            &json!({"ok": false, "error_code": "missing_capability", "message": "capability is required"}),
+        );
+        return;
+    }
+
+    let local_port = req
+        .headers
+        .get("x-opl-local-port")
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0);
+    let lease_hdr = req
+        .headers
+        .get("x-opl-lease-id")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let node_hdr = req
+        .headers
+        .get("x-opl-node")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut _hb_guard: Option<GatewayHeartbeatGuard> = None;
+    let (endpoint, routed_node_label, service_id, lease_id_out) = if let Some(lid) = lease_hdr {
+        let Some(nid) = node_hdr else {
+            write_json_response(
+                stream,
+                409,
+                &json!({
+                    "ok": false,
+                    "error_code": "invalid_bound_lease",
+                    "message": "X-Opl-Node is required alongside X-Opl-Lease-Id",
+                }),
+            );
+            return;
+        };
+        match gpu_arbiter::validate_bound_lease_for_gateway(gw, cap_clean, &lid, &nid, local_port) {
+            Ok((ep, label, sid)) => (ep, label, sid, Some(lid)),
+            Err((code, err_body)) => {
+                write_json_response(stream, code, &err_body);
+                return;
+            }
         }
-        buf
     } else {
-        let mut buf = Vec::new();
-        reader
-            .read_to_end(&mut buf)
-            .map_err(|e| format!("upstream_read_eof_failed:{e}"))?;
-        buf
+        let req_node = node_hdr.as_deref().unwrap_or("auto");
+        let backend = req
+            .headers
+            .get("x-opl-backend")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let model = req
+            .headers
+            .get("x-opl-model")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let cohort = req
+            .headers
+            .get("x-opl-cohort")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let default_track = if cap_clean.starts_with("tts.") { "batch" } else { "realtime" };
+        let track = req
+            .headers
+            .get("x-opl-track")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| s == "realtime" || s == "batch")
+            .unwrap_or_else(|| default_track.to_string());
+        let default_prio = if track == "realtime" {
+            850
+        } else if cap_clean.starts_with("tts.") {
+            400
+        } else {
+            800
+        };
+        let priority = req
+            .headers
+            .get("x-opl-priority")
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .unwrap_or(default_prio);
+        let wait_sec = req
+            .headers
+            .get("x-opl-wait-timeout")
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(45)
+            .clamp(1, 180);
+        let allow_wake = parse_bool_header(&req.headers, "x-opl-allow-wake", false);
+        let allow_mps_fallback = parse_bool_header(&req.headers, "x-opl-allow-mps-fallback", false);
+        let force_occupied = parse_bool_header(&req.headers, "x-opl-force-occupied", false);
+
+        if cap_clean.starts_with("render.") {
+            match gpu_arbiter::route_capability_from_state(
+                gw,
+                &json!({
+                    "capability": cap_clean,
+                    "node": req_node,
+                    "require_coretext": cap_clean == "render.coretext",
+                }),
+            ) {
+                Ok((200, doc)) => {
+                    let first = doc
+                        .get("endpoints")
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| a.first());
+                    let Some(ep_obj) = first else {
+                        write_json_response(
+                            stream,
+                            503,
+                            &json!({"ok": false, "error_code": "no_render_capacity"}),
+                        );
+                        return;
+                    };
+                    let ep = ep_obj.get("endpoint").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let label = ep_obj
+                        .get("logical_node_id")
+                        .or_else(|| ep_obj.get("node_id"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("render")
+                        .to_string();
+                    (ep, label, "render".to_string(), None)
+                }
+                Ok((st, doc)) => {
+                    write_json_response(stream, st, &doc);
+                    return;
+                }
+                Err(DispatchOutcome::FleetErr(msg)) => {
+                    write_json_response(stream, 400, &json!({"ok": false, "error": msg}));
+                    return;
+                }
+                Err(DispatchOutcome::Fallback) => {
+                    write_json_response(stream, 503, &json!({"ok": false, "error": "route_unavailable"}));
+                    return;
+                }
+            }
+        } else {
+            let ttl_seconds: i64 = 300;
+            let acq_res = gpu_arbiter::acquire_for_gateway_v3(
+                gw,
+                cap_clean,
+                req_node,
+                "wait",
+                wait_sec,
+                priority,
+                ttl_seconds,
+                None,
+                None,
+                true,
+                allow_wake,
+                force_occupied,
+                local_port,
+                model.as_deref(),
+                backend.as_deref(),
+                &track,
+                cohort.as_deref(),
+            );
+            let final_payload = match acq_res {
+                Ok(p) if p.code == 0 => p,
+                Ok(p) if allow_mps_fallback && req_node != "local" => {
+                    match gpu_arbiter::acquire_for_gateway_v3(
+                        gw,
+                        cap_clean,
+                        "local",
+                        "failover",
+                        5,
+                        priority,
+                        ttl_seconds,
+                        None,
+                        None,
+                        true,
+                        false,
+                        false,
+                        local_port,
+                        model.as_deref(),
+                        backend.as_deref(),
+                        &track,
+                        cohort.as_deref(),
+                    ) {
+                        Ok(lp) if lp.code == 0 => lp,
+                        _ => p,
+                    }
+                }
+                Ok(p) => p,
+                Err(DispatchOutcome::FleetErr(msg)) => {
+                    write_json_response(stream, 503, &json!({"ok": false, "error": msg}));
+                    return;
+                }
+                Err(DispatchOutcome::Fallback) => {
+                    write_json_response(stream, 503, &json!({"ok": false, "error": "no_capacity"}));
+                    return;
+                }
+            };
+
+            if final_payload.code != 0 {
+                let st = final_payload
+                    .body
+                    .get("code")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(503) as u16;
+                write_json_response(stream, st.max(400), &final_payload.body);
+                return;
+            }
+            let ep = final_payload
+                .body
+                .get("endpoint")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let label = final_payload
+                .body
+                .get("logical_node_id")
+                .or_else(|| final_payload.body.get("node_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown")
+                .to_string();
+            let sid = final_payload
+                .body
+                .get("service_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("comfy")
+                .to_string();
+            _hb_guard = GatewayHeartbeatGuard::from_acquire_body(
+                Arc::clone(gw),
+                &final_payload.body,
+                ttl_seconds,
+            );
+            let lid_out = _hb_guard.as_ref().and_then(|g| g.lease_id());
+            (ep, label, sid, lid_out)
+        }
     };
 
-    Ok(UpstreamResponse {
-        status,
-        content_type,
-        receipt_hdr,
-        body: resp_body,
-    })
+    let caller_bearer = extract_caller_bearer(&req.headers);
+    let bearer = caller_bearer.or_else(|| {
+        gpu_arbiter::resolve_service_bearer_token(&gw.ctx.home, &gw.ctx.fleet_root, &service_id, cap_clean)
+    });
+
+    if let Err(err) = proxy_streaming_request(
+        stream,
+        &endpoint,
+        &req.method,
+        upstream_path_and_query,
+        &req.raw_headers,
+        &req.body,
+        bearer.as_deref(),
+        &routed_node_label,
+        cap_clean,
+        lease_id_out.as_deref(),
+    ) {
+        write_json_response(
+            stream,
+            502,
+            &json!({
+                "ok": false,
+                "error_code": "upstream_proxy_failed",
+                "error": err,
+                "routed_node": routed_node_label,
+                "capability": cap_clean,
+            }),
+        );
+    }
 }
 
 fn handle_connection(
     mut stream: TcpStream,
-    ctx: &RuntimeContext,
-    has_custom_state_root: bool,
+    gw: &Arc<GatewayState>,
     listen_addr: &str,
     active_requests: &AtomicUsize,
 ) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(300)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(stream_io_timeout_ms())));
 
     let req = match read_http_request(&mut stream) {
         Ok(r) => r,
@@ -491,160 +1083,288 @@ fn handle_connection(
         }
     };
 
-    match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/healthz") => {
-            let shared_cnt = gpu_arbiter::count_active_shared_tts_leases(ctx);
+    if req.method == "GET" && req.path == "/healthz" {
+        let (probe_cycle, shared_cnt, pin_cnt) = gw.active_stats();
+        write_json_response(
+            &mut stream,
+            200,
+            &json!({
+                "ok": true,
+                "engine": "opl-fleet-gateway",
+                "version": GATEWAY_VERSION,
+                "listen": listen_addr,
+                "probe_cycle": probe_cycle,
+                "active_requests": active_requests.load(Ordering::Relaxed),
+                "active_shared_tts_leases": shared_cnt,
+                "active_local_pins": pin_cnt,
+            }),
+        );
+        return;
+    }
+
+    if req.method == "GET" && req.path == "/v1/status" {
+        match gpu_arbiter::build_gateway_status_from_state(gw) {
+            Ok(doc) => write_json_response(&mut stream, 200, &doc),
+            Err(DispatchOutcome::FleetErr(msg)) => {
+                write_json_response(&mut stream, 500, &json!({"ok": false, "error": msg}));
+            }
+            Err(DispatchOutcome::Fallback) => {
+                write_json_response(&mut stream, 503, &json!({"ok": false, "error": "status_unavailable"}));
+            }
+        }
+        return;
+    }
+
+    if req.method == "POST" && req.path == "/v1/route" {
+        let body_json: Value = match serde_json::from_slice(&req.body) {
+            Ok(v) => v,
+            Err(e) => {
+                write_json_response(
+                    &mut stream,
+                    400,
+                    &json!({"ok": false, "error": format!("invalid_json:{e}")}),
+                );
+                return;
+            }
+        };
+        match gpu_arbiter::route_capability_from_state(gw, &body_json) {
+            Ok((st, doc)) => write_json_response(&mut stream, st, &doc),
+            Err(DispatchOutcome::FleetErr(msg)) => {
+                write_json_response(&mut stream, 400, &json!({"ok": false, "error": msg}));
+            }
+            Err(DispatchOutcome::Fallback) => {
+                write_json_response(&mut stream, 503, &json!({"ok": false, "error": "route_unavailable"}));
+            }
+        }
+        return;
+    }
+
+    if req.method == "POST"
+        && matches!(
+            req.path.as_str(),
+            "/v1/leases/acquire" | "/v1/leases/heartbeat" | "/v1/leases/release"
+        )
+    {
+        let body_json: Value = match serde_json::from_slice(&req.body) {
+            Ok(v) => v,
+            Err(e) => {
+                write_json_response(
+                    &mut stream,
+                    400,
+                    &json!({"ok": false, "error_code": "invalid_json", "message": format!("invalid_json:{e}")}),
+                );
+                return;
+            }
+        };
+        let res = match req.path.as_str() {
+            "/v1/leases/acquire" => gpu_arbiter::gateway_acquire_lease(gw, &body_json),
+            "/v1/leases/heartbeat" => gpu_arbiter::gateway_heartbeat_lease(gw, &body_json),
+            _ => gpu_arbiter::gateway_release_lease(gw, &body_json),
+        };
+        match res {
+            Ok((st, doc)) => write_json_response(&mut stream, st, &doc),
+            Err(DispatchOutcome::FleetErr(msg)) => {
+                write_json_response(&mut stream, 400, &json!({"ok": false, "error_code": "invalid_request", "message": msg}));
+            }
+            Err(DispatchOutcome::Fallback) => {
+                write_json_response(&mut stream, 503, &json!({"ok": false, "error_code": "lease_unavailable"}));
+            }
+        }
+        return;
+    }
+
+    if req.method == "POST"
+        && matches!(
+            req.path.as_str(),
+            "/v1/tts/synthesize-shard" | "/synthesize-shard"
+        )
+    {
+        let (capability, backend, track, cohort, priority, allow_mps_fallback, wait_sec) =
+            infer_tts_routing_intent(&req.headers, &req.body);
+        let fwd_path = if req.query.is_empty() {
+            "/synthesize-shard".to_string()
+        } else {
+            format!("/synthesize-shard?{}", req.query)
+        };
+        let req_node = req
+            .headers
+            .get("x-opl-node")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("auto");
+        let ttl_seconds: i64 = 360;
+        let acq_res = gpu_arbiter::acquire_for_gateway_v3(
+            gw,
+            &capability,
+            req_node,
+            "wait",
+            wait_sec,
+            priority,
+            ttl_seconds,
+            None,
+            None,
+            true,
+            false,
+            false,
+            None,
+            None,
+            backend.as_deref(),
+            &track,
+            cohort.as_deref(),
+        );
+
+        let mut _hb_guard: Option<GatewayHeartbeatGuard> = None;
+        let (endpoint, routed_node_label, lease_id_out) = match acq_res {
+            Ok(payload) if payload.code == 0 => {
+                let ep = payload
+                    .body
+                    .get("endpoint")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let label = payload
+                    .body
+                    .get("logical_node_id")
+                    .or_else(|| payload.body.get("node_id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown")
+                    .to_string();
+                _hb_guard = GatewayHeartbeatGuard::from_acquire_body(
+                    Arc::clone(gw),
+                    &payload.body,
+                    ttl_seconds,
+                );
+                let lid = _hb_guard.as_ref().and_then(|g| g.lease_id());
+                (ep, label, lid)
+            }
+            Ok(payload) => {
+                if allow_mps_fallback {
+                    (
+                        gpu_arbiter::resolve_local_mps_tts_url(),
+                        "local-mps".to_string(),
+                        None,
+                    )
+                } else {
+                    let st = payload.body.get("code").and_then(|v| v.as_u64()).unwrap_or(503) as u16;
+                    write_json_response(&mut stream, st.max(400), &payload.body);
+                    return;
+                }
+            }
+            Err(DispatchOutcome::FleetErr(msg)) => {
+                if allow_mps_fallback {
+                    (
+                        gpu_arbiter::resolve_local_mps_tts_url(),
+                        "local-mps".to_string(),
+                        None,
+                    )
+                } else {
+                    write_json_response(&mut stream, 503, &json!({"ok": false, "error": msg}));
+                    return;
+                }
+            }
+            Err(DispatchOutcome::Fallback) => {
+                if allow_mps_fallback {
+                    (
+                        gpu_arbiter::resolve_local_mps_tts_url(),
+                        "local-mps".to_string(),
+                        None,
+                    )
+                } else {
+                    write_json_response(
+                        &mut stream,
+                        503,
+                        &json!({"ok": false, "error": "no_tts_capacity"}),
+                    );
+                    return;
+                }
+            }
+        };
+
+        let caller_auth = extract_caller_bearer(&req.headers);
+        let bearer = caller_auth.or_else(|| {
+            gpu_arbiter::resolve_service_bearer_token(&gw.ctx.home, &gw.ctx.fleet_root, "tts", &capability)
+        });
+        if let Err(e) = proxy_streaming_request(
+            &mut stream,
+            &endpoint,
+            "POST",
+            &fwd_path,
+            &req.raw_headers,
+            &req.body,
+            bearer.as_deref(),
+            &routed_node_label,
+            &capability,
+            lease_id_out.as_deref(),
+        ) {
             write_json_response(
                 &mut stream,
-                200,
+                502,
                 &json!({
-                    "ok": true,
-                    "engine": "opl-fleet-gateway",
-                    "version": GATEWAY_VERSION,
-                    "listen": listen_addr,
-                    "active_requests": active_requests.load(Ordering::Relaxed),
-                    "active_shared_tts_leases": shared_cnt,
+                    "ok": false,
+                    "error": e,
+                    "routed_node": routed_node_label,
                 }),
             );
         }
-        ("GET", "/v1/status") => match gpu_arbiter::build_gateway_status_payload(ctx, has_custom_state_root) {
-            Ok(doc) => write_json_response(&mut stream, 200, &doc),
-            Err(DispatchOutcome::FleetErr(msg)) => {
-                write_json_response(&mut stream, 500, &json!({"ok": false, "error": msg}))
-            }
-            Err(DispatchOutcome::Fallback) => {
-                write_json_response(&mut stream, 503, &json!({"ok": false, "error": "status_unavailable"}))
-            }
-        },
-        ("POST", "/v1/route") => {
-            let body_json: Value = match serde_json::from_slice(&req.body) {
-                Ok(v) => v,
-                Err(e) => {
-                    write_json_response(&mut stream, 400, &json!({"ok": false, "error": format!("invalid_json:{e}")}));
-                    return;
-                }
-            };
-            match gpu_arbiter::route_capability_payload(ctx, has_custom_state_root, &body_json) {
-                Ok(doc) => {
-                    let st = if doc.get("ok").and_then(|v| v.as_bool()) == Some(true) {
-                        200
-                    } else {
-                        503
-                    };
-                    write_json_response(&mut stream, st, &doc);
-                }
-                Err(DispatchOutcome::FleetErr(msg)) => {
-                    write_json_response(&mut stream, 400, &json!({"ok": false, "error": msg}))
-                }
-                Err(DispatchOutcome::Fallback) => {
-                    write_json_response(&mut stream, 503, &json!({"ok": false, "error": "route_unavailable"}))
-                }
-            }
-        }
-        ("POST", "/v1/tts/synthesize-shard") | ("POST", "/synthesize-shard") => {
-            let (capability, backend, track, cohort, priority, allow_mps_fallback, wait_sec) =
-                infer_tts_routing_intent(&req.headers, &req.body);
-            let fwd_path = if req.query.is_empty() {
-                "/synthesize-shard".to_string()
-            } else {
-                format!("/synthesize-shard?{}", req.query)
-            };
+        return;
+    }
 
-            let acq_res = gpu_arbiter::acquire_for_gateway(
-                ctx,
-                has_custom_state_root,
-                &capability,
-                backend.as_deref(),
-                &track,
-                cohort.as_deref(),
-                priority,
-                wait_sec,
-            );
+    if req.method == "POST"
+        && matches!(
+            req.path.as_str(),
+            "/v1/chat/completions" | "/chat/completions"
+        )
+    {
+        let body_json: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+        let capability = req
+            .headers
+            .get("x-opl-capability")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                body_json
+                    .get("capability")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| "llm.rp_local".to_string());
+        let fwd_path = if req.query.is_empty() {
+            "/v1/chat/completions".to_string()
+        } else {
+            format!("/v1/chat/completions?{}", req.query)
+        };
+        handle_capability_proxy(&mut stream, gw, &req, &capability, &fwd_path);
+        return;
+    }
 
-            let (endpoint, routed_node_label, _guard) = match acq_res {
-                Ok(payload) if payload.code == 0 => {
-                    let ep = payload
-                        .body
-                        .get("endpoint")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let label = payload
-                        .body
-                        .get("logical_node_id")
-                        .or_else(|| payload.body.get("node_id"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("unknown")
-                        .to_string();
-                    let guard = LeaseGuard::from_acquire_body(ctx, has_custom_state_root, &payload.body);
-                    (ep, label, guard)
-                }
-                Ok(payload) => {
-                    if allow_mps_fallback {
-                        (gpu_arbiter::resolve_local_mps_tts_url(), "ws-m5-mps".to_string(), None)
-                    } else {
-                        let st = payload.body.get("code").and_then(|v| v.as_u64()).unwrap_or(503) as u16;
-                        write_json_response(&mut stream, st.max(400), &payload.body);
-                        return;
-                    }
-                }
-                Err(DispatchOutcome::FleetErr(msg)) => {
-                    if allow_mps_fallback {
-                        (gpu_arbiter::resolve_local_mps_tts_url(), "ws-m5-mps".to_string(), None)
-                    } else {
-                        write_json_response(&mut stream, 503, &json!({"ok": false, "error": msg}));
-                        return;
-                    }
-                }
-                Err(DispatchOutcome::Fallback) => {
-                    if allow_mps_fallback {
-                        (gpu_arbiter::resolve_local_mps_tts_url(), "ws-m5-mps".to_string(), None)
-                    } else {
-                        write_json_response(&mut stream, 503, &json!({"ok": false, "error": "no_tts_capacity"}));
-                        return;
-                    }
-                }
-            };
-
-            let caller_auth = req
-                .headers
-                .get("authorization")
-                .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            let bearer = caller_auth.or_else(|| gpu_arbiter::resolve_tts_bearer_token_for_gateway(&ctx.home));
-            let accept_hdr = req.headers.get("accept").map(|s| s.as_str());
-
-            match forward_raw_post(&endpoint, &fwd_path, &req.body, bearer.as_deref(), accept_hdr) {
-                Ok(up) => {
-                    let mut out_hdrs: Vec<(&str, &str)> = vec![("X-Opl-Routed-Node", routed_node_label.as_str())];
-                    if let Some(ref rcpt) = up.receipt_hdr {
-                        out_hdrs.push(("X-Opl-Tts-Receipt", rcpt.as_str()));
-                    }
-                    write_http_response(&mut stream, up.status, &up.content_type, &out_hdrs, &up.body);
-                }
-                Err(e) => {
-                    write_json_response(
-                        &mut stream,
-                        502,
-                        &json!({
-                            "ok": false,
-                            "error": e,
-                            "routed_node": routed_node_label,
-                            "target_endpoint": endpoint,
-                        }),
-                    );
-                }
-            }
-        }
-        _ => {
+    if let Some(rest) = req.path.strip_prefix("/v1/cap/") {
+        let (cap_raw, tail) = match rest.split_once('/') {
+            Some((c, t)) => (c, if t.is_empty() { "/".to_string() } else { format!("/{t}") }),
+            None => (rest, "/".to_string()),
+        };
+        if cap_raw.trim().is_empty() {
             write_json_response(
                 &mut stream,
-                404,
-                &json!({"ok": false, "error": "not_found", "path": req.target}),
+                400,
+                &json!({"ok": false, "error_code": "missing_capability"}),
             );
+            return;
         }
+        let fwd_path = if req.query.is_empty() {
+            tail
+        } else {
+            format!("{tail}?{}", req.query)
+        };
+        handle_capability_proxy(&mut stream, gw, &req, cap_raw, &fwd_path);
+        return;
     }
+
+    write_json_response(
+        &mut stream,
+        404,
+        &json!({"ok": false, "error": "not_found", "path": req.target}),
+    );
 }
 
 pub fn run_gateway_server(
@@ -658,33 +1378,40 @@ pub fn run_gateway_server(
     } else {
         listen.trim()
     };
-    let eff_max = max_threads.clamp(4, 256).max(if max_threads == 0 { DEFAULT_MAX_THREADS } else { 4 });
+    let eff_max = max_threads
+        .clamp(4, 256)
+        .max(if max_threads == 0 { DEFAULT_MAX_THREADS } else { 4 });
     let listener = TcpListener::bind(eff_listen)
         .map_err(|e| DispatchOutcome::FleetErr(format!("gateway_bind_failed:{eff_listen}:{e}")))?;
     let actual_addr = listener
         .local_addr()
         .map(|a| a.to_string())
         .unwrap_or_else(|_| eff_listen.to_string());
-    eprintln!("[opl-fleet-gateway {GATEWAY_VERSION}] listening on {actual_addr} (max_threads={eff_max})");
-    let stop = Arc::new(AtomicBool::new(false));
-    serve_listener(listener, ctx.clone(), has_custom_state_root, actual_addr, eff_max, stop);
+    let gw = GatewayState::new(ctx.clone(), has_custom_state_root, actual_addr.clone())?;
+    let probe_handle = gpu_arbiter::start_probe_thread(&gw);
+    gw.wait_initial_probe(Duration::from_millis(300));
+    eprintln!(
+        "[opl-fleet-gateway {GATEWAY_VERSION}] listening on {actual_addr} (max_threads={eff_max})"
+    );
+    serve_listener(listener, Arc::clone(&gw), actual_addr, eff_max);
+    gw.stop.store(true, Ordering::Relaxed);
+    gw.wake_probe_loop();
+    let _ = probe_handle.join();
     Ok(())
 }
 
 pub(crate) fn serve_listener(
     listener: TcpListener,
-    ctx: RuntimeContext,
-    has_custom_state_root: bool,
+    gw: Arc<GatewayState>,
     actual_addr: String,
     max_threads: usize,
-    stop: Arc<AtomicBool>,
 ) {
     let inflight_state = Arc::new((Mutex::new(0usize), Condvar::new()));
     let active_requests = Arc::new(AtomicUsize::new(0));
     let _ = listener.set_nonblocking(false);
 
     for incoming in listener.incoming() {
-        if stop.load(Ordering::Relaxed) {
+        if gw.stop.load(Ordering::Relaxed) {
             break;
         }
         let mut stream = match incoming {
@@ -711,13 +1438,13 @@ pub(crate) fn serve_listener(
                 state: Arc::clone(&inflight_state),
             }
         };
-        let ctx_c = ctx.clone();
+        let gw_c = Arc::clone(&gw);
         let addr_c = actual_addr.clone();
         let act_c = Arc::clone(&active_requests);
         thread::spawn(move || {
             let _permit = permit;
             act_c.fetch_add(1, Ordering::Relaxed);
-            handle_connection(stream, &ctx_c, has_custom_state_root, &addr_c, &act_c);
+            handle_connection(stream, &gw_c, &addr_c, &act_c);
             act_c.fetch_sub(1, Ordering::Relaxed);
         });
     }
@@ -743,7 +1470,8 @@ mod tests {
         h.insert("x-opl-track".to_string(), "realtime".to_string());
         h.insert("x-opl-backend".to_string(), "breeze_tts_2".to_string());
         h.insert("x-opl-allow-mps-fallback".to_string(), "1".to_string());
-        let (cap2, be2, tr2, _, prio2, mps2, _) = infer_tts_routing_intent(&h, br#"{"language":"zh"}"#);
+        let (cap2, be2, tr2, _, prio2, mps2, _) =
+            infer_tts_routing_intent(&h, br#"{"language":"zh"}"#);
         assert_eq!(cap2, "tts.zh");
         assert_eq!(be2.as_deref(), Some("breeze_tts_2"));
         assert_eq!(tr2, "realtime");
@@ -752,37 +1480,123 @@ mod tests {
     }
 
     #[test]
-    fn forward_raw_post_preserves_tar_and_receipt_header() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let seen_auth = Arc::new(Mutex::new(String::new()));
-        let seen_auth_c = Arc::clone(&seen_auth);
-        let srv = thread::spawn(move || {
-            let (mut s, _) = listener.accept().unwrap();
+    fn proxy_streaming_chunked_sse_and_truncated_chunked_abort() {
+        // 1. Clean SSE chunked streaming strips Content-Length and forwards 0\r\n\r\n
+        let up_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let up_port = up_listener.local_addr().unwrap().port();
+        let up_srv = thread::spawn(move || {
+            let (mut s, _) = up_listener.accept().unwrap();
             let req = read_http_request(&mut s).unwrap();
-            *seen_auth_c.lock().unwrap() = req.headers.get("authorization").cloned().unwrap_or_default();
-            let tar_bytes = b"MOCKTAR\x00\x01\x02";
-            write_http_response(
-                &mut s,
-                200,
-                "application/x-tar",
-                &[("X-Opl-Tts-Receipt", "{\"ok\":true}")],
-                tar_bytes,
-            );
+            assert_eq!(req.headers.get("authorization").map(|v| v.as_str()), Some("Bearer test-tok"));
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 999\r\nTransfer-Encoding: chunked\r\n\r\n";
+            s.write_all(head.as_bytes()).unwrap();
+            let c1 = b"data: hello\n\n";
+            s.write_all(format!("{:x}\r\n", c1.len()).as_bytes()).unwrap();
+            s.write_all(c1).unwrap();
+            s.write_all(b"\r\n").unwrap();
+            s.flush().unwrap();
+            let c2 = b"data: [DONE]\n\n";
+            s.write_all(format!("{:x}\r\n", c2.len()).as_bytes()).unwrap();
+            s.write_all(c2).unwrap();
+            s.write_all(b"\r\n0\r\n\r\n").unwrap();
+            s.flush().unwrap();
         });
-        let up = forward_raw_post(
-            &format!("http://127.0.0.1:{port}"),
-            "/synthesize-shard?format=tar",
-            br#"{"beats":[]}"#,
-            Some("secret-tok"),
-            Some("application/x-tar"),
+
+        let down_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let down_port = down_listener.local_addr().unwrap().port();
+        let client_thr = thread::spawn(move || {
+            let mut cs = TcpStream::connect(format!("127.0.0.1:{down_port}")).unwrap();
+            let mut raw = Vec::new();
+            cs.read_to_end(&mut raw).unwrap();
+            String::from_utf8_lossy(&raw).to_string()
+        });
+        let (mut down_srv_stream, _) = down_listener.accept().unwrap();
+        proxy_streaming_request(
+            &mut down_srv_stream,
+            &format!("http://127.0.0.1:{up_port}"),
+            "POST",
+            "/v1/chat/completions",
+            &[("Content-Type".to_string(), "application/json".to_string())],
+            br#"{"stream":true}"#,
+            Some("test-tok"),
+            "gpu-a",
+            "llm.rp_local",
+            Some("lease-123"),
         )
         .unwrap();
-        srv.join().unwrap();
-        assert_eq!(up.status, 200);
-        assert_eq!(up.content_type, "application/x-tar");
-        assert_eq!(up.receipt_hdr.as_deref(), Some("{\"ok\":true}"));
-        assert_eq!(up.body, b"MOCKTAR\x00\x01\x02");
-        assert_eq!(*seen_auth.lock().unwrap(), "Bearer secret-tok");
+        drop(down_srv_stream);
+        up_srv.join().unwrap();
+        let resp_str = client_thr.join().unwrap();
+        assert!(!resp_str.to_ascii_lowercase().contains("content-length:"));
+        assert!(resp_str.to_ascii_lowercase().contains("transfer-encoding: chunked"));
+        assert!(resp_str.contains("X-Opl-Routed-Node: gpu-a"));
+        assert!(resp_str.contains("X-Opl-Capability: llm.rp_local"));
+        assert!(resp_str.contains("X-Opl-Lease-Id: lease-123"));
+        assert!(resp_str.contains("data: hello\n\n"));
+        assert!(resp_str.ends_with("0\r\n\r\n"));
+
+        // 2. Truncated upstream chunked stream MUST NOT fake `0\r\n\r\n`!
+        let trunc_up = TcpListener::bind("127.0.0.1:0").unwrap();
+        let trunc_port = trunc_up.local_addr().unwrap().port();
+        let trunc_srv = thread::spawn(move || {
+            let (mut s, _) = trunc_up.accept().unwrap();
+            let _ = read_http_request(&mut s).unwrap();
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+            s.write_all(head.as_bytes()).unwrap();
+            let c1 = b"data: partial\n\n";
+            s.write_all(format!("{:x}\r\n", c1.len()).as_bytes()).unwrap();
+            s.write_all(c1).unwrap();
+            s.write_all(b"\r\n").unwrap();
+            // Drop immediately without sending `0\r\n\r\n`
+        });
+
+        let down2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let down2_port = down2.local_addr().unwrap().port();
+        let client2 = thread::spawn(move || {
+            let mut cs = TcpStream::connect(format!("127.0.0.1:{down2_port}")).unwrap();
+            let mut raw = Vec::new();
+            let _ = cs.read_to_end(&mut raw);
+            String::from_utf8_lossy(&raw).to_string()
+        });
+        let (mut down2_srv, _) = down2.accept().unwrap();
+        proxy_streaming_request(
+            &mut down2_srv,
+            &format!("http://127.0.0.1:{trunc_port}"),
+            "POST",
+            "/v1/chat/completions",
+            &[],
+            b"{}",
+            None,
+            "gpu-a",
+            "llm.rp_local",
+            None,
+        )
+        .unwrap();
+        drop(down2_srv);
+        trunc_srv.join().unwrap();
+        let trunc_resp = client2.join().unwrap();
+        assert!(trunc_resp.contains("data: partial"));
+        assert!(!trunc_resp.contains("0\r\n\r\n"), "gateway must NOT fake 0\\r\\n\\r\\n on truncated upstream");
+    }
+
+    #[test]
+    fn expect_100_continue_sends_interim_response_before_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cli = thread::spawn(move || {
+            let mut s = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+            s.write_all(b"POST /v1/cap/image.anime_nsfw/upload HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n").unwrap();
+            s.flush().unwrap();
+            let mut interim = [0u8; 64];
+            let n = s.read(&mut interim).unwrap();
+            let head_txt = String::from_utf8_lossy(&interim[..n]).to_string();
+            assert!(head_txt.starts_with("HTTP/1.1 100 Continue\r\n\r\n"));
+            s.write_all(b"hello").unwrap();
+            s.flush().unwrap();
+        });
+        let (mut srv_s, _) = listener.accept().unwrap();
+        let req = read_http_request(&mut srv_s).unwrap();
+        assert_eq!(req.body, b"hello");
+        cli.join().unwrap();
     }
 }

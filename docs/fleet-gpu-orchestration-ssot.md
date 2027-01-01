@@ -2,9 +2,9 @@
 
 Owner: `OPL Flow`
 Purpose: `fleet_gpu_vram_orchestration_ssot`
-Version: `v3.0`
+Version: `v3.1`
 State: `active_target_architecture_ssot`
-Machine boundary: 本文是跨仓库异构算力、GPU/VRAM 统一编排、弹性满速与跨服务自动避让、生产级稳定性加固与单栈收敛、**三层解耦架构（L1 算力底座 + L2 模型感知推理与媒体服务网关 + L3 零调度业务控制面与纯引擎）**、共享管线多槽租约与双轨波次调度、能力与模型版本治理、Rust 热路径性能架构，以及双形态桌面台（Tailscale 菜单栏 + OrbStack 原生主窗）与移动端全景透视的唯一权威设计文档（SSOT）。文中明确区分**已落地基线（Track A / Phase 1–5）**与**v3.0 实施目标（Phase 6 · L2 本机回环网关 `:18945` 与 L3 零调度收敛）**。
+Machine boundary: 本文是跨仓库异构算力、GPU/VRAM 统一编排、弹性满速与跨服务自动避让、生产级稳定性加固与单栈收敛、**三层解耦架构（L1 算力底座 + L2 模型感知推理与媒体服务网关 + L3 零调度业务控制面与纯引擎）**、共享管线多槽租约与双轨波次调度、能力与模型版本治理、Rust 热路径性能架构，以及双形态桌面台（Tailscale 菜单栏 + OrbStack 原生主窗）与移动端全景透视的唯一权威设计文档（SSOT）。文中明确区分**已落地基线（Track A / Phase 1–6）**与**v3.1 实施目标（Phase 7 · `:18945` 通用能力流式网关与全生态唯一入口收敛）**。
 
 ## 1. 定位、四层异构算力网格与强制红线
 
@@ -236,14 +236,20 @@ opl-fleet run --prefer gpu [--tier auto|lan|hpc|colab] [--min-vram-gb N] -- <com
 - **跨服务/跨后端严格互斥**：任何异类服务（`tts` vs `comfy` vs `rp-llm`）或同服务异构后端（`breeze_tts_2` vs `voxcpm_2`）严格互斥，遵守 `pinned_backends`（如主批处理卡钉扎 `breeze_tts_2`）与 Drain-before-Switch（在途不清零绝不切换权重）。
 - **Balance Zone 按卡去重**：`compute_demand_and_directives` 按 `(service_id, node_id)` 去重计数，同一卡上 6 条共享 TTS 租约只算占 **1 张卡**；遇 `comfy`/`rp-llm` 需求时准确产出 `target_max_cards: 1`、`yield_nodes` 优先退让 `batch_overflow_flex`，保留 `batch_primary`。
 
-### 2.5 本机回环 L2 推理与媒体网关契约（`opl-fleet-core gateway :18945`，v3.0）
+### 2.5 本机回环 L2 通用能力推理与媒体网关契约（`opl-fleet-core gateway :18945`，v3.1）
 
 - 启动：`opl-fleet-core gateway [--listen 127.0.0.1:18945] [--max-threads 64]`（纯 stdlib Rust，仅依赖 `libc` + `serde_json`，LaunchAgent 常驻 `KeepAlive=true`）。
+- **v3.1 后台巡检、离线退避与 `< 1 ms` 热路径内核**：
+  - 启动 `opl-fleet-probe` 后台线程每 `2s` 异步并发巡检全部 GPU/Render 节点与本机 Tier 0 双端口（`:28189` + `:8188` ComfyUI、`:18940` TTS、`:3003` Immich ML），网络探测严格在 `Arc<RwLock<ClusterState>>` 写锁外执行；初始阶段通过 `Condvar` 预热（`<= 300 ms`）+ 静态 `nodes.json` 骨架兜底，保证 `t=0` 热响应 `< 1 ms`。
+  - 离线/休眠节点采用指数退避 `min(15, 2 * 2^(failures - 1))` 秒（`2->4->8->15s`，支持 `OPL_GATEWAY_OFFLINE_BACKOFF_MAX_SEC` 覆写），并在 `allow_wake` WoL 唤醒时立即清零退避；Render 节点预检收紧为非阻塞 `450ms` connect / `600ms` I/O。
+  - `LeaseMirror` 通过 `<20µs stat()`（`mtime_ns + size`）感知 `leases.sqlite3` / `-wal` / `gpu_demand.json` 变化并受单调 `generation` 守卫保护；Tier 0 `local` 命中时在内存 `LocalPinMap` 签发 `local-...` 轻量钉扎令牌防止多步工作流漂移；网关绝不代填自身 PID 作为缺失的 `owner_pid`，且 `6+6` 并发突刺直接在 `ClusterState` + `leases.lock` 内零探针原子合批，杜绝分裂与 `503`。
 - **声明式端点**：
-  1. `GET /healthz`：`<2 ms` 返回网关版本、监听地址与活跃共享租约计数。
-  2. `GET /v1/status`：合并 `gpu_status_snapshot`（含 `balance_zone`、`desktop_occupied`）+ `render_nodes` + `cluster_capacity: {tts_slots, render_slots}`。
-  3. `POST /v1/tts/synthesize-shard[?...]`（别名 `/synthesize-shard[?...]`，与 `OplTtsClient` 零改动兼容）：读取声明式请求头（`X-Opl-Capability`、`X-Opl-Backend`、`X-Opl-Track: batch|realtime`、`X-Opl-Priority`、`X-Opl-Cohort`、`X-Opl-Allow-Mps-Fallback`）或自动从 JSON body 推断后端/语言；进程内向 `gpu_arbiter` 申请共享管线租约（默认有界 `wait 45s`，必要时驱逐空闲 `comfy` 或按策略回落 Tier 0 本机 MPS）；自动注入 `~/.config/opl/tts.token` Bearer 头直连选中节点 `:18940`；完整透传状态码/`Content-Type`/`X-Opl-Tts-Receipt`/二进制 `tar` 响应并附加 `X-Opl-Routed-Node`；RAII `Drop` 守卫保证任何结束路径立即释放租约（`unload_self=false` 保留服务端 180s 热权重）。
-  4. `POST /v1/route`（AIBrix 式 Data-Plane Bypass）：输入 `{"capability": "render.video"|"render.coretext"|"tts.zh"|..., "require_coretext": bool, "seed": "..."}`，返回排序后的健康端点与槽位评分；大体积视频流由客户端直传选中 `opl-renderd`，零二次拷贝。
+  1. `GET /healthz`：`< 1 ms` 返回网关版本（`3.1.0`）、监听地址、`probe_cycle`、活跃请求与共享/本地租约计数。
+  2. `GET /v1/status`：`< 1 ms` 零网络探针返回 `ClusterState` 全量 `gpu_nodes`（含 Tier 0 `local`）+ `render_nodes` + `balance_zone` + `waiting_demand` + `cluster_capacity`。
+  3. `POST /v1/route`（全能力 Data-Plane Picker）：输入 `{"capability": "<any_registered_cap>", "node": "auto|local|<id>", ...}`，`< 1 ms` 覆盖 `capabilities.json` 全部能力（含 `render.*`、`tts.*`、`image.*`、`llm.*`、`photo.restore` 及 Tier 0 `local` 回落），返回排序后的健康端点与评分。
+  4. `POST /v1/leases/{acquire,heartbeat,release}`：完整 HTTP 租约生命周期接口，支持 `wait`/`failover`/`reject`、`allow_wake`、`owner_pid`、`model`（含 `rp-llm` `start_hook` 按需冷启与 CAS 失败 `unload_hook` 回滚）以及 `local-...` 本地钉扎令牌 CAS 续期/注销。
+  5. `ANY /v1/cap/{capability}[/{*upstream_path}]` & `POST /v1/chat/completions`：通用零缓冲流式代理（8 KiB 栈缓冲逐帧 `flush()`、支持 `Expect: 100-continue`、剥离 chunked 冲突 `Content-Length`、严格校验 `0\r\n\r\n` 不伪造截断终止块、下游写超时 `>= 600_000 ms`），支持 `resolve_service_bearer_token` 自动注入（严禁日志打印 Token）、`X-Opl-Lease-Id` + `X-Opl-Node` 跨服务校验钉扎代理（`409 invalid_bound_lease`）与托管模式 `GatewayHeartbeatGuard` 后台心跳保活（支持 `>5 min` 长流任务）。
+  6. `POST /v1/tts/synthesize-shard[?...]`（别名 `/synthesize-shard[?...]`）：保持 v3.0 100% 向前兼容，复用 v3.1 流式与心跳内核。
 
 ---
 
@@ -270,7 +276,7 @@ opl-fleet run --prefer gpu [--tier auto|lan|hpc|colab] [--min-vram-gb N] -- <com
   4. **Tier 0 本机 MPS 纳入统一快照（v2.3）**：`opl-fleet-core gpu status` 增加对控制器本机 Apple Silicon 本地服务的只读探测（loopback `<= 45 ms` 探测 `:18940/healthz` Breeze TTS MPS、`:8188/queue` 本地 ComfyUI MPS、`:3003/ping` Immich ML CoreML），输出标明 `tier: "local"`、`gpu_api: "mps"`、`scheduling_eligible_cuda: false`（不误入 Tier 1 CUDA 选卡打分），让 CLI 与控制台共享同一事实源；
   5. **`<1 ms` 只读原子快照**：在 `~/.local/state/opl-fleet/gpu_status_snapshot.json`（与现有 `lease_snapshot.json` 并列，默认 TTL `3–5s`，可用 `--fresh` 穿透）原子落盘，供菜单栏与高频轮询零网络读取。
 - **❌ 不要用 Rust 重写冷路径/重 I/O 路径**：
-  `fleet_reconcile.py`、`fleet_model_cache.py`、`fleet_workload.py` 部署审计、Tier 2/3 Slurm/Colab 适配器、零依赖单文件共享客户端 `scripts/fleet/opl_fleet_client.py`（`<= 250` 行）以及 `run_history_archive/YYYY-MM.jsonl` 月度自动 gzip 压缩与保留期裁剪（默认保留近 3 个月，`OPL_FLEET_ARCHIVE_RETENTION_MONTHS` 可配）继续留在 Python。模型加载（3–10 s）、WoL/S4 唤醒（35–45 s）、局域网权重同步（30–60 s）与 Slurm/Colab 作业（分钟级）全属 I/O 主导，Rust 重写收益 `<0.5%`，却会让维护面翻倍。
+  `fleet_reconcile.py`、`fleet_model_cache.py`、`fleet_workload.py` 部署审计、Tier 2/3 Slurm/Colab 适配器、零依赖单文件共享客户端 `scripts/fleet/opl_fleet_client.py`（`<= 450` 行，支持 `OPL_FLEET_GATEWAY_URL` HTTP `:18945` 网关客户端与隔离单测 CLI 双栈）以及 `run_history_archive/YYYY-MM.jsonl` 月度自动 gzip 压缩与保留期裁剪（默认保留近 3 个月，`OPL_FLEET_ARCHIVE_RETENTION_MONTHS` 可配）继续留在 Python。模型加载（3–10 s）、WoL/S4 唤醒（35–45 s）、局域网权重同步（30–60 s）与 Slurm/Colab 作业（分钟级）全属 I/O 主导，Rust 重写收益 `<0.5%`，却会让维护面翻倍。
 
 ### 比换语言收益更大的 5 项数据面与调度优化
 
@@ -422,13 +428,22 @@ opl-fleet run --prefer gpu [--tier auto|lan|hpc|colab] [--min-vram-gb N] -- <com
 | **P6-3** | `opl-autocast` | `render_narration.py` 与 `renderd_cluster_client.py` 自带选机/读 `fleet.yaml`/轮询双卡逻辑 | `opl_tts_client.py` 支持 `OPL_FLEET_GATEWAY_URL` 与声明式头；网关可达时跳过 `fleet_cuda_pool`/`fleet_cuda_router` 直发 `:18945/v1/tts/synthesize-shard`；`renderd_cluster_client.py` 优先调 `POST /v1/route` 获取渲染端点 | 单测 + 脱敏校验通过；`fleet_cuda_pool.py < 500` LOC；单一入口 12 集双卡实测 `>= 1,400–1,685+ ep/h` |
 | **P6-4** | `opl-content-matrix` + `opl-ops-content-matrix` | 控制面与 `hub_sync.py` 仍维护第二套选机逻辑并改写 `OPL_RESOURCE_GRANT_JSON`；`matrix-reconciler` 未联动 `balance_zone` | `runtime_config.py` 注册 `fleet_gateway_url`；`matrix_reconciler.py` 联动 `balance_zone`（`target_max_cards==1` 缩容并发至单卡）并向 Worker 透传 `OPL_FLEET_GATEWAY_URL`/`OPL_TTS_TRACK`/`OPL_TTS_COHORT`；`remote_node_probe.py` 投影 `desktop_occupied`/`balance_zone`；`hub_sync.py` 网关模式下仅透传 `OPL_TTS_PREFERRED_BACKEND`；补齐 V4 SSOT §2.5 与 `ARCHITECTURE.md` §2.1 | 单一入口双卡压测、后端钉扎零颠簸、`/v1/route` 渲染路由与 `/healthz` 守恒全绿 |
 
+### Phase 7 · P0 · v3.1 通用网关与全生态唯一算力入口收敛（进行中）
+
+| 顺序 | 仓库 | 现状短板 / 直连残留 | 具体改造范围 | 验收标准 |
+| :--- | :--- | :--- | :--- | :--- |
+| **P7-1** | `opl-flow` | `/v1/status` & `/v1/route` 请求线程同步探测导致离线节点冷启动 3–6.5s 超时与并发突刺分裂；缺少通用流式代理与 HTTP 租约端点 | `native/opl-fleet-core` 落地 2s 后台巡检 + `ClusterState` + 15s 离线退避 + `<20µs` `LeaseMirror` + `LocalPinMap` + `ANY /v1/cap/{capability}/*` + `/v1/chat/completions` + `/v1/leases/{acquire,heartbeat,release}` + 全能力 `/v1/route` + `rp-llm` `start_hook`/回滚；`opl_fleet_client.py` 确立 `OPL_FLEET_GATEWAY_URL` 跨语言契约（`<= 450` 行） | `cargo test`、`cargo build --release`、`verify.sh core` 全绿；`/v1/status` & `/v1/route` `< 1 ms`；`6+6` 并发无分裂；零缓冲 SSE/chunked 透传通过 |
+| **P7-2** | `opl-photo-restore` | 调用 `opl-fleet-core` CLI 子进程且读取共享配置直连节点 | `agent_old_photo/fleet_backend.py` 全量收口至 `OPL_FLEET_GATEWAY_URL`（`:18945`）：`<1 ms` `/v1/route` 探活、`/v1/leases/*` 租约与心跳、`/v1/cap/{cap}/*` 代理编辑 | 单测、版本校验与烟雾代理全绿 |
+| **P7-3** | `opl-image-lab` | `fleet_gpu_lease.py` 调原生 CLI 且任务链直连远端节点 IP | `fleet_gpu_lease.py` & `image_tasks.py` 收口至 `:18945` 网关（全链路透传 `X-Opl-Lease-Id` + `X-Opl-Node`，续约 `409` 容错不丢成果），保留进程内 L1 `opl_idle_unload` | 构建、版本校验、`pytest` 全绿 |
+| **P7-4** | `opl-tavern-lab` | 保留 `:8081` SSH 隧道、私有 `routes.json` 候选发现与私有空闲卸载 | 彻底移除 `"tunnel"`、SSH 隧道、直连调度与私有空闲卸载；`lang-guard` 通过 `LG_BACKEND=.../v1/cap/llm.rp_local` 无死锁短租约运行；`image_bridge.py` / `tts_bridge.py` / `voices.py` 收口至 `:18945` | `sync-version --check`、miniapp 构建与全量单测全绿 |
+
 ---
 
 ## 7. 后续新开发自研项目强制准入规范
 
 任何未来需要调用本地、局域网、HPC 或云端 GPU 的自研 OPL 服务、CLI 或桌面应用，合入前必须满足以下 7 项准入规范：
 
-1. **零私自调用与统一薄 SDK 接入**：统一通过 `opl-fleet cap`（交互/常驻服务能力）、`opl-fleet run --prefer gpu`（批处理/突发作业）或共享单文件零依赖客户端 `opl-flow/scripts/fleet/opl_fleet_client.py`（`with FleetCapabilityLease(...)`，5 行接入，自动透传 `--owner-pid`、后台续租、退出兜底释放与 `<1 ms` 避让检测）获取算力；严禁硬编码 IP、维护私有锁文件、拷贝重型租约胶水副本或绕开租约直连共享卡端口。
+1. **零私自调用与统一网关 / 薄 SDK 接入**：统一通过回环唯一算力网关 `OPL_FLEET_GATEWAY_URL`（默认 `http://127.0.0.1:18945`）或共享单文件零依赖客户端 `opl-flow/scripts/fleet/opl_fleet_client.py`（`with FleetCapabilityLease(...)` / `acquire_lease` / `cap_request`，自动透传 `--owner-pid`、后台续租、退出兜底释放与 `<1 ms` 避让检测）获取算力与代理推理请求；严禁硬编码 IP、维护私有 SSH 隧道/锁文件、直调 `opl-fleet-core` CLI 胶水或绕开网关直连共享卡端口。
 2. **只引用逻辑能力别名**：业务代码声明逻辑能力（如 `image.anime_nsfw`、`tts.zh`），不写死底层模型文件名或具体硬件型号。
 3. **常驻 GPU 服务三件套**：
    - 健康探针 `/healthz`：显式上报 `busy`、`models_loaded`、`vram_mib`（或队列长度）；

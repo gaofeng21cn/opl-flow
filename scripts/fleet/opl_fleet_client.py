@@ -1,4 +1,4 @@
-"""Zero-dependency single-file Python SDK for OPL Fleet GPU capability orchestration."""
+"""Zero-dependency single-file Python SDK for OPL Fleet v3.1 Gateway & GPU orchestration."""
 
 from __future__ import annotations
 
@@ -7,17 +7,21 @@ import datetime as dt
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import threading
 from typing import Any
+import urllib.error
+import urllib.request
 
 _DEMAND_CACHE_LOCK = threading.Lock()
 _DEMAND_CACHE: dict[str, tuple[int, int, dict[str, Any]]] = {}
+_NODE_TOML_GW_RE = re.compile(r'^\s*fleet_gateway_url\s*=\s*["\']([^"\']+)["\']', re.MULTILINE)
 
 
 class FleetLeaseError(RuntimeError):
-    """Raised when `opl-fleet-core` rejects capability acquisition or is unavailable."""
+    """Raised when OPL Fleet rejects capability acquisition or is unavailable."""
 
     def __init__(self, message: str, *, error_code: str = "fleet_lease_error", status_code: int = 500, payload: dict[str, Any] | None = None) -> None:
         super().__init__(message)
@@ -81,19 +85,142 @@ def query_gpu_status(*, fresh: bool = False, node: str | None = None, state_root
 
 
 def resolve_gateway_url(explicit_url: str | None = None) -> str:
-    raw = str(explicit_url or os.environ.get("OPL_FLEET_GATEWAY_URL") or "").strip().rstrip("/")
-    return raw or "http://127.0.0.1:18945"
+    if explicit_url is not None and str(explicit_url).strip():
+        return str(explicit_url).strip().rstrip("/")
+    if env_url := os.environ.get("OPL_FLEET_GATEWAY_URL", "").strip():
+        return env_url.rstrip("/")
+    node_toml = Path.home() / ".config/opl/node.toml"
+    try:
+        if node_toml.is_file():
+            if m := _NODE_TOML_GW_RE.search(node_toml.read_text(encoding="utf-8")):
+                if m.group(1).strip():
+                    return m.group(1).strip().rstrip("/")
+    except OSError:
+        pass
+    return "http://127.0.0.1:18945"
 
 
-def route_capability(capability: str, *, require_coretext: bool = False, seed: str = "", gateway_url: str | None = None, timeout_sec: float = 2.0) -> dict[str, Any]:
+def _gateway_json(method: str, path: str, payload: dict[str, Any] | None = None, *, gateway_url: str | None = None, timeout_sec: float = 5.0) -> tuple[int, dict[str, Any]]:
+    url = f"{resolve_gateway_url(gateway_url)}{path}"
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"Accept": "application/json", **({"Content-Type": "application/json"} if data is not None else {})}
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            doc = json.loads(raw) if raw.strip() else {}
+            return int(resp.status), doc if isinstance(doc, dict) else {"raw": doc}
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        try:
+            doc = json.loads(raw) if raw.strip() else {}
+        except ValueError:
+            doc = {"ok": False, "error_code": f"http_{exc.code}", "message": raw or str(exc)}
+        return int(exc.code), doc if isinstance(doc, dict) else {"ok": False, "message": raw}
+    except (urllib.error.URLError, OSError, TimeoutError) as exc:
+        raise FleetLeaseError(f"OPL Fleet gateway unreachable at {url}: {exc}", error_code="gateway_unreachable", status_code=503) from exc
+
+
+def gateway_health(*, gateway_url: str | None = None, timeout_sec: float = 1.0) -> dict[str, Any]:
+    st, doc = _gateway_json("GET", "/healthz", None, gateway_url=gateway_url, timeout_sec=timeout_sec)
+    if st != 200 or not doc.get("ok"):
+        raise FleetLeaseError(str(doc.get("message") or "gateway healthz failed"), error_code=str(doc.get("error_code") or "gateway_unhealthy"), status_code=st, payload=doc)
+    return doc
+
+
+def gateway_status(*, gateway_url: str | None = None, timeout_sec: float = 2.0) -> dict[str, Any]:
+    st, doc = _gateway_json("GET", "/v1/status", None, gateway_url=gateway_url, timeout_sec=timeout_sec)
+    if st != 200 or not doc.get("ok"):
+        raise FleetLeaseError(str(doc.get("message") or "gateway status failed"), error_code=str(doc.get("error_code") or "status_failed"), status_code=st, payload=doc)
+    return doc
+
+
+def route_capability(capability: str, *, node: str = "auto", backend: str | None = None, track: str = "batch", priority: int = 400, require_coretext: bool = False, seed: str = "", gateway_url: str | None = None, timeout_sec: float = 2.0) -> dict[str, Any]:
     """Query the loopback L2 OPL Fleet Inference & Media Gateway (`POST /v1/route`)."""
-    import urllib.request
+    body: dict[str, Any] = {"capability": capability, "node": node, "track": track, "priority": int(priority), "require_coretext": bool(require_coretext), "seed": seed}
+    if backend is not None:
+        body["backend"] = backend
+    st, doc = _gateway_json("POST", "/v1/route", body, gateway_url=gateway_url, timeout_sec=timeout_sec)
+    if st == 400:
+        raise FleetLeaseError(str(doc.get("message") or f"unknown capability: {capability}"), error_code=str(doc.get("error_code") or "unknown_capability"), status_code=400, payload=doc)
+    return doc
 
-    url = f"{resolve_gateway_url(gateway_url)}/v1/route"
-    body = json.dumps({"capability": capability, "require_coretext": bool(require_coretext), "seed": seed}).encode("utf-8")
-    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+
+def acquire_lease(
+    capability: str, *, node: str = "auto", on_busy: str = "wait", wait_timeout_sec: int = 45, priority: int = 800,
+    ttl_seconds: int = 300, owner_task: str | None = None, owner_pid: int | None = None, model: str | None = None,
+    backend: str | None = None, track: str = "batch", cohort: str | None = None, include_on_demand: bool = True,
+    allow_wake: bool = False, force_occupied: bool = False, local_port: int | None = None, gateway_url: str | None = None,
+) -> dict[str, Any]:
+    eff_wait = max(1, min(180, int(wait_timeout_sec)))
+    http_timeout = max(60.0 if (capability == "llm.rp_local" or allow_wake) else 25.0, float(eff_wait) + 25.0)
+    body: dict[str, Any] = {
+        "capability": capability, "node": node, "on_busy": on_busy, "wait_timeout_sec": eff_wait, "priority": int(priority),
+        "ttl_seconds": max(5, int(ttl_seconds)), "include_on_demand": bool(include_on_demand), "allow_wake": bool(allow_wake),
+        "force_occupied": bool(force_occupied), "track": track,
+    }
+    for k, v in (("owner_task", owner_task), ("model", model), ("backend", backend), ("cohort", cohort)):
+        if v is not None:
+            body[k] = v
+    if owner_pid is not None:
+        body["owner_pid"] = int(owner_pid)
+    if local_port is not None:
+        body["local_port"] = int(local_port)
+    st, doc = _gateway_json("POST", "/v1/leases/acquire", body, gateway_url=gateway_url, timeout_sec=http_timeout)
+    if st != 200 or not doc.get("ok"):
+        raise FleetLeaseError(str(doc.get("message") or f"failed to acquire {capability}"), error_code=str(doc.get("error_code") or "acquire_failed"), status_code=int(doc.get("code") or st or 503), payload=doc)
+    return doc
+
+
+def heartbeat_lease(node_id: str, lease_id: str, generation: int, nonce: str, owner_task: str, *, ttl_seconds: int = 300, gateway_url: str | None = None, timeout_sec: float = 5.0) -> dict[str, Any]:
+    body = {"node_id": node_id, "lease_id": lease_id, "generation": int(generation), "nonce": nonce, "owner_task": owner_task, "ttl_seconds": max(5, int(ttl_seconds))}
+    st, doc = _gateway_json("POST", "/v1/leases/heartbeat", body, gateway_url=gateway_url, timeout_sec=timeout_sec)
+    if st != 200 or not doc.get("ok"):
+        raise FleetLeaseError(str(doc.get("message") or "lease heartbeat failed"), error_code=str(doc.get("error_code") or "heartbeat_failed"), status_code=st, payload=doc)
+    return doc
+
+
+def release_lease(node_id: str, lease_id: str, generation: int, nonce: str, owner_task: str, *, unload_self: bool = False, gateway_url: str | None = None, timeout_sec: float = 10.0) -> dict[str, Any]:
+    body = {"node_id": node_id, "lease_id": lease_id, "generation": int(generation), "nonce": nonce, "owner_task": owner_task, "unload_self": bool(unload_self)}
+    st, doc = _gateway_json("POST", "/v1/leases/release", body, gateway_url=gateway_url, timeout_sec=timeout_sec)
+    if st != 200 or not doc.get("ok"):
+        raise FleetLeaseError(str(doc.get("message") or "lease release failed"), error_code=str(doc.get("error_code") or "release_failed"), status_code=st, payload=doc)
+    return doc
+
+
+def cap_proxy_url(capability: str, upstream_path: str = "", *, gateway_url: str | None = None) -> str:
+    base = f"{resolve_gateway_url(gateway_url)}/v1/cap/{capability}"
+    if not upstream_path:
+        return base
+    return f"{base}{upstream_path}" if upstream_path.startswith("/") else f"{base}/{upstream_path}"
+
+
+def cap_request(
+    capability: str, method: str, upstream_path: str = "/", *, body: bytes | dict[str, Any] | list[Any] | None = None,
+    headers: dict[str, str] | None = None, lease_doc: dict[str, Any] | None = None, gateway_url: str | None = None, timeout_sec: float = 180.0,
+) -> tuple[int, dict[str, str], bytes]:
+    url = cap_proxy_url(capability, upstream_path, gateway_url=gateway_url)
+    hdrs: dict[str, str] = dict(headers or {})
+    if lease_doc is not None:
+        l_obj = lease_doc.get("lease") if isinstance(lease_doc.get("lease"), dict) else lease_doc
+        lid, nid = str(l_obj.get("lease_id") or ""), str(lease_doc.get("node_id") or l_obj.get("node_id") or "")
+        if lid:
+            hdrs.setdefault("X-Opl-Lease-Id", lid)
+        if nid:
+            hdrs.setdefault("X-Opl-Node", nid)
+    if isinstance(body, (dict, list)):
+        data_bytes: bytes | None = json.dumps(body).encode("utf-8")
+        hdrs.setdefault("Content-Type", "application/json")
+    else:
+        data_bytes = body
+    req = urllib.request.Request(url, data=data_bytes, headers=hdrs, method=method.upper())
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            return int(resp.status), dict(resp.headers.items()), resp.read()
+    except urllib.error.HTTPError as exc:
+        return int(exc.code), dict(exc.headers.items()), exc.read()
+    except (urllib.error.URLError, OSError, TimeoutError) as exc:
+        raise FleetLeaseError(f"gateway proxy request failed: {exc}", error_code="gateway_unreachable", status_code=503) from exc
 
 
 def _empty_yield(service_id: str) -> dict[str, Any]:
@@ -120,12 +247,7 @@ def check_yield_directive(service_id: str, *, state_root: str | Path | None = No
                 return _empty_yield(service_id)
             _DEMAND_CACHE[key] = (st.st_mtime_ns, st.st_size, doc)
     now = dt.datetime.now(dt.timezone.utc)
-    has_active = any(
-        isinstance(tk, dict) and tk.get("expires_at") and dt.datetime.fromisoformat(str(tk["expires_at"]).replace("Z", "+00:00")) > now
-        for tk in (doc.get("tickets") or [])
-        if isinstance(tk, dict) and isinstance(tk.get("expires_at"), str)
-    )
-    if not has_active:
+    if not any(isinstance(tk, dict) and isinstance(tk.get("expires_at"), str) and dt.datetime.fromisoformat(str(tk["expires_at"]).replace("Z", "+00:00")) > now for tk in (doc.get("tickets") or [])):
         return _empty_yield(service_id)
     directives = doc.get("directives") if isinstance(doc.get("directives"), dict) else {}
     svc_dir = directives.get(service_id) if isinstance(directives.get(service_id), dict) else None
@@ -142,14 +264,15 @@ def check_yield_directive(service_id: str, *, state_root: str | Path | None = No
 
 
 class FleetCapabilityLease:
-    """Context manager for `opl-fleet-core cap acquire` with `--owner-pid`, daemon auto-renew, and `atexit` safety."""
+    """Context manager for v3.1 `:18945` HTTP gateway leases with isolated local CLI test mode."""
 
     def __init__(
         self, capability: str, *, node: str = "auto", on_busy: str = "failover", wait_timeout_sec: int = 60,
         priority: int = 800, ttl_seconds: int = 180, owner_task: str | None = None, owner_pid: int | None = None,
         include_on_demand: bool = True, allow_wake: bool = False, force_occupied: bool = False,
         unload_on_exit: bool = False, auto_renew: bool = True, renew_interval_sec: float | None = None,
-        state_root: str | Path | None = None, core_bin: str | Path | None = None,
+        model: str | None = None, backend: str | None = None, track: str = "batch", cohort: str | None = None,
+        local_port: int | None = None, gateway_url: str | None = None, state_root: str | Path | None = None, core_bin: str | Path | None = None,
     ) -> None:
         self.capability, self.requested_node, self.on_busy = capability, node, on_busy
         self.wait_timeout_sec, self.priority, self.ttl_seconds = max(1, min(180, int(wait_timeout_sec))), int(priority), max(5, int(ttl_seconds))
@@ -157,10 +280,11 @@ class FleetCapabilityLease:
         self.include_on_demand, self.allow_wake, self.force_occupied = bool(include_on_demand), bool(allow_wake), bool(force_occupied)
         self.unload_on_exit, self.auto_renew = bool(unload_on_exit), bool(auto_renew)
         self.renew_interval_sec = float(renew_interval_sec) if renew_interval_sec is not None else max(2.0, min(60.0, self.ttl_seconds * 0.45))
-        self.state_root, self.core_bin = state_root, core_bin
+        self.model, self.backend, self.track, self.cohort, self.local_port = model, backend, track, cohort, local_port
+        self.gateway_url, self.state_root, self.core_bin = gateway_url, state_root, core_bin
         self.raw: dict[str, Any] = {}
         self.endpoint = self.node_id = self.logical_node_id = self.tier = self.service_id = ""
-        self.yield_requested = False
+        self.yield_requested = self._via_gateway = False
         self._lock, self._stop_evt = threading.Lock(), threading.Event()
         self._lease: dict[str, Any] | None = None
         self._released = False
@@ -171,29 +295,55 @@ class FleetCapabilityLease:
         with self._lock:
             return str(self._lease["lease_id"]) if self._lease and self._lease.get("lease_id") else None
 
+    @property
+    def proxy_endpoint(self) -> str:
+        return cap_proxy_url(self.capability, gateway_url=self.gateway_url)
+
+    def lease_headers(self) -> dict[str, str]:
+        if (lid := self.lease_id) and self.node_id:
+            return {"X-Opl-Lease-Id": lid, "X-Opl-Node": self.node_id}
+        return {"X-Opl-Node": "local"} if self.tier == "local" else {}
+
     def check_yield(self) -> dict[str, Any]:
         info = check_yield_directive(self.service_id or self.capability, state_root=self.state_root)
         if info.get("yield_requested"):
             self.yield_requested = True
         return info
 
-    def acquire(self) -> "FleetCapabilityLease":
+    def _acquire_via_cli(self) -> dict[str, Any]:
         argv = [
             "cap", "acquire", self.capability, "--node", self.requested_node, "--on-busy", self.on_busy,
             "--wait-timeout", str(self.wait_timeout_sec), "--priority", str(self.priority), "--ttl", str(self.ttl_seconds),
             "--owner-pid", str(self.owner_pid), "--include-on-demand" if self.include_on_demand else "--no-include-on-demand",
             *(["--owner-task", self.owner_task] if self.owner_task else []),
-            *(["--allow-wake"] if self.allow_wake else []),
-            *(["--force-occupied"] if self.force_occupied else []),
+            *(["--allow-wake"] if self.allow_wake else []), *(["--force-occupied"] if self.force_occupied else []),
         ]
         rc, doc = _run_core(argv, state_root=self.state_root, core_bin=self.core_bin, timeout_sec=max(30.0, float(self.wait_timeout_sec) + 25.0))
         if rc != 0 or not doc.get("ok"):
             raise FleetLeaseError(str(doc.get("message") or f"failed to acquire {self.capability}"), error_code=str(doc.get("error_code") or "acquire_failed"), status_code=int(doc.get("code") or 503), payload=doc)
+        return doc
+
+    def acquire(self) -> "FleetCapabilityLease":
+        if (self.core_bin is not None) or (self.state_root is not None and self.gateway_url is None):
+            doc, self._via_gateway = self._acquire_via_cli(), False
+        else:
+            strict = os.environ.get("OPL_FLEET_GATEWAY_STRICT", "").strip().lower() in {"1", "true", "yes"}
+            try:
+                doc = acquire_lease(
+                    self.capability, node=self.requested_node, on_busy=self.on_busy, wait_timeout_sec=self.wait_timeout_sec,
+                    priority=self.priority, ttl_seconds=self.ttl_seconds, owner_task=self.owner_task, owner_pid=self.owner_pid,
+                    model=self.model, backend=self.backend, track=self.track, cohort=self.cohort, include_on_demand=self.include_on_demand,
+                    allow_wake=self.allow_wake, force_occupied=self.force_occupied, local_port=self.local_port, gateway_url=self.gateway_url,
+                )
+                self._via_gateway = True
+            except FleetLeaseError as exc:
+                if exc.error_code != "gateway_unreachable" or strict:
+                    raise
+                doc, self._via_gateway = self._acquire_via_cli(), False
         self.raw = doc
         self.endpoint, self.node_id = str(doc.get("endpoint") or ""), str(doc.get("node_id") or "")
         self.logical_node_id, self.tier, self.service_id = str(doc.get("logical_node_id") or self.node_id), str(doc.get("tier") or "lan"), str(doc.get("service_id") or "")
-        lease_obj = doc.get("lease")
-        if isinstance(lease_obj, dict) and lease_obj.get("lease_id"):
+        if isinstance((lease_obj := doc.get("lease")), dict) and lease_obj.get("lease_id"):
             self._lease, self._released = dict(lease_obj), False
             atexit.register(self._atexit_release)
             if self.auto_renew:
@@ -208,10 +358,13 @@ class FleetCapabilityLease:
                 if self._released or not self._lease:
                     return
                 cur = dict(self._lease)
-            rc, doc = _run_core(
-                ["cap", "renew", "--node", self.node_id, "--lease-id", str(cur["lease_id"]), "--generation", str(cur["generation"]), "--nonce", str(cur["nonce"]), "--owner-task", str(cur["owner_task"]), "--ttl-seconds", str(self.ttl_seconds)],
-                state_root=self.state_root, core_bin=self.core_bin, timeout_sec=10.0,
-            )
+            if self._via_gateway:
+                try:
+                    doc, rc = heartbeat_lease(self.node_id, str(cur["lease_id"]), int(cur["generation"]), str(cur["nonce"]), str(cur["owner_task"]), ttl_seconds=self.ttl_seconds, gateway_url=self.gateway_url), 0
+                except FleetLeaseError:
+                    rc, doc = 1, {}
+            else:
+                rc, doc = _run_core(["cap", "renew", "--node", self.node_id, "--lease-id", str(cur["lease_id"]), "--generation", str(cur["generation"]), "--nonce", str(cur["nonce"]), "--owner-task", str(cur["owner_task"]), "--ttl-seconds", str(self.ttl_seconds)], state_root=self.state_root, core_bin=self.core_bin, timeout_sec=10.0)
             if rc == 0 and isinstance(doc.get("lease"), dict):
                 with self._lock:
                     if not self._released:
@@ -235,6 +388,11 @@ class FleetCapabilityLease:
         except Exception:
             pass
         do_unload = self.unload_on_exit if unload_self is None else bool(unload_self)
+        if self._via_gateway:
+            try:
+                return release_lease(self.node_id, str(cur["lease_id"]), int(cur["generation"]), str(cur["nonce"]), str(cur["owner_task"]), unload_self=do_unload, gateway_url=self.gateway_url)
+            except FleetLeaseError as exc:
+                return exc.payload
         argv = ["cap", "release", "--node", self.node_id, "--lease-id", str(cur["lease_id"]), "--generation", str(cur["generation"]), "--nonce", str(cur["nonce"]), "--owner-task", str(cur["owner_task"]), *(["--unload-self"] if do_unload else [])]
         return _run_core(argv, state_root=self.state_root, core_bin=self.core_bin, timeout_sec=15.0)[1]
 

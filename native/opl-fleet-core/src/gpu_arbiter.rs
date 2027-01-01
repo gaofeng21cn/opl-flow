@@ -12,11 +12,12 @@ use std::env;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::FromRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -954,42 +955,113 @@ fn sanitize_bearer_token(raw: &str) -> Option<String> {
     }
 }
 
-fn resolve_tts_bearer_token(home: &Path) -> Option<String> {
+fn read_bearer_token_from_file(path: &Path) -> Option<String> {
+    fs::read_to_string(path).ok().and_then(|raw| sanitize_bearer_token(&raw))
+}
+
+fn read_auth_obj_token(home: &Path, auth_val: Option<&Value>) -> Option<String> {
+    let obj = auth_val.and_then(|v| v.as_object())?;
+    if let Some(env_name) = obj.get("token_env").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if let Ok(v) = env::var(env_name) {
+            if let Some(tok) = sanitize_bearer_token(&v) {
+                return Some(tok);
+            }
+        }
+    }
+    if let Some(file_raw) = obj.get("token_file").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let p = expand_tilde(file_raw, home);
+        if let Some(tok) = read_bearer_token_from_file(&p) {
+            return Some(tok);
+        }
+    }
+    None
+}
+
+pub(crate) fn resolve_service_bearer_token_with_specs(
+    home: &Path,
+    service_id: &str,
+    cap_spec: Option<&Map<String, Value>>,
+    svc_spec: Option<&Value>,
+) -> Option<String> {
+    let clean_sid: String = service_id
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if clean_sid.is_empty() {
+        return None;
+    }
     let real_home = env::var("HOME").ok();
     let is_custom_home = real_home
         .as_deref()
         .map(|rh| Path::new(rh) != home)
         .unwrap_or(false);
-    let default_file = home.join(".config/opl/tts.token");
+    let default_file = home.join(format!(".config/opl/{clean_sid}.token"));
     if is_custom_home {
-        if let Ok(raw) = fs::read_to_string(&default_file) {
-            if let Some(tok) = sanitize_bearer_token(&raw) {
-                return Some(tok);
-            }
+        if let Some(tok) = read_bearer_token_from_file(&default_file) {
+            return Some(tok);
         }
     }
-    if let Ok(v) = env::var("OPL_TTS_BEARER_TOKEN") {
+    if let Some(cs) = cap_spec {
+        if let Some(tok) = read_auth_obj_token(home, cs.get("auth")) {
+            return Some(tok);
+        }
+    }
+    if let Some(ss) = svc_spec {
+        if let Some(tok) = read_auth_obj_token(home, ss.get("auth")) {
+            return Some(tok);
+        }
+    }
+    let svc_upper: String = clean_sid
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' })
+        .collect();
+    if let Ok(v) = env::var(format!("OPL_{svc_upper}_BEARER_TOKEN")) {
         if let Some(tok) = sanitize_bearer_token(&v) {
             return Some(tok);
         }
     }
-    if let Ok(fp) = env::var("OPL_TTS_BEARER_TOKEN_FILE") {
+    if let Ok(fp) = env::var(format!("OPL_{svc_upper}_BEARER_TOKEN_FILE")) {
         let p = fp.trim();
         if !p.is_empty() {
-            if let Ok(raw) = fs::read_to_string(Path::new(p)) {
-                if let Some(tok) = sanitize_bearer_token(&raw) {
-                    return Some(tok);
+            if let Some(tok) = read_bearer_token_from_file(Path::new(p)) {
+                return Some(tok);
+            }
+        }
+    }
+    read_bearer_token_from_file(&default_file)
+}
+
+pub(crate) fn resolve_service_bearer_token(
+    home: &Path,
+    fleet_root: &Path,
+    service_id: &str,
+    capability: &str,
+) -> Option<String> {
+    let caps = load_capabilities(fleet_root);
+    let cap_spec = caps.get(capability).and_then(|v| v.as_object());
+    let mut svc_spec_owned: Option<Value> = None;
+    if let Ok(nodes_doc) = read_json_object(&fleet_root.join("nodes.json")) {
+        if let Some(nodes_map) = nodes_doc.get("nodes").and_then(|v| v.as_object()) {
+            for (_, pv) in nodes_map {
+                if let Some(arr) = pv
+                    .get("compute_workload")
+                    .and_then(|c| c.get("cuda_services"))
+                    .and_then(|v| v.as_array())
+                {
+                    if let Some(found) = arr.iter().find(|s| s.get("id").and_then(|v| v.as_str()) == Some(service_id)) {
+                        svc_spec_owned = Some(found.clone());
+                        break;
+                    }
                 }
             }
         }
     }
-    let default_file = home.join(".config/opl/tts.token");
-    if let Ok(raw) = fs::read_to_string(&default_file) {
-        if let Some(tok) = sanitize_bearer_token(&raw) {
-            return Some(tok);
-        }
-    }
-    None
+    resolve_service_bearer_token_with_specs(home, service_id, cap_spec, svc_spec_owned.as_ref())
+}
+
+fn resolve_tts_bearer_token(home: &Path) -> Option<String> {
+    resolve_service_bearer_token_with_specs(home, "tts", None, None)
 }
 
 fn http_call_with_cutoff(
@@ -2372,7 +2444,7 @@ fn probe_single_node(spec: CudaNodeSpec, node_active_leases: Vec<Value>) -> Valu
         }
     }
 
-    let any_online = sibling_awake.load(Ordering::Relaxed) || probes.iter().any(|p| p.online);
+    let any_online = probes.iter().any(|p| p.online);
     if !any_online {
         let pstate = if spec.offline_state == "sleeping" || spec.wakeable {
             "sleeping"
@@ -2838,9 +2910,10 @@ fn local_unified_memory_mib() -> i64 {
 }
 
 fn resolve_local_tier0_ports() -> Vec<(&'static str, u16, &'static str, &'static str)> {
-    let mut tts_port: u16 = 18940;
-    let mut comfy_port: u16 = 8188;
-    let mut immich_port: u16 = 3003;
+    let mut tts_ports: Vec<u16> = vec![18940];
+    let mut comfy_ports: Vec<u16> = vec![28189, 8188];
+    let mut immich_ports: Vec<u16> = vec![3003];
+    let mut rp_llm_ports: Vec<u16> = Vec::new();
     if let Ok(raw) = env::var("OPL_FLEET_TIER0_PORTS") {
         let trimmed = raw.trim();
         if trimmed.eq_ignore_ascii_case("off") || trimmed.eq_ignore_ascii_case("none") {
@@ -2848,22 +2921,38 @@ fn resolve_local_tier0_ports() -> Vec<(&'static str, u16, &'static str, &'static
         }
         for part in trimmed.split(',') {
             if let Some((k, v)) = part.trim().split_once('=') {
-                if let Ok(p) = v.trim().parse::<u16>() {
-                    match k.trim() {
-                        "tts" => tts_port = p,
-                        "comfy" => comfy_port = p,
-                        "immich-ml" | "immich" => immich_port = p,
-                        _ => {}
-                    }
+                let parsed: Vec<u16> = v
+                    .trim()
+                    .split(|c| c == ':' || c == '+')
+                    .filter_map(|s| s.trim().parse::<u16>().ok())
+                    .collect();
+                if parsed.is_empty() {
+                    continue;
+                }
+                match k.trim() {
+                    "tts" => tts_ports = parsed,
+                    "comfy" => comfy_ports = parsed,
+                    "immich-ml" | "immich" => immich_ports = parsed,
+                    "rp-llm" | "llm" => rp_llm_ports = parsed,
+                    _ => {}
                 }
             }
         }
     }
-    vec![
-        ("tts", tts_port, "tts", "/healthz"),
-        ("comfy", comfy_port, "comfyui", "/queue"),
-        ("immich-ml", immich_port, "ml_index", "/ping"),
-    ]
+    let mut out = Vec::new();
+    for p in tts_ports {
+        out.push(("tts", p, "tts", "/healthz"));
+    }
+    for p in comfy_ports {
+        out.push(("comfy", p, "comfyui", "/queue"));
+    }
+    for p in immich_ports {
+        out.push(("immich-ml", p, "ml_index", "/ping"));
+    }
+    for p in rp_llm_ports {
+        out.push(("rp-llm", p, "llm", "/health"));
+    }
+    out
 }
 
 fn probe_local_tier0_mps_node(
@@ -2907,6 +2996,9 @@ fn probe_local_tier0_mps_node(
                     } else if sid == "tts" {
                         body.get("streams_busy").and_then(|v| v.as_i64()).unwrap_or(0) > 0
                             || body.get("workers_busy").and_then(|v| v.as_i64()).unwrap_or(0) > 0
+                            || body.get("busy").and_then(|v| v.as_bool()).unwrap_or(false)
+                    } else if sid == "rp-llm" {
+                        body.get("slots_processing").and_then(|v| v.as_i64()).unwrap_or(0) > 0
                             || body.get("busy").and_then(|v| v.as_bool()).unwrap_or(false)
                     } else {
                         body.get("busy").and_then(|v| v.as_bool()).unwrap_or(false)
@@ -2973,11 +3065,32 @@ fn probe_local_tier0_mps_node(
             }
         }));
     }
-    let mut svcs = Vec::with_capacity(handles.len());
+    let mut raw_svcs = Vec::with_capacity(handles.len());
     let mut used_mib: i64 = 0;
     for h in handles {
         if let Ok(s) = h.join() {
             used_mib += s.get("vram_used_mib").and_then(|v| v.as_i64()).unwrap_or(0);
+            raw_svcs.push(s);
+        }
+    }
+    // Deduplicate multi-port service probes (e.g. comfy :28189 + :8188):
+    // Keep all online entries; if none of an id are online, keep only the first offline entry.
+    let mut online_ids: HashSet<String> = HashSet::new();
+    for s in &raw_svcs {
+        if s.get("online").and_then(|v| v.as_bool()) == Some(true) {
+            if let Some(id) = s.get("id").and_then(|v| v.as_str()) {
+                online_ids.insert(id.to_string());
+            }
+        }
+    }
+    let mut seen_offline_ids: HashSet<String> = HashSet::new();
+    let mut svcs = Vec::with_capacity(raw_svcs.len());
+    for s in raw_svcs {
+        let sid = s.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let is_on = s.get("online").and_then(|v| v.as_bool()) == Some(true);
+        if is_on {
+            svcs.push(s);
+        } else if !online_ids.contains(&sid) && seen_offline_ids.insert(sid) {
             svcs.push(s);
         }
     }
@@ -3218,6 +3331,169 @@ fn read_or_refresh_gpu_status(
     build_fresh_gpu_status(ctx, ctrl, &snap_path, !probe_only)
 }
 
+fn validate_llm_model_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || !trimmed.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'@' | b'/' | b'-')
+        })
+    {
+        return Err("invalid_model_name".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_systemd_unit_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || !trimmed.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'@' | b'-'))
+    {
+        return Err("invalid_systemd_unit".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn build_systemd_start_cmd(unit: &str, model_opt: Option<&str>) -> Result<String, String> {
+    let clean_unit = validate_systemd_unit_name(unit)?;
+    if let Some(raw_model) = model_opt.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let clean_model = validate_llm_model_name(raw_model)?;
+        Ok(format!(
+            "systemctl --user set-environment LLM_MODEL={clean_model} && systemctl --user start {clean_unit}"
+        ))
+    } else {
+        Ok(format!("systemctl --user start {clean_unit}"))
+    }
+}
+
+fn service_has_start_hook(svc_spec: &Value) -> bool {
+    svc_spec.get("start_hook").and_then(|v| v.as_object()).is_some()
+        || svc_spec.get("eviction_policy").and_then(|v| v.as_str()) == Some("systemd_stop")
+}
+
+fn invoke_start_hook(
+    home: &Path,
+    spec: &CudaNodeSpec,
+    svc_spec: &Value,
+    model_opt: Option<&str>,
+) -> Result<bool, String> {
+    let (hook_type, explicit_hook) = match svc_spec.get("start_hook").and_then(|v| v.as_object()) {
+        Some(m) => (m.get("type").and_then(|v| v.as_str()).unwrap_or(""), Some(m)),
+        None => {
+            if svc_spec.get("eviction_policy").and_then(|v| v.as_str()) == Some("systemd_stop") {
+                ("systemd_start", None)
+            } else {
+                return Ok(false);
+            }
+        }
+    };
+    let svc_id = svc_spec.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    let default_port = svc_spec.get("port").and_then(|v| v.as_u64()).unwrap_or(80) as u16;
+
+    match hook_type {
+        "http_post" => {
+            let m = explicit_hook.ok_or_else(|| "missing_start_hook".to_string())?;
+            let raw_url = m.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            if raw_url.is_empty() || spec.host.is_empty() {
+                return Err("empty_start_url".to_string());
+            }
+            let (mut h, p, path) = parse_url_host_port_path(raw_url, &spec.host, default_port);
+            let mut body_val = m.get("body").cloned().unwrap_or_else(|| json!({}));
+            if let Some(model_str) = model_opt.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                let clean_m = validate_llm_model_name(model_str)?;
+                if let Some(obj) = body_val.as_object_mut() {
+                    obj.insert("model".to_string(), json!(clean_m));
+                }
+            }
+            let bearer_tok = resolve_service_bearer_token_with_specs(home, svc_id, None, Some(svc_spec));
+            let auth_ref = bearer_tok.as_deref();
+            let mut first = http_call_with_cutoff_auth(&h, p, "POST", &path, Some(&body_val), auth_ref, 1200, 10_000, None);
+            if let Err(ref err) = first {
+                let is_route_blocked = err.contains("os error 65")
+                    || err.contains("os error 51")
+                    || err.contains("connect_so_error:65")
+                    || err.contains("connect_so_error:51")
+                    || err.contains("No route to host")
+                    || err.contains("Network is unreachable");
+                if is_route_blocked && !spec.fallback_host.is_empty() && h == spec.host {
+                    h = spec.fallback_host.clone();
+                    first = http_call_with_cutoff_auth(&h, p, "POST", &path, Some(&body_val), auth_ref, 1200, 10_000, None);
+                }
+            }
+            match first {
+                Ok((code, _, _, _)) if (200..300).contains(&code) => {}
+                Ok((code, _, _, _)) => return Err(format!("http_start_status_{code}")),
+                Err(e) => return Err(e),
+            }
+        }
+        "systemd_start" => {
+            let unit = explicit_hook
+                .and_then(|m| m.get("unit"))
+                .and_then(|v| v.as_str())
+                .or_else(|| svc_spec.get("unload_hook").and_then(|u| u.get("unit")).and_then(|v| v.as_str()))
+                .or_else(|| svc_spec.get("busy_probe").and_then(|u| u.get("unit")).and_then(|v| v.as_str()))
+                .unwrap_or("rp-llm.service");
+            if spec.ssh_target.is_empty() {
+                return Err("missing_systemd_unit_or_ssh_target".to_string());
+            }
+            let remote_cmd = build_systemd_start_cmd(unit, model_opt)?;
+            let cp = Command::new("ssh")
+                .args([
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    "ConnectTimeout=4",
+                    &spec.ssh_target,
+                    &remote_cmd,
+                ])
+                .output()
+                .map_err(|e| format!("ssh_spawn_failed:{e}"))?;
+            if !cp.status.success() {
+                return Err(format!("systemd_start_failed:{}", cp.status.code().unwrap_or(-1)));
+            }
+        }
+        _ => return Ok(false),
+    }
+
+    // Poll health_url until 200 OK (default 45s)
+    let ready_timeout_sec = explicit_hook
+        .and_then(|m| m.get("ready_timeout_sec"))
+        .and_then(|v| v.as_u64())
+        .or_else(|| env::var("OPL_RP_LLM_START_TIMEOUT_SEC").ok().and_then(|s| s.trim().parse().ok()))
+        .unwrap_or(45)
+        .clamp(1, 180);
+    let raw_health = svc_spec.get("health_url").and_then(|v| v.as_str()).unwrap_or("");
+    let (h, p, hpath) = if !raw_health.is_empty() {
+        parse_url_host_port_path(raw_health, &spec.host, default_port)
+    } else {
+        (spec.host.clone(), default_port, "/health".to_string())
+    };
+    if p == 0 {
+        return Ok(true);
+    }
+    let deadline = Instant::now() + Duration::from_secs(ready_timeout_sec);
+    loop {
+        if let Ok((code, _, _, _)) = http_call_with_cutoff(&h, p, "GET", &hpath, None, 400, 600, None) {
+            if (200..300).contains(&code) {
+                return Ok(true);
+            }
+        }
+        if !spec.fallback_host.is_empty() && h == spec.host {
+            if let Ok((code, _, _, _)) = http_call_with_cutoff(&spec.fallback_host, p, "GET", &hpath, None, 400, 600, None) {
+                if (200..300).contains(&code) {
+                    return Ok(true);
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            let _ = invoke_unload_hook(home, spec, svc_spec);
+            return Err("start_hook_health_timeout".to_string());
+        }
+        thread::sleep(Duration::from_millis(120));
+    }
+}
+
 fn invoke_unload_hook(home: &Path, spec: &CudaNodeSpec, svc_spec: &Value) -> Result<bool, String> {
     let hook = match svc_spec.get("unload_hook") {
         Some(Value::Object(m)) => m,
@@ -3238,7 +3514,7 @@ fn invoke_unload_hook(home: &Path, spec: &CudaNodeSpec, svc_spec: &Value) -> Res
             let bearer_tok = if svc_id == "tts" || hook_auth == "opl_tts_bearer" || path == "/unload" {
                 resolve_tts_bearer_token(home)
             } else {
-                None
+                resolve_service_bearer_token_with_specs(home, svc_id, None, Some(svc_spec))
             };
             let auth_ref = bearer_tok.as_deref();
             let mut first = http_call_with_cutoff_auth(&h, p, "POST", &path, body_opt, auth_ref, 1200, 4000, None);
@@ -3750,6 +4026,78 @@ fn render_nodes_cache() -> &'static std::sync::Mutex<HashMap<String, (Instant, V
 
 const RENDER_NODES_CACHE_TTL: Duration = Duration::from_secs(2);
 
+fn probe_single_render_node(sp: &RenderNodeSpec) -> Value {
+    let try_probe = |h: &str| -> Option<(Value, String)> {
+        if h.is_empty() {
+            return None;
+        }
+        let (code, _, body, _) = http_call_with_cutoff(
+            h,
+            sp.render_port,
+            "GET",
+            "/healthz",
+            None,
+            450,
+            600,
+            None,
+        )
+        .ok()?;
+        if code == 200 && body.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+            Some((body, format!("{HTTP_PROTO}{h}:{}", sp.render_port)))
+        } else {
+            None
+        }
+    };
+    let hit = try_probe(&sp.host).or_else(|| try_probe(&sp.fallback_host));
+    if let Some((b, ep)) = hit {
+        let total = b
+            .get("max_jobs")
+            .or_else(|| b.get("render_total"))
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(sp.render_total);
+        let busy = b
+            .get("active_jobs")
+            .or_else(|| b.get("busy_jobs"))
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(0);
+        let enc = b
+            .get("encoder")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&sp.encoder)
+            .to_string();
+        let free = total.saturating_sub(busy);
+        json!({
+            "node_id": sp.node_id,
+            "logical_node_id": sp.logical_node_id,
+            "display_name": sp.display_name,
+            "online": true,
+            "endpoint": ep,
+            "encoder": enc,
+            "coretext": sp.coretext,
+            "slots_total": total,
+            "slots_busy": busy,
+            "slots_free": free,
+            "priority": sp.priority,
+        })
+    } else {
+        json!({
+            "node_id": sp.node_id,
+            "logical_node_id": sp.logical_node_id,
+            "display_name": sp.display_name,
+            "online": false,
+            "endpoint": format!("{HTTP_PROTO}{}:{}", sp.host, sp.render_port),
+            "encoder": sp.encoder,
+            "coretext": sp.coretext,
+            "slots_total": sp.render_total,
+            "slots_busy": 0,
+            "slots_free": 0,
+            "priority": sp.priority,
+        })
+    }
+}
+
 fn probe_render_nodes(ctx: &RuntimeContext) -> Vec<Value> {
     let cache_key = ctx.fleet_root.to_string_lossy().to_string();
     if let Ok(guard) = render_nodes_cache().lock() {
@@ -3762,77 +4110,7 @@ fn probe_render_nodes(ctx: &RuntimeContext) -> Vec<Value> {
     let specs = discover_render_nodes(ctx);
     let mut handles = Vec::with_capacity(specs.len());
     for sp in specs {
-        handles.push(thread::spawn(move || {
-            let try_probe = |h: &str| -> Option<(Value, String)> {
-                if h.is_empty() {
-                    return None;
-                }
-                let (code, _, body, _) = http_call_with_cutoff(
-                    h,
-                    sp.render_port,
-                    "GET",
-                    "/healthz",
-                    None,
-                    1500,
-                    1500,
-                    None,
-                )
-                .ok()?;
-                if code == 200 && body.get("ok").and_then(|v| v.as_bool()) == Some(true) {
-                    Some((body, format!("{HTTP_PROTO}{h}:{}", sp.render_port)))
-                } else {
-                    None
-                }
-            };
-            let hit = try_probe(&sp.host).or_else(|| try_probe(&sp.fallback_host));
-            if let Some((b, ep)) = hit {
-                let total = b
-                    .get("max_jobs")
-                    .or_else(|| b.get("render_total"))
-                    .and_then(|v| v.as_u64())
-                    .map(|v| v as usize)
-                    .unwrap_or(sp.render_total);
-                let busy = b
-                    .get("active_jobs")
-                    .or_else(|| b.get("busy_jobs"))
-                    .and_then(|v| v.as_u64())
-                    .map(|v| v as usize)
-                    .unwrap_or(0);
-                let enc = b
-                    .get("encoder")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(&sp.encoder)
-                    .to_string();
-                let free = total.saturating_sub(busy);
-                json!({
-                    "node_id": sp.node_id,
-                    "logical_node_id": sp.logical_node_id,
-                    "display_name": sp.display_name,
-                    "online": true,
-                    "endpoint": ep,
-                    "encoder": enc,
-                    "coretext": sp.coretext,
-                    "slots_total": total,
-                    "slots_busy": busy,
-                    "slots_free": free,
-                    "priority": sp.priority,
-                })
-            } else {
-                json!({
-                    "node_id": sp.node_id,
-                    "logical_node_id": sp.logical_node_id,
-                    "display_name": sp.display_name,
-                    "online": false,
-                    "endpoint": format!("{HTTP_PROTO}{}:{}", sp.host, sp.render_port),
-                    "encoder": sp.encoder,
-                    "coretext": sp.coretext,
-                    "slots_total": sp.render_total,
-                    "slots_busy": 0,
-                    "slots_free": 0,
-                    "priority": sp.priority,
-                })
-            }
-        }));
+        handles.push(thread::spawn(move || probe_single_render_node(&sp)));
     }
     let results: Vec<Value> = handles.into_iter().filter_map(|h| h.join().ok()).collect();
     if let Ok(mut guard) = render_nodes_cache().lock() {
@@ -3849,6 +4127,7 @@ pub(crate) fn connect_tcp_with_timeout_pub(addr: &SocketAddr, timeout_ms: u64) -
     connect_nonblocking_with_sibling_cutoff(addr, timeout_ms, None, timeout_ms)
 }
 
+#[allow(dead_code)]
 pub(crate) fn resolve_tts_bearer_token_for_gateway(home: &Path) -> Option<String> {
     resolve_tts_bearer_token(home)
 }
@@ -3861,6 +4140,7 @@ pub(crate) fn resolve_local_mps_tts_url() -> String {
         .unwrap_or_else(|| format!("{HTTP_PROTO}127.0.0.1:18940"))
 }
 
+#[allow(dead_code)]
 pub(crate) fn count_active_shared_tts_leases(ctx: &RuntimeContext) -> usize {
     let now_us = now_utc_micros();
     let Ok(recs) = load_lease_records_only(&ctx.state_root) else {
@@ -3879,6 +4159,3058 @@ pub(crate) fn count_active_shared_tts_leases(ctx: &RuntimeContext) -> usize {
         .count()
 }
 
+// ============================================================================
+// v3.1 In-Process ClusterState, 2s Probe + 15s Backoff, <20us LeaseMirror,
+// LocalPinMap, HTTP Lease Lifecycle & Full-Capability Routing
+// ============================================================================
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct NodeBackoff {
+    pub(crate) consecutive_failures: u32,
+    pub(crate) next_probe_after: Option<Instant>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ClusterState {
+    #[allow(dead_code)]
+    pub(crate) controller: String,
+    pub(crate) gpu_nodes: Vec<Value>,
+    pub(crate) render_nodes: Vec<Value>,
+    pub(crate) gpu_observed_at_us: i64,
+    pub(crate) render_observed_at_us: i64,
+    pub(crate) backoff: HashMap<String, NodeBackoff>,
+    pub(crate) probe_cycle: u64,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct LocalPinRecord {
+    pub(crate) lease_id: String,
+    pub(crate) node_id: String,
+    pub(crate) logical_node_id: String,
+    pub(crate) service_id: String,
+    pub(crate) capability: Option<String>,
+    pub(crate) port: u16,
+    pub(crate) endpoint: String,
+    pub(crate) generation: i64,
+    pub(crate) nonce: String,
+    pub(crate) owner_task: String,
+    pub(crate) expires_at_us: i64,
+}
+
+impl LocalPinRecord {
+    fn to_json(&self, include_nonce: bool, now_us: i64) -> Value {
+        let ttl_rem = ((self.expires_at_us - now_us) / 1_000_000).max(0);
+        let mut obj = json!({
+            "lease_id": self.lease_id,
+            "node_id": self.node_id,
+            "logical_node_id": self.logical_node_id,
+            "tier": "local",
+            "service_id": self.service_id,
+            "capability": self.capability,
+            "port": self.port,
+            "endpoint": self.endpoint,
+            "generation": self.generation,
+            "owner_task": self.owner_task,
+            "expires_at": format_utc_micros(self.expires_at_us, true),
+            "ttl_remaining_seconds": ttl_rem,
+        });
+        if include_nonce {
+            if let Some(m) = obj.as_object_mut() {
+                m.insert("nonce".to_string(), json!(self.nonce));
+            }
+        }
+        obj
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FileFingerprint {
+    pub(crate) exists: bool,
+    pub(crate) len: u64,
+    pub(crate) mtime_ns: i128,
+}
+
+fn stat_fingerprint(path: &Path) -> FileFingerprint {
+    match fs::metadata(path) {
+        Ok(m) => FileFingerprint {
+            exists: true,
+            len: m.len(),
+            mtime_ns: (m.mtime() as i128) * 1_000_000_000 + (m.mtime_nsec() as i128),
+        },
+        Err(_) => FileFingerprint::default(),
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LeaseMirrorState {
+    pub(crate) initialized: bool,
+    pub(crate) generation: i64,
+    pub(crate) records: Vec<Map<String, Value>>,
+    pub(crate) demand_tickets: Vec<Value>,
+    pub(crate) fp_db: FileFingerprint,
+    pub(crate) fp_wal: FileFingerprint,
+    pub(crate) fp_demand: FileFingerprint,
+    pub(crate) local_pins: HashMap<String, LocalPinRecord>,
+}
+
+pub(crate) struct GatewayState {
+    pub(crate) ctx: RuntimeContext,
+    pub(crate) has_custom_state_root: bool,
+    pub(crate) controller: String,
+    pub(crate) listen_addr: String,
+    pub(crate) cluster: RwLock<ClusterState>,
+    pub(crate) lease_mirror: RwLock<LeaseMirrorState>,
+    pub(crate) initial_ready: (Mutex<bool>, Condvar),
+    pub(crate) probe_wake: (Mutex<u64>, Condvar),
+    pub(crate) stop: AtomicBool,
+}
+
+fn offline_backoff_max_secs() -> u64 {
+    env::var("OPL_GATEWAY_OFFLINE_BACKOFF_MAX_SEC")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(15)
+        .clamp(1, 300)
+}
+
+fn gateway_probe_interval_ms() -> u64 {
+    env::var("OPL_GATEWAY_PROBE_INTERVAL_MS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(2000)
+        .clamp(50, 60_000)
+}
+
+fn build_static_skeleton_gpu_nodes(ctx: &RuntimeContext, ctrl: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    if let Ok(specs) = discover_cuda_nodes(ctx) {
+        for sp in specs {
+            let pstate = if sp.offline_state == "sleeping" || sp.wakeable {
+                "sleeping"
+            } else {
+                "offline"
+            };
+            let svcs: Vec<Value> = sp
+                .services
+                .iter()
+                .map(|s| {
+                    let id = s.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                    let port = s.get("port").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let kind = s.get("kind").and_then(|v| v.as_str()).unwrap_or("custom");
+                    let pol = s
+                        .get("eviction_policy")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("cooperative_http");
+                    let ep = if !sp.host.is_empty() && port > 0 {
+                        format!("{HTTP_PROTO}{}:{port}", sp.host)
+                    } else {
+                        String::new()
+                    };
+                    json!({
+                        "id": id,
+                        "port": port,
+                        "kind": kind,
+                        "endpoint": ep,
+                        "online": false,
+                        "state": "unloaded",
+                        "busy": false,
+                        "vram_used_mib": 0,
+                        "vram_typical_gb": s.get("vram_typical_gb").and_then(|v| v.as_i64()).unwrap_or(4),
+                        "idle_ttl_sec": 180,
+                        "idle_ttl_remaining_sec": Value::Null,
+                        "active_model": Value::Null,
+                        "version_drift": false,
+                        "eviction_policy": pol,
+                    })
+                })
+                .collect();
+            out.push(json!({
+                "node_id": sp.node_id,
+                "logical_node_id": sp.logical_node_id,
+                "display_name": sp.display_name,
+                "tier": "lan",
+                "gpu_api": "cuda",
+                "scheduling_eligible_cuda": true,
+                "occupancy_required": sp.occupancy_required,
+                "idle_threshold_seconds": sp.idle_threshold_seconds,
+                "workload_role": sp.workload_role,
+                "pinned_backends": sp.pinned_backends,
+                "tts_pipeline_slots": sp.tts_pipeline_slots,
+                "unaccounted_vram_mib": 0,
+                "desktop_occupied": false,
+                "desktop_occupied_reason": Value::Null,
+                "gpu_name": Value::Null,
+                "priority": sp.priority,
+                "host": sp.host,
+                "wakeable": sp.wakeable,
+                "power_state": pstate,
+                "vram_used_mib": 0,
+                "vram_total_mib": 0,
+                "vram_free_mib": 0,
+                "temp_c": Value::Null,
+                "active_leases": [],
+                "services": svcs,
+            }));
+        }
+    }
+    if let Some((lid, dname, prio)) = resolve_local_controller_tier0_meta(ctx, ctrl) {
+        let svcs: Vec<Value> = resolve_local_tier0_ports()
+            .into_iter()
+            .map(|(sid, port, kind, _)| {
+                json!({
+                    "id": sid,
+                    "port": port,
+                    "kind": kind,
+                    "endpoint": format!("{HTTP_PROTO}127.0.0.1:{port}"),
+                    "online": false,
+                    "state": "unloaded",
+                    "busy": false,
+                    "vram_used_mib": 0,
+                    "vram_typical_gb": if sid == "comfy" { 8 } else { 4 },
+                    "idle_ttl_sec": 180,
+                    "idle_ttl_remaining_sec": Value::Null,
+                    "active_model": Value::Null,
+                    "runtime_version": Value::Null,
+                    "version_drift": false,
+                    "eviction_policy": "local_mps_resident",
+                })
+            })
+            .collect();
+        out.push(json!({
+            "node_id": ctrl,
+            "logical_node_id": lid,
+            "display_name": dname,
+            "tier": "local",
+            "gpu_api": "mps",
+            "scheduling_eligible_cuda": false,
+            "occupancy_required": false,
+            "idle_threshold_seconds": 0,
+            "unaccounted_vram_mib": 0,
+            "desktop_occupied": false,
+            "desktop_occupied_reason": Value::Null,
+            "gpu_name": "Apple Silicon Unified GPU (MPS)",
+            "priority": prio,
+            "host": "127.0.0.1",
+            "wakeable": false,
+            "power_state": "online",
+            "vram_used_mib": 0,
+            "vram_total_mib": local_unified_memory_mib(),
+            "vram_free_mib": local_unified_memory_mib(),
+            "temp_c": Value::Null,
+            "active_leases": [],
+            "services": svcs,
+        }));
+    }
+    out
+}
+
+fn build_static_skeleton_render_nodes(ctx: &RuntimeContext) -> Vec<Value> {
+    discover_render_nodes(ctx)
+        .into_iter()
+        .map(|sp| {
+            json!({
+                "node_id": sp.node_id,
+                "logical_node_id": sp.logical_node_id,
+                "display_name": sp.display_name,
+                "online": false,
+                "endpoint": format!("{HTTP_PROTO}{}:{}", sp.host, sp.render_port),
+                "encoder": sp.encoder,
+                "coretext": sp.coretext,
+                "slots_total": sp.render_total,
+                "slots_busy": 0,
+                "slots_free": 0,
+                "priority": sp.priority,
+            })
+        })
+        .collect()
+}
+
+impl GatewayState {
+    pub(crate) fn new(
+        ctx: RuntimeContext,
+        has_custom_state_root: bool,
+        listen_addr: String,
+    ) -> Result<Arc<Self>, DispatchOutcome> {
+        let controller = check_controller_guard(&ctx)?;
+        let now_us = now_utc_micros();
+        let skel_gpu = build_static_skeleton_gpu_nodes(&ctx, &controller);
+        let skel_render = build_static_skeleton_render_nodes(&ctx);
+        let cluster = ClusterState {
+            controller: controller.clone(),
+            gpu_nodes: skel_gpu,
+            render_nodes: skel_render,
+            gpu_observed_at_us: now_us,
+            render_observed_at_us: now_us,
+            backoff: HashMap::new(),
+            probe_cycle: 0,
+        };
+        let gw = Arc::new(Self {
+            ctx,
+            has_custom_state_root,
+            controller,
+            listen_addr,
+            cluster: RwLock::new(cluster),
+            lease_mirror: RwLock::new(LeaseMirrorState::default()),
+            initial_ready: (Mutex::new(false), Condvar::new()),
+            probe_wake: (Mutex::new(0), Condvar::new()),
+            stop: AtomicBool::new(false),
+        });
+        let _ = refresh_lease_mirror_if_needed(&gw);
+        Ok(gw)
+    }
+
+    pub(crate) fn reset_backoff_for_node(&self, node_id: &str) {
+        if let Ok(mut guard) = self.cluster.write() {
+            guard.backoff.remove(&format!("gpu:{node_id}"));
+            guard.backoff.remove(&format!("render:{node_id}"));
+        }
+    }
+
+    pub(crate) fn wake_probe_loop(&self) {
+        let (lock, cv) = &self.probe_wake;
+        if let Ok(mut seq) = lock.lock() {
+            *seq = seq.wrapping_add(1);
+            cv.notify_all();
+        }
+    }
+
+    pub(crate) fn wait_initial_probe(&self, max_wait: Duration) {
+        let (lock, cv) = &self.initial_ready;
+        if let Ok(ready) = lock.lock() {
+            if !*ready {
+                let _ = cv.wait_timeout_while(ready, max_wait, |r| !*r);
+            }
+        }
+    }
+
+    fn mark_initial_ready(&self) {
+        let (lock, cv) = &self.initial_ready;
+        if let Ok(mut ready) = lock.lock() {
+            if !*ready {
+                *ready = true;
+                cv.notify_all();
+            }
+        }
+    }
+
+    pub(crate) fn active_stats(&self) -> (u64, usize, usize) {
+        let cycle = self.cluster.read().map(|c| c.probe_cycle).unwrap_or(0);
+        let now_us = now_utc_micros();
+        let (shared_cnt, pin_cnt) = self
+            .lease_mirror
+            .read()
+            .map(|m| {
+                let sh = m
+                    .records
+                    .iter()
+                    .filter(|r| {
+                        let exp_ok = r
+                            .get("expires_at")
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| parse_utc_micros(s).ok())
+                            .map(|e| e > now_us)
+                            .unwrap_or(false);
+                        exp_ok && r.get("shared_pipeline").and_then(|v| v.as_bool()) == Some(true)
+                    })
+                    .count();
+                let pn = m.local_pins.values().filter(|p| p.expires_at_us > now_us).count();
+                (sh, pn)
+            })
+            .unwrap_or((0, 0));
+        (cycle, shared_cnt, pin_cnt)
+    }
+}
+
+fn read_demand_tickets_nonlocking(state_root: &Path, now_us: i64) -> Vec<Value> {
+    let path = gpu_demand_path(state_root);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+    let Some(arr) = parsed.get("tickets").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter(|t| {
+            t.get("expires_at")
+                .and_then(|v| v.as_str())
+                .and_then(|s| parse_utc_micros(s).ok())
+                .map(|exp| exp > now_us)
+                .unwrap_or(false)
+        })
+        .cloned()
+        .collect()
+}
+
+fn refresh_lease_mirror_if_needed(gw: &GatewayState) -> Result<(), DispatchOutcome> {
+    let db_path = gw.ctx.state_root.join("controller/leases.sqlite3");
+    let wal_path = gw.ctx.state_root.join("controller/leases.sqlite3-wal");
+    let dem_path = gpu_demand_path(&gw.ctx.state_root);
+
+    let fp_db = stat_fingerprint(&db_path);
+    let fp_wal = stat_fingerprint(&wal_path);
+    let fp_demand = stat_fingerprint(&dem_path);
+    let now_us = now_utc_micros();
+
+    let mut need_db = false;
+    let mut need_demand = false;
+    let mut has_dead_local_pid = false;
+    if let Ok(m) = gw.lease_mirror.read() {
+        if !m.initialized || fp_db != m.fp_db || fp_wal != m.fp_wal {
+            need_db = true;
+        }
+        if !m.initialized || fp_demand != m.fp_demand {
+            need_demand = true;
+        }
+        if !need_db {
+            has_dead_local_pid = m.records.iter().any(|rec| {
+                let active = rec
+                    .get("expires_at")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| parse_utc_micros(s).ok())
+                    .map(|exp| exp > now_us)
+                    .unwrap_or(false);
+                active && crate::lease_has_dead_local_owner_pid(rec, &gw.controller)
+            });
+        }
+    } else {
+        need_db = true;
+        need_demand = true;
+    }
+
+    if !need_db && !need_demand && !has_dead_local_pid {
+        return Ok(());
+    }
+
+    let mut loaded_db: Option<(i64, Vec<Map<String, Value>>)> = None;
+    if has_dead_local_pid {
+        let lock_path = gw.ctx.state_root.join("controller/leases.lock");
+        let _flock = FileFlock::acquire_exclusive(&lock_path, Duration::from_secs(5))
+            .map_err(DispatchOutcome::FleetErr)?;
+        let mut st = load_lease_store(&gw.ctx.state_root)?;
+        let mut retained = Vec::with_capacity(st.records.len());
+        let mut dead_reaped = Vec::new();
+        for rec in st.records.drain(..) {
+            let active = rec
+                .get("expires_at")
+                .and_then(|v| v.as_str())
+                .and_then(|s| parse_utc_micros(s).ok())
+                .map(|exp| exp > now_us)
+                .unwrap_or(false);
+            if active && crate::lease_has_dead_local_owner_pid(&rec, &gw.controller) {
+                dead_reaped.push(rec);
+            } else {
+                retained.push(rec);
+            }
+        }
+        st.records = retained;
+        if !dead_reaped.is_empty() {
+            for r in &dead_reaped {
+                append_audit(&mut st, "reap", r, now_us, "owner-pid-dead");
+            }
+            st.generation += 1;
+            save_lease_store(&gw.ctx.state_root, &mut st)?;
+        }
+        loaded_db = Some((st.generation, st.records));
+    } else if need_db {
+        loaded_db = Some(crate::load_lease_meta_and_records(&gw.ctx.state_root)?);
+    }
+
+    let loaded_demand = if need_demand {
+        Some(read_demand_tickets_nonlocking(&gw.ctx.state_root, now_us))
+    } else {
+        None
+    };
+
+    let fp_db_post = stat_fingerprint(&db_path);
+    let fp_wal_post = stat_fingerprint(&wal_path);
+    let fp_dem_post = stat_fingerprint(&dem_path);
+
+    if let Ok(mut m) = gw.lease_mirror.write() {
+        if let Some((gen, recs)) = loaded_db {
+            // Monotonic generation guard prevents stale reads from regressing mirror.
+            if !m.initialized || gen > m.generation {
+                m.generation = gen;
+                m.records = recs;
+                m.fp_db = fp_db_post;
+                m.fp_wal = fp_wal_post;
+            } else if gen == m.generation && (fp_db_post != m.fp_db || fp_wal_post != m.fp_wal) {
+                m.records = recs;
+                m.fp_db = fp_db_post;
+                m.fp_wal = fp_wal_post;
+            }
+        }
+        if let Some(tickets) = loaded_demand {
+            m.demand_tickets = tickets;
+            m.fp_demand = fp_dem_post;
+        }
+        m.local_pins.retain(|_, p| p.expires_at_us > now_us);
+        m.initialized = true;
+    }
+    Ok(())
+}
+
+fn update_lease_mirror_after_write(
+    gw: &GatewayState,
+    gen: i64,
+    recs: Vec<Map<String, Value>>,
+    demand_opt: Option<Vec<Value>>,
+) {
+    let db_path = gw.ctx.state_root.join("controller/leases.sqlite3");
+    let wal_path = gw.ctx.state_root.join("controller/leases.sqlite3-wal");
+    let dem_path = gpu_demand_path(&gw.ctx.state_root);
+    let fp_db = stat_fingerprint(&db_path);
+    let fp_wal = stat_fingerprint(&wal_path);
+    let fp_demand = stat_fingerprint(&dem_path);
+    let now_us = now_utc_micros();
+    if let Ok(mut m) = gw.lease_mirror.write() {
+        if !m.initialized || gen >= m.generation {
+            m.initialized = true;
+            m.generation = gen;
+            m.records = recs;
+            m.fp_db = fp_db;
+            m.fp_wal = fp_wal;
+        }
+        if let Some(tickets) = demand_opt {
+            m.demand_tickets = tickets;
+            m.fp_demand = fp_demand;
+        } else if fp_demand != m.fp_demand {
+            m.demand_tickets = read_demand_tickets_nonlocking(&gw.ctx.state_root, now_us);
+            m.fp_demand = fp_demand;
+        }
+    }
+}
+
+fn group_active_leases_from_records(
+    records: &[Map<String, Value>],
+    local_pins: &HashMap<String, LocalPinRecord>,
+    ctrl: &str,
+    now_us: i64,
+) -> Map<String, Value> {
+    let mut grouped: Map<String, Value> = Map::new();
+    for rec in records {
+        let Some(exp_str) = rec.get("expires_at").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Ok(exp_us) = parse_utc_micros(exp_str) else {
+            continue;
+        };
+        if exp_us <= now_us {
+            continue;
+        }
+        let Some(nid) = rec.get("node_id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let (cap, svc) = infer_lease_capability_and_service(rec);
+        let ttl_rem = (exp_us - now_us) / 1_000_000;
+        let mut summary = json!({
+            "lease_id": rec.get("lease_id").cloned().unwrap_or(json!("")),
+            "generation": rec.get("generation").cloned().unwrap_or(json!(1)),
+            "owner_task": rec.get("owner_task").cloned().unwrap_or(json!("")),
+            "workload_class": rec.get("workload_class").cloned().unwrap_or(json!("foreground")),
+            "priority": rec.get("priority").cloned().unwrap_or(json!(500)),
+            "expires_at": exp_str,
+            "ttl_remaining_seconds": ttl_rem,
+            "exclusive_node": rec.get("exclusive_node").cloned().unwrap_or(json!(true)),
+            "exclusive_tags": rec.get("exclusive_tags").cloned().unwrap_or(json!([])),
+            "capability": cap,
+            "service_id": svc,
+        });
+        if let Some(obj) = summary.as_object_mut() {
+            if let Some(opid) = rec.get("owner_pid") {
+                obj.insert("owner_pid".to_string(), opid.clone());
+            }
+            if let Some(ohost) = rec.get("owner_host") {
+                obj.insert("owner_host".to_string(), ohost.clone());
+            }
+            if let Some(sp) = rec.get("shared_pipeline") {
+                obj.insert("shared_pipeline".to_string(), sp.clone());
+            }
+            if let Some(sb) = rec.get("shared_backend") {
+                obj.insert("shared_backend".to_string(), sb.clone());
+            }
+        }
+        let arr = grouped
+            .entry(nid.to_string())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Value::Array(ref mut v) = arr {
+            v.push(summary);
+        }
+    }
+    for pin in local_pins.values() {
+        if pin.expires_at_us <= now_us {
+            continue;
+        }
+        let arr = grouped
+            .entry(ctrl.to_string())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Value::Array(ref mut v) = arr {
+            v.push(pin.to_json(false, now_us));
+        }
+    }
+    grouped
+}
+
+enum ProbeMsg {
+    Gpu(String, Value, bool),
+    Tier0(Value),
+    Render(String, Value, bool),
+}
+
+fn apply_backoff_update(
+    backoff: &mut HashMap<String, NodeBackoff>,
+    key: String,
+    online: bool,
+    node_val: &mut Value,
+    max_backoff_sec: u64,
+    now: Instant,
+) {
+    if online {
+        backoff.remove(&key);
+        if let Some(obj) = node_val.as_object_mut() {
+            obj.remove("probe_backoff_sec");
+            obj.remove("consecutive_failures");
+        }
+    } else {
+        let entry = backoff.entry(key).or_default();
+        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+        let shift = entry.consecutive_failures.saturating_sub(1).min(10);
+        let wait_sec = (2u64.saturating_mul(1u64 << shift)).min(max_backoff_sec);
+        entry.next_probe_after = Some(now + Duration::from_secs(wait_sec));
+        if let Some(obj) = node_val.as_object_mut() {
+            obj.insert("probe_backoff_sec".to_string(), json!(wait_sec));
+            obj.insert("consecutive_failures".to_string(), json!(entry.consecutive_failures));
+        }
+    }
+}
+
+fn run_probe_cycle(gw: &GatewayState, is_initial: bool) {
+    let specs = discover_cuda_nodes(&gw.ctx).unwrap_or_default();
+    let render_specs = discover_render_nodes(&gw.ctx);
+    let tier0_meta = resolve_local_controller_tier0_meta(&gw.ctx, &gw.controller);
+    let max_backoff = offline_backoff_max_secs();
+    let now = Instant::now();
+
+    let prev_backoff = gw
+        .cluster
+        .read()
+        .map(|c| c.backoff.clone())
+        .unwrap_or_default();
+
+    let (tx, rx) = mpsc::channel::<ProbeMsg>();
+    let mut expected_msgs: usize = 0;
+
+    for sp in specs {
+        let bkey = format!("gpu:{}", sp.node_id);
+        let skip = prev_backoff
+            .get(&bkey)
+            .and_then(|b| b.next_probe_after)
+            .map(|until| now < until)
+            .unwrap_or(false);
+        if skip {
+            continue;
+        }
+        expected_msgs += 1;
+        let txc = tx.clone();
+        thread::spawn(move || {
+            let nid = sp.node_id.clone();
+            let val = probe_single_node(sp, Vec::new());
+            let online = val.get("power_state").and_then(|v| v.as_str()) == Some("online");
+            let _ = txc.send(ProbeMsg::Gpu(nid, val, online));
+        });
+    }
+
+    if let Some((lid, dname, prio)) = tier0_meta {
+        expected_msgs += 1;
+        let ctrl_owned = gw.controller.clone();
+        let txc = tx.clone();
+        thread::spawn(move || {
+            let val = probe_local_tier0_mps_node(&ctrl_owned, lid, dname, prio, Vec::new());
+            let _ = txc.send(ProbeMsg::Tier0(val));
+        });
+    }
+
+    for rsp in render_specs {
+        let bkey = format!("render:{}", rsp.node_id);
+        let skip = prev_backoff
+            .get(&bkey)
+            .and_then(|b| b.next_probe_after)
+            .map(|until| now < until)
+            .unwrap_or(false);
+        if skip {
+            continue;
+        }
+        expected_msgs += 1;
+        let txc = tx.clone();
+        thread::spawn(move || {
+            let nid = rsp.node_id.clone();
+            let val = probe_single_render_node(&rsp);
+            let online = val.get("online").and_then(|v| v.as_bool()) == Some(true);
+            let _ = txc.send(ProbeMsg::Render(nid, val, online));
+        });
+    }
+    drop(tx);
+
+    let mut gpu_updates: HashMap<String, (Value, bool)> = HashMap::new();
+    let mut tier0_update: Option<Value> = None;
+    let mut render_updates: HashMap<String, (Value, bool)> = HashMap::new();
+
+    let flush_into_cluster = |gw: &GatewayState,
+                              gpu_up: &mut HashMap<String, (Value, bool)>,
+                              t0_up: &mut Option<Value>,
+                              ren_up: &mut HashMap<String, (Value, bool)>,
+                              bump_cycle: bool| {
+        let now_inst = Instant::now();
+        let now_us = now_utc_micros();
+        if let Ok(mut cl) = gw.cluster.write() {
+            let mut backoff_map = std::mem::take(&mut cl.backoff);
+            for (nid, (mut val, online)) in gpu_up.drain() {
+                apply_backoff_update(
+                    &mut backoff_map,
+                    format!("gpu:{nid}"),
+                    online,
+                    &mut val,
+                    max_backoff,
+                    now_inst,
+                );
+                if let Some(slot) = cl
+                    .gpu_nodes
+                    .iter_mut()
+                    .find(|n| n.get("node_id").and_then(|v| v.as_str()) == Some(nid.as_str()))
+                {
+                    *slot = val;
+                } else {
+                    cl.gpu_nodes.push(val);
+                }
+            }
+            if let Some(t0) = t0_up.take() {
+                if let Some(slot) = cl
+                    .gpu_nodes
+                    .iter_mut()
+                    .find(|n| n.get("tier").and_then(|v| v.as_str()) == Some("local"))
+                {
+                    *slot = t0;
+                } else {
+                    cl.gpu_nodes.push(t0);
+                }
+            }
+            for (nid, (mut val, online)) in ren_up.drain() {
+                apply_backoff_update(
+                    &mut backoff_map,
+                    format!("render:{nid}"),
+                    online,
+                    &mut val,
+                    max_backoff,
+                    now_inst,
+                );
+                if let Some(slot) = cl
+                    .render_nodes
+                    .iter_mut()
+                    .find(|n| n.get("node_id").and_then(|v| v.as_str()) == Some(nid.as_str()))
+                {
+                    *slot = val;
+                } else {
+                    cl.render_nodes.push(val);
+                }
+            }
+            cl.backoff = backoff_map;
+            cl.gpu_observed_at_us = now_us;
+            cl.render_observed_at_us = now_us;
+            if bump_cycle {
+                cl.probe_cycle = cl.probe_cycle.saturating_add(1);
+            }
+        }
+    };
+
+    if is_initial && expected_msgs > 0 {
+        let initial_deadline = Instant::now() + Duration::from_millis(220);
+        let mut received = 0usize;
+        while received < expected_msgs {
+            let rem = initial_deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            match rx.recv_timeout(rem) {
+                Ok(ProbeMsg::Gpu(nid, val, on)) => {
+                    gpu_updates.insert(nid, (val, on));
+                    received += 1;
+                }
+                Ok(ProbeMsg::Tier0(val)) => {
+                    tier0_update = Some(val);
+                    received += 1;
+                }
+                Ok(ProbeMsg::Render(nid, val, on)) => {
+                    render_updates.insert(nid, (val, on));
+                    received += 1;
+                }
+                Err(_) => break,
+            }
+        }
+        flush_into_cluster(gw, &mut gpu_updates, &mut tier0_update, &mut render_updates, received == expected_msgs);
+        gw.mark_initial_ready();
+        while let Ok(msg) = rx.recv() {
+            match msg {
+                ProbeMsg::Gpu(nid, val, on) => {
+                    gpu_updates.insert(nid, (val, on));
+                }
+                ProbeMsg::Tier0(val) => {
+                    tier0_update = Some(val);
+                }
+                ProbeMsg::Render(nid, val, on) => {
+                    render_updates.insert(nid, (val, on));
+                }
+            }
+        }
+        if !gpu_updates.is_empty() || tier0_update.is_some() || !render_updates.is_empty() {
+            flush_into_cluster(gw, &mut gpu_updates, &mut tier0_update, &mut render_updates, true);
+        }
+    } else {
+        while let Ok(msg) = rx.recv() {
+            match msg {
+                ProbeMsg::Gpu(nid, val, on) => {
+                    gpu_updates.insert(nid, (val, on));
+                }
+                ProbeMsg::Tier0(val) => {
+                    tier0_update = Some(val);
+                }
+                ProbeMsg::Render(nid, val, on) => {
+                    render_updates.insert(nid, (val, on));
+                }
+            }
+        }
+        flush_into_cluster(gw, &mut gpu_updates, &mut tier0_update, &mut render_updates, true);
+        if is_initial {
+            gw.mark_initial_ready();
+        }
+    }
+}
+
+pub(crate) fn start_probe_thread(gw: &Arc<GatewayState>) -> thread::JoinHandle<()> {
+    let gw_c = Arc::clone(gw);
+    thread::Builder::new()
+        .name("opl-fleet-probe".to_string())
+        .spawn(move || {
+            let mut is_initial = true;
+            loop {
+                if gw_c.stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                run_probe_cycle(&gw_c, is_initial);
+                is_initial = false;
+                if gw_c.stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let interval = Duration::from_millis(gateway_probe_interval_ms());
+                let (lock, cv) = &gw_c.probe_wake;
+                if let Ok(guard) = lock.lock() {
+                    let seq_before = *guard;
+                    let _ = cv.wait_timeout_while(guard, interval, |seq| {
+                        *seq == seq_before && !gw_c.stop.load(Ordering::Relaxed)
+                    });
+                }
+            }
+        })
+        .expect("spawn opl-fleet-probe thread")
+}
+
+fn overlay_mirror_onto_nodes(
+    gw: &GatewayState,
+    mut nodes: Vec<Value>,
+    now_us: i64,
+) -> (Vec<Value>, Vec<Value>) {
+    let (grouped_leases, demand_tickets) = match gw.lease_mirror.read() {
+        Ok(m) => {
+            let gl = group_active_leases_from_records(&m.records, &m.local_pins, &gw.controller, now_us);
+            let dm: Vec<Value> = m
+                .demand_tickets
+                .iter()
+                .filter(|t| {
+                    t.get("expires_at")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| parse_utc_micros(s).ok())
+                        .map(|exp| exp > now_us)
+                        .unwrap_or(false)
+                })
+                .cloned()
+                .collect();
+            (gl, dm)
+        }
+        Err(_) => (Map::new(), Vec::new()),
+    };
+    for n in &mut nodes {
+        if let Some(nid) = n.get("node_id").and_then(|v| v.as_str()).map(|s| s.to_string()) {
+            let nl = grouped_leases.get(&nid).cloned().unwrap_or_else(|| json!([]));
+            if let Some(obj) = n.as_object_mut() {
+                obj.insert("active_leases".to_string(), nl);
+            }
+        }
+    }
+    (nodes, demand_tickets)
+}
+
+pub(crate) fn build_gateway_status_from_state(gw: &GatewayState) -> Result<Value, DispatchOutcome> {
+    refresh_lease_mirror_if_needed(gw)?;
+    let now_us = now_utc_micros();
+    let (raw_gpu_nodes, render_nodes, obs_us, probe_cycle) = {
+        let cl = gw
+            .cluster
+            .read()
+            .map_err(|_| DispatchOutcome::FleetErr("cluster_state_poisoned".to_string()))?;
+        (
+            cl.gpu_nodes.clone(),
+            cl.render_nodes.clone(),
+            cl.gpu_observed_at_us.max(now_us.saturating_sub(1)),
+            cl.probe_cycle,
+        )
+    };
+    let (gpu_nodes, demand_tickets) = overlay_mirror_onto_nodes(gw, raw_gpu_nodes, now_us);
+    let balance_zone = summarize_balance_zone(&gw.ctx.state_root, &gpu_nodes, None, &demand_tickets, now_us);
+
+    let render_slots: usize = render_nodes
+        .iter()
+        .filter(|n| n.get("online").and_then(|v| v.as_bool()) == Some(true))
+        .map(|n| n.get("slots_total").and_then(|v| v.as_u64()).unwrap_or(0) as usize)
+        .sum();
+    let tts_slots: usize = gpu_nodes
+        .iter()
+        .filter(|n| {
+            is_cuda_schedulable_node(n)
+                && n.get("power_state").and_then(|v| v.as_str()) == Some("online")
+        })
+        .map(|n| n.get("tts_pipeline_slots").and_then(|v| v.as_u64()).unwrap_or(6) as usize)
+        .sum();
+
+    Ok(json!({
+        "ok": true,
+        "engine": "opl-fleet-gateway",
+        "version": "3.1.0",
+        "controller": gw.controller,
+        "probe_cycle": probe_cycle,
+        "cluster_capacity": {
+            "tts_slots": tts_slots,
+            "render_slots": render_slots,
+        },
+        "balance_zone": balance_zone,
+        "waiting_demand": demand_tickets,
+        "gpu_nodes": gpu_nodes,
+        "render_nodes": render_nodes,
+        "observed_at": format_utc_micros(obs_us, true),
+    }))
+}
+
+pub(crate) fn route_capability_from_state(
+    gw: &GatewayState,
+    body: &Value,
+) -> Result<(u16, Value), DispatchOutcome> {
+    let capability = body
+        .get("capability")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if capability.is_empty() {
+        return Ok((
+            400,
+            json!({"ok": false, "error_code": "missing_capability", "message": "capability is required"}),
+        ));
+    }
+
+    let caps = load_capabilities(&gw.ctx.fleet_root);
+    let cobj_opt = caps.get(capability).and_then(|v| v.as_object());
+    let is_render_cap = capability.starts_with("render.")
+        || cobj_opt.and_then(|o| o.get("service_id")).and_then(|v| v.as_str()) == Some("render");
+
+    if !is_render_cap && cobj_opt.is_none() {
+        return Ok((
+            400,
+            json!({
+                "ok": false,
+                "error_code": "unknown_capability",
+                "capability": capability,
+                "message": format!("unknown capability: {capability}"),
+            }),
+        ));
+    }
+
+    let req_node = body.get("node").and_then(|v| v.as_str()).unwrap_or("auto").trim();
+    let norm_pin = if req_node.is_empty() || req_node.eq_ignore_ascii_case("auto") {
+        None
+    } else if req_node.eq_ignore_ascii_case("local") {
+        Some("local".to_string())
+    } else {
+        Some(normalize_node_id(req_node).map_err(DispatchOutcome::FleetErr)?)
+    };
+
+    if is_render_cap {
+        let req_ct = body.get("require_coretext").and_then(|v| v.as_bool()).unwrap_or(false)
+            || capability == "render.coretext"
+            || cobj_opt.and_then(|o| o.get("require_coretext")).and_then(|v| v.as_bool()).unwrap_or(false);
+        let seed_str = body.get("seed").and_then(|v| v.as_str()).unwrap_or("");
+        let nodes = gw
+            .cluster
+            .read()
+            .map_err(|_| DispatchOutcome::FleetErr("cluster_state_poisoned".to_string()))?
+            .render_nodes
+            .clone();
+        let mut ranked: Vec<(i64, Value)> = Vec::new();
+        for n in nodes {
+            if n.get("online").and_then(|v| v.as_bool()) != Some(true) {
+                continue;
+            }
+            if let Some(ref pin) = norm_pin {
+                let nid = n.get("node_id").and_then(|v| v.as_str()).unwrap_or("");
+                let lid = n.get("logical_node_id").and_then(|v| v.as_str()).unwrap_or("");
+                let is_match = if pin == "local" {
+                    nid == gw.controller || lid == "local" || n.get("endpoint").and_then(|v| v.as_str()).map(|e| e.contains("127.0.0.1")).unwrap_or(false)
+                } else {
+                    nid == pin || lid == pin
+                };
+                if !is_match {
+                    continue;
+                }
+            }
+            let is_ct = n.get("coretext").and_then(|v| v.as_bool()).unwrap_or(false);
+            if req_ct && !is_ct {
+                continue;
+            }
+            let enc = n.get("encoder").and_then(|v| v.as_str()).unwrap_or("");
+            let hw_bonus: i64 = if enc.contains("nvenc") || enc.contains("videotoolbox") { 200 } else { 0 };
+            let free = n.get("slots_free").and_then(|v| v.as_i64()).unwrap_or(0);
+            let prio = n.get("priority").and_then(|v| v.as_i64()).unwrap_or(500) / 10;
+            let lid = n.get("logical_node_id").and_then(|v| v.as_str()).unwrap_or("");
+            let tie: i64 = if !seed_str.is_empty() && !lid.is_empty() {
+                (seed_str.bytes().chain(lid.bytes()).fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32)) % 7) as i64
+            } else {
+                0
+            };
+            let score = hw_bonus + free * 40 + prio + tie;
+            let mut obj = n.clone();
+            if let Some(m) = obj.as_object_mut() {
+                m.insert("tier".to_string(), json!(if m.get("node_id").and_then(|v| v.as_str()) == Some(gw.controller.as_str()) { "local" } else { "lan" }));
+                m.insert("score".to_string(), json!(score));
+            }
+            ranked.push((score, obj));
+        }
+        ranked.sort_by(|a, b| b.0.cmp(&a.0));
+        let endpoints: Vec<Value> = ranked.into_iter().map(|(_, v)| v).collect();
+        let ok = !endpoints.is_empty();
+        return Ok((
+            if ok { 200 } else { 503 },
+            json!({
+                "ok": ok,
+                "capability": capability,
+                "service_id": "render",
+                "concurrency_mode": "shared_pipeline",
+                "gateway_proxy_prefix": format!("/v1/cap/{capability}"),
+                "endpoints": endpoints,
+            }),
+        ));
+    }
+
+    let cobj = cobj_opt.unwrap();
+    let sid = cobj.get("service_id").and_then(|v| v.as_str()).unwrap_or("comfy");
+    let def_model = cobj.get("default_model_ref").and_then(|v| v.as_str());
+    let allowed_tiers: Vec<String> = cobj
+        .get("allowed_tiers")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_else(|| vec!["lan".to_string(), "local".to_string()]);
+    let cap_conc_mode = cobj
+        .get("concurrency_mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or(if sid == "tts" { "shared_pipeline" } else { "exclusive" });
+    let want_be = body
+        .get("backend")
+        .and_then(|v| v.as_str())
+        .or_else(|| cobj.get("backend_affinity").and_then(|v| v.as_str()));
+    let track = body.get("track").and_then(|v| v.as_str()).unwrap_or("batch");
+    let prio = body
+        .get("priority")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(if track == "realtime" { 850 } else { 400 });
+    let force_occupied = body.get("force_occupied").and_then(|v| v.as_bool()).unwrap_or(false);
+    let local_port = body.get("local_port").and_then(|v| v.as_u64()).map(|p| p as u16);
+
+    refresh_lease_mirror_if_needed(gw)?;
+    let now_us = now_utc_micros();
+    let raw_nodes = gw
+        .cluster
+        .read()
+        .map_err(|_| DispatchOutcome::FleetErr("cluster_state_poisoned".to_string()))?
+        .gpu_nodes
+        .clone();
+    let (live_nodes, _) = overlay_mirror_onto_nodes(gw, raw_nodes, now_us);
+    let specs = discover_cuda_nodes(&gw.ctx)?;
+
+    let mut ranked: Vec<(i64, Value)> = Vec::new();
+    if norm_pin.as_deref() != Some("local") && allowed_tiers.iter().any(|t| t == "lan") {
+        let mut has_flex = false;
+        let mut cand_specs = Vec::new();
+        for spec in &specs {
+            if let Some(ref pin) = norm_pin {
+                if &spec.node_id != pin && &spec.logical_node_id != pin {
+                    continue;
+                }
+            }
+            let Some(ln) = live_nodes.iter().find(|n| n.get("node_id").and_then(|v| v.as_str()) == Some(spec.node_id.as_str())) else {
+                continue;
+            };
+            if ln.get("power_state").and_then(|v| v.as_str()) != Some("online") {
+                continue;
+            }
+            if !force_occupied && ln.get("desktop_occupied").and_then(|v| v.as_bool()) == Some(true) {
+                continue;
+            }
+            let has_svc_configured = spec.services.iter().any(|s| {
+                s.get("id").and_then(|v| v.as_str()) == Some(sid)
+                    && s.get("port").and_then(|v| v.as_u64()).unwrap_or(0) > 0
+            });
+            if !has_svc_configured {
+                continue;
+            }
+            let shared_mode = cap_conc_mode.eq_ignore_ascii_case("shared_pipeline")
+                || spec.concurrency_mode_by_service.get(sid).map(|m| m == "shared_pipeline").unwrap_or(false);
+            let max_sh = if shared_mode {
+                spec.max_shared_slots_by_service.get(sid).copied().unwrap_or(spec.tts_pipeline_slots)
+            } else {
+                1
+            };
+            let (busy_opt, sh_cnt) = node_busy_reason_for_request(ln, sid, want_be, shared_mode, max_sh);
+            if busy_opt.is_some() {
+                continue;
+            }
+            if spec.workload_role != "batch_primary" {
+                has_flex = true;
+            }
+            cand_specs.push((spec, ln, shared_mode, max_sh, sh_cnt));
+        }
+
+        for (spec, ln, shared_mode, max_sh, sh_cnt) in cand_specs {
+            let (score, breakdown, warm) = score_gpu_node_for_service_v3(
+                ln,
+                spec,
+                sid,
+                def_model,
+                want_be,
+                track,
+                prio,
+                has_flex,
+                sh_cnt,
+                shared_mode,
+            );
+            let svc_entry = ln
+                .get("services")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.iter().find(|s| s.get("id").and_then(|v| v.as_str()) == Some(sid)));
+            let ep = svc_entry.and_then(|s| s.get("endpoint").cloned()).unwrap_or(Value::Null);
+            ranked.push((
+                score,
+                json!({
+                    "node_id": spec.node_id,
+                    "logical_node_id": spec.logical_node_id,
+                    "tier": "lan",
+                    "endpoint": ep,
+                    "warm_hit": warm,
+                    "workload_role": spec.workload_role,
+                    "pinned_backends": spec.pinned_backends,
+                    "slots_free": max_sh.saturating_sub(sh_cnt),
+                    "slots_total": max_sh,
+                    "score": score,
+                    "score_breakdown": breakdown,
+                }),
+            ));
+        }
+    }
+
+    // Tier 0 local candidate when requested explicitly or as fallback when LAN candidates are empty
+    if allowed_tiers.iter().any(|t| t == "local") && (norm_pin.as_deref() == Some("local") || ranked.is_empty()) {
+        if let Some(local_node) = live_nodes.iter().find(|n| n.get("tier").and_then(|v| v.as_str()) == Some("local")) {
+            let mut matched_svc: Option<&Value> = None;
+            if let Some(arr) = local_node.get("services").and_then(|v| v.as_array()) {
+                for s in arr {
+                    if s.get("id").and_then(|v| v.as_str()) != Some(sid) {
+                        continue;
+                    }
+                    if s.get("online").and_then(|v| v.as_bool()) != Some(true) {
+                        continue;
+                    }
+                    if let Some(lp) = local_port {
+                        if s.get("port").and_then(|v| v.as_u64()) != Some(lp as u64) {
+                            continue;
+                        }
+                    }
+                    matched_svc = Some(s);
+                    break;
+                }
+            }
+            if let Some(s) = matched_svc {
+                let port = s.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+                let ep = s.get("endpoint").cloned().unwrap_or(Value::Null);
+                let busy = s.get("busy").and_then(|v| v.as_bool()).unwrap_or(false);
+                let warm = s.get("state").and_then(|v| v.as_str()) == Some("warm_idle");
+                let sc = if norm_pin.as_deref() == Some("local") { 1000 } else { 100 };
+                ranked.push((
+                    sc,
+                    json!({
+                        "node_id": gw.controller,
+                        "logical_node_id": "local",
+                        "tier": "local",
+                        "port": port,
+                        "endpoint": ep,
+                        "warm_hit": warm,
+                        "slots_free": if busy { 0 } else { 1 },
+                        "slots_total": 1,
+                        "score": sc,
+                        "score_breakdown": {"local_tier0": sc},
+                    }),
+                ));
+            } else if let Some((lp, lep)) = try_probe_local_tier0_endpoint_ports(local_port, sid) {
+                let sc = if norm_pin.as_deref() == Some("local") { 1000 } else { 100 };
+                ranked.push((
+                    sc,
+                    json!({
+                        "node_id": gw.controller,
+                        "logical_node_id": "local",
+                        "tier": "local",
+                        "port": lp,
+                        "endpoint": lep,
+                        "warm_hit": false,
+                        "slots_free": 1,
+                        "slots_total": 1,
+                        "score": sc,
+                        "score_breakdown": {"local_tier0": sc},
+                    }),
+                ));
+            }
+        } else if let Some((lp, lep)) = try_probe_local_tier0_endpoint_ports(local_port, sid) {
+            let sc = if norm_pin.as_deref() == Some("local") { 1000 } else { 100 };
+            ranked.push((
+                sc,
+                json!({
+                    "node_id": gw.controller,
+                    "logical_node_id": "local",
+                    "tier": "local",
+                    "port": lp,
+                    "endpoint": lep,
+                    "warm_hit": false,
+                    "slots_free": 1,
+                    "slots_total": 1,
+                    "score": sc,
+                    "score_breakdown": {"local_tier0": sc},
+                }),
+            ));
+        }
+    }
+
+    ranked.sort_by(|a, b| b.0.cmp(&a.0));
+    let endpoints: Vec<Value> = ranked.into_iter().map(|(_, v)| v).collect();
+    let ok = !endpoints.is_empty();
+    Ok((
+        if ok { 200 } else { 503 },
+        json!({
+            "ok": ok,
+            "capability": capability,
+            "service_id": sid,
+            "concurrency_mode": cap_conc_mode,
+            "gateway_proxy_prefix": format!("/v1/cap/{capability}"),
+            "endpoints": endpoints,
+        }),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn issue_local_pin_lease(
+    gw: Option<&GatewayState>,
+    ctrl: &str,
+    capability: Option<&str>,
+    service_id: &str,
+    default_model_ref: Option<&str>,
+    params_profile: Option<&str>,
+    allow_cloud_fallback: bool,
+    local_port: u16,
+    local_ep: String,
+    owner_task: &str,
+    ttl_seconds: i64,
+    is_fallback: bool,
+) -> Result<ExitJsonPayload, DispatchOutcome> {
+    let now_us = now_utc_micros();
+    let uuid = random_uuid_v4().map_err(DispatchOutcome::FleetErr)?;
+    let nonce = random_hex_16().map_err(DispatchOutcome::FleetErr)?;
+    let ttl = ttl_seconds.clamp(5, 86_400);
+    let rec = LocalPinRecord {
+        lease_id: format!("local-{uuid}"),
+        node_id: ctrl.to_string(),
+        logical_node_id: "local".to_string(),
+        service_id: service_id.to_string(),
+        capability: capability.map(|s| s.to_string()),
+        port: local_port,
+        endpoint: local_ep.clone(),
+        generation: 1,
+        nonce,
+        owner_task: owner_task.to_string(),
+        expires_at_us: now_us + ttl * 1_000_000,
+    };
+    let lease_json = rec.to_json(true, now_us);
+    if let Some(gw_state) = gw {
+        if let Ok(mut m) = gw_state.lease_mirror.write() {
+            m.local_pins.retain(|_, p| p.expires_at_us > now_us);
+            m.local_pins.insert(rec.lease_id.clone(), rec);
+        }
+    }
+    let mut body = json!({
+        "schema": CAP_LEASE_SCHEMA,
+        "ok": true,
+        "status": "acquired",
+        "action": "acquire",
+        "controller": ctrl,
+        "capability": capability,
+        "service_id": service_id,
+        "tier": "local",
+        "node_id": ctrl,
+        "logical_node_id": "local",
+        "display_name": "Local Apple Silicon MPS",
+        "gpu_api": "mps",
+        "gpu_name": "Apple Silicon Unified GPU (MPS)",
+        "host": "127.0.0.1",
+        "port": local_port,
+        "endpoint": local_ep,
+        "default_model_ref": default_model_ref,
+        "params_profile": params_profile,
+        "allow_cloud_fallback": allow_cloud_fallback,
+        "warm_hit": false,
+        "evicted_services": [],
+        "lease": lease_json,
+    });
+    if is_fallback {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("fallback_tier".to_string(), json!("local"));
+        }
+    }
+    Ok(ExitJsonPayload { code: 0, body })
+}
+
+fn resolve_gateway_owner_pid(cli_owner_pid: Option<i64>) -> Option<i64> {
+    cli_owner_pid.filter(|&p| p > 1 && p <= i32::MAX as i64)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn acquire_for_gateway_v3(
+    gw: &GatewayState,
+    capability: &str,
+    requested_node: &str,
+    on_busy: &str,
+    wait_timeout_sec: u64,
+    priority: i64,
+    ttl_seconds: i64,
+    owner_task_opt: Option<&str>,
+    cli_owner_pid: Option<i64>,
+    include_on_demand: bool,
+    allow_wake: bool,
+    force_occupied: bool,
+    local_port: Option<u16>,
+    model_opt: Option<&str>,
+    backend: Option<&str>,
+    track: &str,
+    cohort: Option<&str>,
+) -> Result<ExitJsonPayload, DispatchOutcome> {
+    let caps = load_capabilities(&gw.ctx.fleet_root);
+    let Some(cap_spec) = caps.get(capability).and_then(|v| v.as_object()) else {
+        return Ok(ExitJsonPayload {
+            code: 2,
+            body: json!({
+                "schema": CAP_LEASE_SCHEMA,
+                "ok": false,
+                "code": 400,
+                "error_code": "unknown_capability",
+                "capability": capability,
+                "message": format!("unknown capability: {capability}"),
+            }),
+        });
+    };
+    let service_id = cap_spec
+        .get("service_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("comfy");
+    let min_vram_gb = cap_spec
+        .get("min_vram_gb")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(6);
+    let allowed_tiers: Vec<String> = cap_spec
+        .get("allowed_tiers")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_else(|| vec!["lan".to_string(), "local".to_string()]);
+    let def_model = cap_spec.get("default_model_ref").and_then(|v| v.as_str());
+    let params_profile = cap_spec.get("params_profile").and_then(|v| v.as_str());
+    let allow_cloud_fallback = cap_spec
+        .get("allow_cloud_fallback")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let eff_be = backend.or_else(|| cap_spec.get("backend_affinity").and_then(|v| v.as_str()));
+    let norm_target_be: Option<String> = eff_be
+        .map(normalize_backend_name)
+        .filter(|s| !s.is_empty());
+    let shared_pipeline_req = cap_spec
+        .get("concurrency_mode")
+        .and_then(|v| v.as_str())
+        .map(|m| m.eq_ignore_ascii_case("shared_pipeline"))
+        .unwrap_or(service_id == "tts");
+
+    let short_rand = random_hex_16().unwrap_or_else(|_| "00000000".to_string());
+    let tag_prefix = capability
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>();
+    let resolved_owner = match owner_task_opt {
+        Some(o) if !o.trim().is_empty() => validate_owner_task(o.trim()).map_err(DispatchOutcome::FleetErr)?,
+        _ => match cohort {
+            Some(c) if !c.trim().is_empty() => {
+                let clean: String = c.chars().map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' }).take(24).collect();
+                format!("gw-{}-{}", clean.trim_matches('-'), &short_rand[..6])
+            }
+            _ => format!("cap-{}-{}", tag_prefix.trim_matches('-'), &short_rand[..8]),
+        },
+    };
+    // NEVER substitute gateway PID or process-wide OPL_FLEET_OWNER_PID when caller omits owner_pid!
+    let resolved_owner_pid = resolve_gateway_owner_pid(cli_owner_pid);
+
+    if requested_node.eq_ignore_ascii_case("local") {
+        if !allowed_tiers.iter().any(|t| t == "local") {
+            return Ok(ExitJsonPayload {
+                code: 2,
+                body: json!({
+                    "schema": CAP_LEASE_SCHEMA,
+                    "ok": false,
+                    "status": "unavailable",
+                    "code": 503,
+                    "error_code": "gpu_unavailable",
+                    "controller": gw.controller,
+                    "capability": capability,
+                    "service_id": service_id,
+                    "message": "local tier is not allowed for this capability",
+                }),
+            });
+        }
+        if let Some((lp, lep)) = try_probe_local_tier0_endpoint_ports(local_port, service_id) {
+            return issue_local_pin_lease(
+                Some(gw),
+                &gw.controller,
+                Some(capability),
+                service_id,
+                def_model,
+                params_profile,
+                allow_cloud_fallback,
+                lp,
+                lep,
+                &resolved_owner,
+                ttl_seconds,
+                false,
+            );
+        }
+        return Ok(ExitJsonPayload {
+            code: 2,
+            body: json!({
+                "schema": CAP_LEASE_SCHEMA,
+                "ok": false,
+                "status": "unavailable",
+                "code": 503,
+                "error_code": "gpu_unavailable",
+                "controller": gw.controller,
+                "capability": capability,
+                "service_id": service_id,
+                "message": "local Tier 0 endpoint unavailable or busy",
+            }),
+        });
+    }
+
+    let pinned_node = if requested_node.eq_ignore_ascii_case("auto") || requested_node.trim().is_empty() {
+        None
+    } else {
+        Some(normalize_node_id(requested_node).map_err(DispatchOutcome::FleetErr)?)
+    };
+
+    let specs = discover_cuda_nodes(&gw.ctx)?;
+    let snap_path = gpu_snapshot_path(&gw.ctx, gw.has_custom_state_root);
+    let clamped_wait_sec = wait_timeout_sec.clamp(1, 180);
+    let deadline = Instant::now() + Duration::from_secs(if on_busy == "wait" { clamped_wait_sec } else { 0 });
+    let ticket_id = format!("wait-{}-{}", service_id, &short_rand[..10]);
+    let mut ticket_guard = DemandTicketGuard::new(gw.ctx.state_root.clone(), ticket_id.clone());
+    let mut woke_attempted = false;
+    let mut attempt: u32 = 0;
+
+    loop {
+        attempt += 1;
+        let _ = refresh_lease_mirror_if_needed(gw);
+        let now_us = now_utc_micros();
+        let raw_gpu_nodes = gw
+            .cluster
+            .read()
+            .map_err(|_| DispatchOutcome::FleetErr("cluster_state_poisoned".to_string()))?
+            .gpu_nodes
+            .clone();
+
+        // Fast atomic path inside leases.lock: handles all ready candidates (including 6+6 shared bursts)
+        // with zero network probes, zero contention splitting, and exact sequential balance scoring!
+        let mut busy_holders: Vec<Value> = Vec::new();
+        let mut skipped_notes: Vec<Value> = Vec::new();
+        let mut wake_specs: Vec<CudaNodeSpec> = Vec::new();
+        let mut balance_zone_blocked: Option<(String, usize, Vec<String>)> = None;
+        let mut all_busy_low_prio = false;
+        let mut slow_candidates: Vec<(i64, Value, bool, CudaNodeSpec, Value, bool, usize)> = Vec::new();
+        let mut online_ids_for_commit: Vec<String> = Vec::new();
+        let mut probe_busy_for_commit: HashSet<String> = HashSet::new();
+
+        {
+            let lock_path = gw.ctx.state_root.join("controller/leases.lock");
+            let _flock = FileFlock::acquire_exclusive(&lock_path, Duration::from_secs(15))
+                .map_err(DispatchOutcome::FleetErr)?;
+            let mut store = load_lease_store(&gw.ctx.state_root)?;
+            store.schema = LEASE_SCHEMA_V3.to_string();
+
+            let mut retained = Vec::with_capacity(store.records.len());
+            let mut reaped: Vec<(Map<String, Value>, &'static str)> = Vec::new();
+            for rec in store.records.drain(..) {
+                let expired = rec
+                    .get("expires_at")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| parse_utc_micros(s).ok())
+                    .map(|exp| exp <= now_us)
+                    .unwrap_or(false);
+                if expired {
+                    reaped.push((rec, "ttl-expired"));
+                } else if crate::lease_has_dead_local_owner_pid(&rec, &gw.controller) {
+                    reaped.push((rec, "owner-pid-dead"));
+                } else {
+                    retained.push(rec);
+                }
+            }
+            store.records = retained;
+            if !reaped.is_empty() {
+                for (r, reason) in &reaped {
+                    append_audit(&mut store, "reap", r, now_us, reason);
+                }
+                store.generation += 1;
+                let _ = save_lease_store(&gw.ctx.state_root, &mut store);
+            }
+
+            let empty_pins = HashMap::new();
+            let live_leases_map = group_active_leases_from_records(&store.records, &empty_pins, &gw.controller, now_us);
+            let demand_tickets = load_active_demand_tickets_locked(&gw.ctx.state_root, now_us);
+            let mut live_nodes = raw_gpu_nodes.clone();
+            for n in &mut live_nodes {
+                if let Some(nid) = n.get("node_id").and_then(|v| v.as_str()).map(|s| s.to_string()) {
+                    let nl = live_leases_map.get(&nid).cloned().unwrap_or_else(|| json!([]));
+                    if let Some(obj) = n.as_object_mut() {
+                        obj.insert("active_leases".to_string(), nl);
+                    }
+                }
+            }
+
+            let mut held_by_service_nodes: HashMap<String, HashSet<String>> = HashMap::new();
+            let mut busy_online_nodes: HashSet<String> = HashSet::new();
+            for n in &live_nodes {
+                if !is_cuda_schedulable_node(n) {
+                    continue;
+                }
+                let Some(nid) = n.get("node_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                if n.get("power_state").and_then(|v| v.as_str()) != Some("online") {
+                    continue;
+                }
+                online_ids_for_commit.push(nid.to_string());
+                if !force_occupied && n.get("desktop_occupied").and_then(|v| v.as_bool()) == Some(true) {
+                    busy_online_nodes.insert(nid.to_string());
+                }
+                let mut leased_here = false;
+                if let Some(leases) = n.get("active_leases").and_then(|v| v.as_array()) {
+                    for l in leases {
+                        let excl = l.get("exclusive_node").and_then(|v| v.as_bool()).unwrap_or(true);
+                        let has_tag = l
+                            .get("exclusive_tags")
+                            .and_then(|v| v.as_array())
+                            .map(|a| a.iter().any(|x| x.as_str() == Some("gpu-exclusive")))
+                            .unwrap_or(false);
+                        if excl || has_tag {
+                            leased_here = true;
+                            busy_online_nodes.insert(nid.to_string());
+                            if let Some(lsid) = l.get("service_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                                held_by_service_nodes.entry(lsid.to_string()).or_default().insert(nid.to_string());
+                            }
+                        }
+                    }
+                }
+                if !leased_here {
+                    let svc_busy = n
+                        .get("services")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter().any(|s| {
+                                s.get("busy").and_then(|v| v.as_bool()).unwrap_or(false)
+                                    || s.get("state").and_then(|v| v.as_str()) == Some("busy")
+                            })
+                        })
+                        .unwrap_or(false);
+                    if svc_busy {
+                        busy_online_nodes.insert(nid.to_string());
+                        probe_busy_for_commit.insert(nid.to_string());
+                    }
+                }
+            }
+            let held_by_service: HashMap<String, usize> = held_by_service_nodes
+                .into_iter()
+                .map(|(k, v)| (k, v.len()))
+                .collect();
+
+            let mut pre_cands: Vec<(CudaNodeSpec, Value, usize, bool, usize)> = Vec::new();
+            let mut has_flex = false;
+            if allowed_tiers.iter().any(|t| t == "lan") {
+                for spec in &specs {
+                    if let Some(ref pin) = pinned_node {
+                        if &spec.node_id != pin && &spec.logical_node_id != pin {
+                            continue;
+                        }
+                    }
+                    if !include_on_demand && spec.availability_policy == "on_demand" {
+                        skipped_notes.push(json!({"node_id": spec.node_id, "reason": "on_demand_excluded"}));
+                        continue;
+                    }
+                    let Some(live_node) = live_nodes
+                        .iter()
+                        .find(|n| n.get("node_id").and_then(|v| v.as_str()) == Some(spec.node_id.as_str()))
+                        .cloned()
+                    else {
+                        continue;
+                    };
+                    let pstate = live_node.get("power_state").and_then(|v| v.as_str()).unwrap_or("offline");
+                    if pstate != "online" {
+                        if allow_wake && spec.wakeable {
+                            wake_specs.push(spec.clone());
+                            skipped_notes.push(json!({"node_id": spec.node_id, "reason": "sleeping_wakeable"}));
+                        } else {
+                            skipped_notes.push(json!({"node_id": spec.node_id, "reason": pstate}));
+                        }
+                        continue;
+                    }
+                    if !force_occupied && live_node.get("desktop_occupied").and_then(|v| v.as_bool()) == Some(true) {
+                        skipped_notes.push(json!({
+                            "node_id": spec.node_id,
+                            "reason": "desktop_occupied",
+                            "skip_reason": "desktop_occupied",
+                        }));
+                        continue;
+                    }
+                    let has_svc_configured = spec.services.iter().any(|s| {
+                        s.get("id").and_then(|v| v.as_str()) == Some(service_id)
+                            && s.get("port").and_then(|v| v.as_u64()).unwrap_or(0) > 0
+                    });
+                    if !has_svc_configured {
+                        skipped_notes.push(json!({
+                            "node_id": spec.node_id,
+                            "reason": "service_not_configured",
+                        }));
+                        continue;
+                    }
+                    let node_shared_mode = shared_pipeline_req
+                        || spec
+                            .concurrency_mode_by_service
+                            .get(service_id)
+                            .map(|m| m == "shared_pipeline")
+                            .unwrap_or(false);
+                    let node_max_shared = spec
+                        .max_shared_slots_by_service
+                        .get(service_id)
+                        .copied()
+                        .unwrap_or(if service_id == "tts" { spec.tts_pipeline_slots } else { 1 });
+                    let (busy_opt, active_shared_cnt) = node_busy_reason_for_request(
+                        &live_node,
+                        service_id,
+                        norm_target_be.as_deref(),
+                        node_shared_mode,
+                        node_max_shared,
+                    );
+                    if let Some((holder, h_svc, ttl_rem)) = busy_opt {
+                        let holder_prio = live_node
+                            .get("active_leases")
+                            .and_then(|v| v.as_array())
+                            .and_then(|arr| arr.iter().find_map(|l| l.get("priority").and_then(|v| v.as_i64())))
+                            .unwrap_or(500);
+                        busy_holders.push(json!({
+                            "node_id": spec.node_id,
+                            "logical_node_id": spec.logical_node_id,
+                            "holder": holder,
+                            "holder_service": h_svc,
+                            "holder_priority": holder_prio,
+                            "ttl_remaining_sec": ttl_rem,
+                        }));
+                        continue;
+                    }
+                    let be_allowed = norm_target_be
+                        .as_deref()
+                        .map(|b| spec.pinned_backends.is_empty() || spec.pinned_backends.iter().any(|p| p == b))
+                        .unwrap_or(true);
+                    if be_allowed && spec.workload_role != "batch_primary" {
+                        has_flex = true;
+                    }
+                    pre_cands.push((spec.clone(), live_node, active_shared_cnt, node_shared_mode, node_max_shared));
+                }
+            }
+
+            let eligible_be_cnt = pre_cands
+                .iter()
+                .filter(|(sp, _, _, _, _)| {
+                    norm_target_be
+                        .as_deref()
+                        .map(|b| sp.pinned_backends.is_empty() || sp.pinned_backends.iter().any(|p| p == b))
+                        .unwrap_or(true)
+                })
+                .count();
+
+            let mut scored: Vec<(i64, Value, bool, CudaNodeSpec, Value, bool, usize)> = Vec::new();
+            for (spec, live_node, active_shared_cnt, node_shared_mode, node_max_shared) in pre_cands {
+                if let Some(ref be) = norm_target_be {
+                    let pinned_out = !spec.pinned_backends.is_empty() && !spec.pinned_backends.iter().any(|p| p == be);
+                    if pinned_out && eligible_be_cnt > 0 {
+                        skipped_notes.push(json!({"node_id": spec.node_id, "reason": "pinned_backend_mismatch"}));
+                        continue;
+                    }
+                }
+                let (score, breakdown, warm_hit) = score_gpu_node_for_service_v3(
+                    &live_node,
+                    &spec,
+                    service_id,
+                    def_model,
+                    norm_target_be.as_deref(),
+                    track,
+                    priority,
+                    has_flex,
+                    active_shared_cnt,
+                    node_shared_mode,
+                );
+                scored.push((score, breakdown, warm_hit, spec, live_node, node_shared_mode, node_max_shared));
+            }
+            scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.3.node_id.cmp(&b.3.node_id)));
+
+            let all_joining_shared = !scored.is_empty()
+                && scored.iter().all(|(_, _, _, _, ln, sm, _)| {
+                    *sm && count_compatible_shared_leases_on_node(ln, service_id, norm_target_be.as_deref()) > 0
+                });
+            if !scored.is_empty() && !all_joining_shared {
+                if let Some((bz_reason, reserved, waiting)) = evaluate_balance_zone_admission(
+                    &online_ids_for_commit,
+                    &held_by_service,
+                    &busy_online_nodes,
+                    &demand_tickets,
+                    service_id,
+                    priority,
+                    if ticket_guard.active { Some(ticket_id.as_str()) } else { None },
+                ) {
+                    balance_zone_blocked = Some((bz_reason, reserved, waiting));
+                    scored.clear();
+                }
+            }
+            if !busy_holders.is_empty() {
+                all_busy_low_prio = busy_holders
+                    .iter()
+                    .all(|h| h.get("holder_priority").and_then(|v| v.as_i64()).unwrap_or(500) < 500);
+            }
+
+            if let Some((ref bz_reason, reserved, ref waiting)) = balance_zone_blocked {
+                if on_busy != "wait" {
+                    return Ok(ExitJsonPayload {
+                        code: 2,
+                        body: json!({
+                            "schema": CAP_LEASE_SCHEMA,
+                            "ok": false,
+                            "status": "busy",
+                            "code": 409,
+                            "error_code": "balance_zone_reserved",
+                            "controller": gw.controller,
+                            "capability": capability,
+                            "service_id": service_id,
+                            "reason": bz_reason,
+                            "reserved_lanes": reserved,
+                            "waiting_services": waiting,
+                            "local_fallback_allowed": allowed_tiers.iter().any(|t| t == "local"),
+                            "allow_cloud_fallback": allow_cloud_fallback,
+                            "skipped": skipped_notes,
+                            "message": format!("GPU lane reserved by OPL Fleet dynamic balance zone ({bz_reason})"),
+                        }),
+                    });
+                }
+            }
+
+            if on_busy == "reject" && !busy_holders.is_empty() && (pinned_node.is_some() || scored.is_empty()) {
+                let primary_busy = &busy_holders[0];
+                return Ok(ExitJsonPayload {
+                    code: 2,
+                    body: json!({
+                        "schema": CAP_LEASE_SCHEMA,
+                        "ok": false,
+                        "status": "busy",
+                        "code": 409,
+                        "error_code": "gpu_busy",
+                        "controller": gw.controller,
+                        "capability": capability,
+                        "service_id": service_id,
+                        "node_id": primary_busy.get("node_id").cloned().unwrap_or(Value::Null),
+                        "holder": primary_busy.get("holder").cloned().unwrap_or(json!("unknown")),
+                        "holder_service": primary_busy.get("holder_service").cloned().unwrap_or(Value::Null),
+                        "ttl_remaining_sec": primary_busy.get("ttl_remaining_sec").cloned().unwrap_or(json!(60)),
+                        "local_fallback_allowed": allowed_tiers.iter().any(|t| t == "local"),
+                        "allow_cloud_fallback": allow_cloud_fallback,
+                        "busy_nodes": busy_holders,
+                        "message": "target GPU capacity is currently busy",
+                    }),
+                });
+            }
+
+            let min_vram_mib = (min_vram_gb.max(0)) * 1024;
+            for (score, breakdown, warm_hit, spec, live_node, node_shared_mode, _node_max_shared) in scored {
+                let joining_shared = node_shared_mode
+                    && count_compatible_shared_leases_on_node(&live_node, service_id, norm_target_be.as_deref()) > 0;
+                let has_foreign_warm = !joining_shared
+                    && live_node
+                        .get("services")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter().any(|s| {
+                                s.get("id").and_then(|v| v.as_str()) != Some(service_id)
+                                    && s.get("state").and_then(|v| v.as_str()) == Some("warm_idle")
+                                    && s.get("eviction_policy").and_then(|v| v.as_str()) != Some("observe_and_avoid")
+                            })
+                        })
+                        .unwrap_or(false);
+                let svc_entry = live_node
+                    .get("services")
+                    .and_then(|v| v.as_array())
+                    .and_then(|arr| arr.iter().find(|s| s.get("id").and_then(|v| v.as_str()) == Some(service_id)));
+                let svc_online = svc_entry.and_then(|s| s.get("online").and_then(|v| v.as_bool())).unwrap_or(false);
+                let svc_spec_opt = spec.services.iter().find(|s| s.get("id").and_then(|v| v.as_str()) == Some(service_id));
+                let needs_start = svc_spec_opt.map(service_has_start_hook).unwrap_or(false) && !svc_online;
+                let cur_free_mib = live_node.get("vram_free_mib").and_then(|v| v.as_i64()).unwrap_or(0);
+                let target_svc_vram = svc_entry.and_then(|s| s.get("vram_used_mib").and_then(|v| v.as_i64())).unwrap_or(0);
+                let total_mib = live_node.get("vram_total_mib").and_then(|v| v.as_i64()).unwrap_or(0);
+                let vram_ok = joining_shared || min_vram_mib == 0 || total_mib == 0 || (cur_free_mib + target_svc_vram) >= min_vram_mib;
+
+                if !has_foreign_warm && vram_ok && !needs_start {
+                    // Commit directly inside leases.lock — zero extra RTTs!
+                    let lease_id = random_uuid_v4().map_err(DispatchOutcome::FleetErr)?;
+                    let nonce = random_hex_16().map_err(DispatchOutcome::FleetErr)?;
+                    let prio_c = priority.clamp(0, 1000);
+                    let ttl_c = ttl_seconds.clamp(5, 86_400);
+                    let now_iso = format_utc_micros(now_us, true);
+                    let exp_iso = format_utc_micros(now_us + ttl_c * 1_000_000, true);
+                    let instance_root = gw.ctx.fleet_root.parent().unwrap_or(&gw.ctx.fleet_root);
+                    let control_commit = resolve_git_head_commit(instance_root);
+                    let (workload_class, preemptible) = if prio_c < 500 {
+                        ("background", true)
+                    } else {
+                        ("foreground", false)
+                    };
+                    store.generation += 1;
+                    let gen = store.generation;
+                    let gpu_name_str = live_node.get("gpu_name").and_then(|v| v.as_str());
+                    let mut rec_map: Map<String, Value> = serde_json::from_value(json!({
+                        "acquired_at": now_iso,
+                        "admission": {
+                            "busy": false,
+                            "checked_at": now_iso,
+                            "gpu_api": "cuda",
+                            "gpu_model": gpu_name_str,
+                            "interactive_busy": false,
+                            "inventory_age_seconds": 0,
+                            "min_gpu_memory_gb": min_vram_gb.max(0),
+                            "min_memory_gb": 0,
+                            "power_ok": true,
+                            "requirements": ["cuda", "gpu"],
+                            "storage_ok": true,
+                            "thermal_ok": true,
+                            "work_volume_ready": true
+                        },
+                        "control_commit": control_commit,
+                        "dispatch_adapter": "lease-only",
+                        "exclusive_node": false,
+                        "exclusive_tags": ["gpu-exclusive"],
+                        "expires_at": exp_iso,
+                        "generation": gen,
+                        "lease_id": lease_id,
+                        "node_id": spec.node_id,
+                        "nonce": nonce,
+                        "owner_run": format!("run-{}", &nonce[..12]),
+                        "owner_task": resolved_owner,
+                        "owner_thread": format!("cap:{capability}"),
+                        "phase": "interruptible",
+                        "preemptible": preemptible,
+                        "priority": prio_c,
+                        "role": Value::Null,
+                        "slots": 1,
+                        "workload_class": workload_class,
+                        "service_id": service_id,
+                        "capability": capability,
+                    }))
+                    .map_err(|e| DispatchOutcome::FleetErr(format!("lease build error: {e}")))?;
+                    if let Some(valid_pid) = resolved_owner_pid.filter(|&p| p > 1) {
+                        rec_map.insert("owner_pid".to_string(), json!(valid_pid));
+                        rec_map.insert("owner_host".to_string(), json!(gw.controller));
+                    }
+                    if node_shared_mode {
+                        rec_map.insert("shared_pipeline".to_string(), json!(true));
+                        if let Some(be) = norm_target_be.as_deref() {
+                            rec_map.insert("shared_backend".to_string(), json!(be));
+                        }
+                    }
+                    store.records.push(rec_map.clone());
+                    append_audit(&mut store, "acquire", &rec_map, now_us, "gpu-arbiter-admitted");
+                    save_lease_store(&gw.ctx.state_root, &mut store)?;
+                    let mut rem_tickets = demand_tickets;
+                    if ticket_guard.active {
+                        rem_tickets.retain(|t| t.get("ticket_id").and_then(|v| v.as_str()) != Some(ticket_id.as_str()));
+                    }
+                    if !rem_tickets.is_empty() || gpu_demand_path(&gw.ctx.state_root).is_file() {
+                        let _ = sync_demand_doc_already_locked(&gw.ctx.state_root, &store.records, &rem_tickets, now_us);
+                    }
+                    let mirror_recs = store.records.clone();
+                    let mirror_gen = store.generation;
+                    drop(_flock);
+
+                    update_lease_mirror_after_write(gw, mirror_gen, mirror_recs, Some(rem_tickets));
+                    ticket_guard.release();
+
+                    let port = svc_entry.and_then(|s| s.get("port").and_then(|v| v.as_u64())).unwrap_or(0) as u16;
+                    let eff_host = live_node.get("host").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).unwrap_or(&spec.host);
+                    let endpoint = svc_entry
+                        .and_then(|s| s.get("endpoint").and_then(|v| v.as_str()))
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| {
+                            if port > 0 { format!("{HTTP_PROTO}{eff_host}:{port}") } else { format!("{HTTP_PROTO}{eff_host}") }
+                        });
+                    return Ok(ExitJsonPayload {
+                        code: 0,
+                        body: json!({
+                            "schema": CAP_LEASE_SCHEMA,
+                            "ok": true,
+                            "status": "acquired",
+                            "action": "acquire",
+                            "controller": gw.controller,
+                            "capability": capability,
+                            "service_id": service_id,
+                            "tier": "lan",
+                            "node_id": spec.node_id,
+                            "logical_node_id": spec.logical_node_id,
+                            "display_name": spec.display_name,
+                            "gpu_api": "cuda",
+                            "gpu_name": gpu_name_str,
+                            "host": eff_host,
+                            "port": port,
+                            "endpoint": endpoint,
+                            "default_model_ref": def_model,
+                            "params_profile": params_profile,
+                            "allow_cloud_fallback": allow_cloud_fallback,
+                            "warm_hit": warm_hit,
+                            "evicted_services": [],
+                            "score": score,
+                            "score_breakdown": breakdown,
+                            "skipped": skipped_notes,
+                            "lease": Value::Object(rec_map),
+                        }),
+                    });
+                } else {
+                    slow_candidates.push((score, breakdown, warm_hit, spec, live_node, node_shared_mode, _node_max_shared));
+                }
+            }
+        }
+
+        // Slow path: eviction or start_hook outside leases.lock inside per-node gpu_node_<id>.lock
+        for (score, breakdown, warm_hit, spec, mut live_node, node_shared_mode, node_max_shared) in slow_candidates {
+            let node_lock_path = gw.ctx.state_root.join(format!("controller/gpu_node_{}.lock", spec.node_id));
+            let _node_flock = FileFlock::acquire_exclusive(&node_lock_path, Duration::from_secs(15))
+                .map_err(DispatchOutcome::FleetErr)?;
+
+            if let Some(reason_err) = pre_check_gpu_lease_admission(
+                &gw.ctx,
+                &spec.node_id,
+                service_id,
+                priority,
+                &online_ids_for_commit,
+                &probe_busy_for_commit,
+                if ticket_guard.active { Some(ticket_id.as_str()) } else { None },
+                node_shared_mode,
+                norm_target_be.as_deref(),
+                node_max_shared,
+            ) {
+                if reason_err.starts_with("balance_zone_reserved:") && on_busy != "wait" {
+                    let parts: Vec<&str> = reason_err.splitn(3, ':').collect();
+                    return Ok(ExitJsonPayload {
+                        code: 2,
+                        body: json!({
+                            "schema": CAP_LEASE_SCHEMA,
+                            "ok": false,
+                            "status": "busy",
+                            "code": 409,
+                            "error_code": "balance_zone_reserved",
+                            "controller": gw.controller,
+                            "capability": capability,
+                            "service_id": service_id,
+                            "reason": parts.get(1).copied().unwrap_or("reserved"),
+                            "local_fallback_allowed": allowed_tiers.iter().any(|t| t == "local"),
+                            "allow_cloud_fallback": allow_cloud_fallback,
+                            "message": "GPU lane reserved by OPL Fleet dynamic balance zone",
+                        }),
+                    });
+                }
+                busy_holders.push(json!({"node_id": spec.node_id, "holder": reason_err, "ttl_remaining_sec": 60}));
+                continue;
+            }
+
+            let min_vram_mib = (min_vram_gb.max(0)) * 1024;
+            let cur_free_mib = live_node.get("vram_free_mib").and_then(|v| v.as_i64()).unwrap_or(0);
+            let has_foreign_warm = live_node
+                .get("services")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter().any(|s| {
+                        s.get("id").and_then(|v| v.as_str()) != Some(service_id)
+                            && s.get("state").and_then(|v| v.as_str()) == Some("warm_idle")
+                            && s.get("eviction_policy").and_then(|v| v.as_str()) != Some("observe_and_avoid")
+                    })
+                })
+                .unwrap_or(false);
+
+            let mut evicted_services: Vec<String> = Vec::new();
+            if has_foreign_warm || cur_free_mib < min_vram_mib {
+                let (ev, sk) = evict_idle_services_on_node(
+                    &gw.ctx.home,
+                    &spec,
+                    &live_node,
+                    Some(service_id),
+                    force_occupied,
+                );
+                let peer_busy = sk.iter().any(|it| {
+                    it.get("reason").and_then(|v| v.as_str()).map(|r| r.contains("busy")).unwrap_or(false)
+                });
+                if peer_busy {
+                    busy_holders.push(json!({"node_id": spec.node_id, "holder": "peer_became_busy_during_evict", "ttl_remaining_sec": 60}));
+                    continue;
+                }
+                evicted_services = ev;
+                if !evicted_services.is_empty() {
+                    for wait_step in 0..4 {
+                        thread::sleep(Duration::from_millis(if wait_step == 0 { 120 } else { 350 }));
+                        let nl = active_leases_by_node(&gw.ctx, now_utc_micros())
+                            .ok()
+                            .and_then(|m| m.get(&spec.node_id).and_then(|v| v.as_array()).cloned())
+                            .unwrap_or_default();
+                        live_node = probe_single_node(spec.clone(), nl);
+                        if live_node.get("vram_free_mib").and_then(|v| v.as_i64()).unwrap_or(0) >= min_vram_mib {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let verified_free_mib = live_node.get("vram_free_mib").and_then(|v| v.as_i64()).unwrap_or(0);
+            let total_mib = live_node.get("vram_total_mib").and_then(|v| v.as_i64()).unwrap_or(0);
+            let target_svc_vram = live_node
+                .get("services")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| {
+                    arr.iter()
+                        .find(|s| s.get("id").and_then(|v| v.as_str()) == Some(service_id))
+                        .and_then(|s| s.get("vram_used_mib").and_then(|v| v.as_i64()))
+                })
+                .unwrap_or(0);
+            if min_vram_mib > 0 && total_mib > 0 && (verified_free_mib + target_svc_vram) < min_vram_mib {
+                skipped_notes.push(json!({"node_id": spec.node_id, "reason": "insufficient_vram_after_evict"}));
+                continue;
+            }
+
+            let svc_spec_opt = spec.services.iter().find(|s| s.get("id").and_then(|v| v.as_str()) == Some(service_id));
+            let svc_online = live_node
+                .get("services")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.iter().find(|s| s.get("id").and_then(|v| v.as_str()) == Some(service_id)))
+                .and_then(|s| s.get("online").and_then(|v| v.as_bool()))
+                .unwrap_or(false);
+            let mut started_by_hook = false;
+            if let Some(svc_spec) = svc_spec_opt {
+                if service_has_start_hook(svc_spec) && !svc_online {
+                    match invoke_start_hook(&gw.ctx.home, &spec, svc_spec, model_opt) {
+                        Ok(ran) => {
+                            started_by_hook = ran;
+                            if ran {
+                                let nl = active_leases_by_node(&gw.ctx, now_utc_micros())
+                                    .ok()
+                                    .and_then(|m| m.get(&spec.node_id).and_then(|v| v.as_array()).cloned())
+                                    .unwrap_or_default();
+                                live_node = probe_single_node(spec.clone(), nl);
+                            }
+                        }
+                        Err(e) => {
+                            skipped_notes.push(json!({"node_id": spec.node_id, "reason": e}));
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            let svc_entry = live_node
+                .get("services")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.iter().find(|s| s.get("id").and_then(|v| v.as_str()) == Some(service_id)).cloned());
+            let port = svc_entry.as_ref().and_then(|s| s.get("port").and_then(|v| v.as_u64())).unwrap_or(0) as u16;
+            let eff_host = live_node.get("host").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).unwrap_or(&spec.host);
+            let endpoint = svc_entry
+                .as_ref()
+                .and_then(|s| s.get("endpoint").and_then(|v| v.as_str()))
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| if port > 0 { format!("{HTTP_PROTO}{eff_host}:{port}") } else { format!("{HTTP_PROTO}{eff_host}") });
+            let gpu_name_str = live_node.get("gpu_name").and_then(|v| v.as_str());
+
+            match commit_gpu_lease_record(
+                &gw.ctx,
+                &gw.controller,
+                &spec.node_id,
+                &resolved_owner,
+                resolved_owner_pid,
+                Some(capability),
+                service_id,
+                priority,
+                ttl_seconds,
+                min_vram_gb,
+                gpu_name_str,
+                &online_ids_for_commit,
+                &probe_busy_for_commit,
+                if ticket_guard.active { Some(ticket_id.as_str()) } else { None },
+                node_shared_mode,
+                norm_target_be.as_deref(),
+                node_max_shared,
+            ) {
+                Ok((lease_rec, live_leases_post)) => {
+                    ticket_guard.release();
+                    if let Ok((gen, recs)) = crate::load_lease_meta_and_records(&gw.ctx.state_root) {
+                        update_lease_mirror_after_write(gw, gen, recs, None);
+                    }
+                    if let Ok(mut cl) = gw.cluster.write() {
+                        if let Some(slot) = cl.gpu_nodes.iter_mut().find(|n| n.get("node_id").and_then(|v| v.as_str()) == Some(spec.node_id.as_str())) {
+                            *slot = live_node.clone();
+                        }
+                    }
+                    let _ = live_leases_post;
+                    let _ = snap_path;
+                    return Ok(ExitJsonPayload {
+                        code: 0,
+                        body: json!({
+                            "schema": CAP_LEASE_SCHEMA,
+                            "ok": true,
+                            "status": "acquired",
+                            "action": "acquire",
+                            "controller": gw.controller,
+                            "capability": capability,
+                            "service_id": service_id,
+                            "tier": "lan",
+                            "node_id": spec.node_id,
+                            "logical_node_id": spec.logical_node_id,
+                            "display_name": spec.display_name,
+                            "gpu_api": "cuda",
+                            "gpu_name": gpu_name_str,
+                            "host": eff_host,
+                            "port": port,
+                            "endpoint": endpoint,
+                            "default_model_ref": def_model,
+                            "params_profile": params_profile,
+                            "allow_cloud_fallback": allow_cloud_fallback,
+                            "warm_hit": warm_hit,
+                            "evicted_services": evicted_services,
+                            "score": score,
+                            "score_breakdown": breakdown,
+                            "skipped": skipped_notes,
+                            "lease": Value::Object(lease_rec),
+                        }),
+                    });
+                }
+                Err(conflict) => {
+                    // CAS failure rollback for start_hook: stop orphan rp-llm to avoid 20 GiB VRAM leak!
+                    if started_by_hook {
+                        if let Some(svc_spec) = svc_spec_opt {
+                            let _ = invoke_unload_hook(&gw.ctx.home, &spec, svc_spec);
+                        }
+                    }
+                    if conflict.starts_with("balance_zone_reserved:") && on_busy != "wait" {
+                        let parts: Vec<&str> = conflict.splitn(3, ':').collect();
+                        return Ok(ExitJsonPayload {
+                            code: 2,
+                            body: json!({
+                                "schema": CAP_LEASE_SCHEMA,
+                                "ok": false,
+                                "status": "busy",
+                                "code": 409,
+                                "error_code": "balance_zone_reserved",
+                                "controller": gw.controller,
+                                "capability": capability,
+                                "service_id": service_id,
+                                "reason": parts.get(1).copied().unwrap_or("reserved"),
+                                "local_fallback_allowed": allowed_tiers.iter().any(|t| t == "local"),
+                                "allow_cloud_fallback": allow_cloud_fallback,
+                                "message": "GPU lane reserved by OPL Fleet dynamic balance zone",
+                            }),
+                        });
+                    }
+                    busy_holders.push(json!({"node_id": spec.node_id, "holder": conflict, "ttl_remaining_sec": 60}));
+                    continue;
+                }
+            }
+        }
+
+        if allow_wake && !woke_attempted && !wake_specs.is_empty() {
+            woke_attempted = true;
+            for wspec in &wake_specs {
+                if send_nonblocking_wol(wspec) {
+                    gw.reset_backoff_for_node(&wspec.node_id);
+                }
+            }
+            gw.wake_probe_loop();
+        }
+
+        if on_busy == "wait"
+            && (!busy_holders.is_empty() || balance_zone_blocked.is_some() || !wake_specs.is_empty())
+            && Instant::now() < deadline
+        {
+            if !ticket_guard.active {
+                let ticket_ttl = (clamped_wait_sec as i64 + 15).min(210);
+                ticket_guard.register(
+                    Some(capability),
+                    service_id,
+                    &resolved_owner,
+                    priority,
+                    requested_node,
+                    ticket_ttl,
+                );
+            }
+            let sleep_ms = (150 + (attempt as u64 * 50)).min(450);
+            thread::sleep(Duration::from_millis(sleep_ms));
+            continue;
+        }
+
+        ticket_guard.release();
+
+        if on_busy == "failover" && priority >= 500 && !busy_holders.is_empty() && all_busy_low_prio {
+            upsert_demand_ticket(
+                &gw.ctx.state_root,
+                &format!("yield-hint:{service_id}"),
+                Some(capability),
+                service_id,
+                &resolved_owner,
+                priority,
+                requested_node,
+                YIELD_HINT_TTL_SECS,
+            );
+        }
+
+        if on_busy == "failover" && pinned_node.is_none() && allowed_tiers.iter().any(|t| t == "local") {
+            if let Some((lp, lep)) = try_probe_local_tier0_endpoint_ports(local_port, service_id) {
+                return issue_local_pin_lease(
+                    Some(gw),
+                    &gw.controller,
+                    Some(capability),
+                    service_id,
+                    def_model,
+                    params_profile,
+                    allow_cloud_fallback,
+                    lp,
+                    lep,
+                    &resolved_owner,
+                    ttl_seconds,
+                    true,
+                );
+            }
+        }
+
+        if !busy_holders.is_empty() {
+            let primary = &busy_holders[0];
+            return Ok(ExitJsonPayload {
+                code: 2,
+                body: json!({
+                    "schema": CAP_LEASE_SCHEMA,
+                    "ok": false,
+                    "status": "busy",
+                    "code": 409,
+                    "error_code": "gpu_busy",
+                    "controller": gw.controller,
+                    "capability": capability,
+                    "service_id": service_id,
+                    "node_id": primary.get("node_id").cloned().unwrap_or(Value::Null),
+                    "holder": primary.get("holder").cloned().unwrap_or(json!("unknown")),
+                    "holder_service": primary.get("holder_service").cloned().unwrap_or(Value::Null),
+                    "ttl_remaining_sec": primary.get("ttl_remaining_sec").cloned().unwrap_or(json!(60)),
+                    "local_fallback_allowed": allowed_tiers.iter().any(|t| t == "local"),
+                    "allow_cloud_fallback": allow_cloud_fallback,
+                    "busy_nodes": busy_holders,
+                    "skipped": skipped_notes,
+                    "message": "all eligible GPU nodes are currently busy",
+                }),
+            });
+        }
+
+        return Ok(ExitJsonPayload {
+            code: 2,
+            body: json!({
+                "schema": CAP_LEASE_SCHEMA,
+                "ok": false,
+                "status": "unavailable",
+                "code": 503,
+                "error_code": "gpu_unavailable",
+                "controller": gw.controller,
+                "capability": capability,
+                "service_id": service_id,
+                "local_fallback_allowed": allowed_tiers.iter().any(|t| t == "local"),
+                "allow_cloud_fallback": allow_cloud_fallback,
+                "skipped": skipped_notes,
+                "message": "no eligible online GPU node matched requirements",
+            }),
+        });
+    }
+}
+
+pub(crate) fn gateway_acquire_lease(
+    gw: &GatewayState,
+    body: &Value,
+) -> Result<(u16, Value), DispatchOutcome> {
+    let capability = body
+        .get("capability")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| DispatchOutcome::FleetErr("capability is required".to_string()))?;
+    let node = body
+        .get("node")
+        .or_else(|| body.get("node_id"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("auto");
+    let on_busy = body.get("on_busy").and_then(|v| v.as_str()).unwrap_or("wait");
+    if !matches!(on_busy, "wait" | "failover" | "reject") {
+        return Ok((
+            400,
+            json!({"ok": false, "error_code": "invalid_on_busy", "message": "on_busy must be wait|failover|reject"}),
+        ));
+    }
+    let wait_timeout_sec = body.get("wait_timeout_sec").and_then(|v| v.as_u64()).unwrap_or(45);
+    let track = body.get("track").and_then(|v| v.as_str()).unwrap_or("batch");
+    let priority = body
+        .get("priority")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(if track == "realtime" { 850 } else { 800 });
+    let ttl_seconds = body.get("ttl_seconds").and_then(|v| v.as_i64()).unwrap_or(300);
+    let owner_task = body.get("owner_task").and_then(|v| v.as_str());
+    let owner_pid = body.get("owner_pid").and_then(|v| v.as_i64());
+    let include_on_demand = body.get("include_on_demand").and_then(|v| v.as_bool()).unwrap_or(true);
+    let allow_wake = body.get("allow_wake").and_then(|v| v.as_bool()).unwrap_or(false);
+    let force_occupied = body.get("force_occupied").and_then(|v| v.as_bool()).unwrap_or(false);
+    let local_port = body.get("local_port").and_then(|v| v.as_u64()).map(|p| p as u16);
+    let model = body.get("model").and_then(|v| v.as_str());
+    let backend = body.get("backend").and_then(|v| v.as_str());
+    let cohort = body.get("cohort").and_then(|v| v.as_str());
+
+    let res = acquire_for_gateway_v3(
+        gw,
+        capability,
+        node,
+        on_busy,
+        wait_timeout_sec,
+        priority,
+        ttl_seconds,
+        owner_task,
+        owner_pid,
+        include_on_demand,
+        allow_wake,
+        force_occupied,
+        local_port,
+        model,
+        backend,
+        track,
+        cohort,
+    )?;
+    let mut payload = res.body;
+    if res.code == 0 {
+        if let Some(obj) = payload.as_object_mut() {
+            let host_port = if gw.listen_addr.starts_with("0.0.0.0:") {
+                gw.listen_addr.replacen("0.0.0.0:", "127.0.0.1:", 1)
+            } else {
+                gw.listen_addr.clone()
+            };
+            obj.insert(
+                "gateway_proxy_url".to_string(),
+                json!(format!("{HTTP_PROTO}{host_port}/v1/cap/{capability}")),
+            );
+        }
+        Ok((200, payload))
+    } else {
+        let code = payload.get("code").and_then(|v| v.as_u64()).unwrap_or(503) as u16;
+        Ok((code.max(400), payload))
+    }
+}
+
+pub(crate) fn gateway_heartbeat_lease(
+    gw: &GatewayState,
+    body: &Value,
+) -> Result<(u16, Value), DispatchOutcome> {
+    let lease_id = body
+        .get("lease_id")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| DispatchOutcome::FleetErr("lease_id is required".to_string()))?;
+    let node_raw = body
+        .get("node_id")
+        .or_else(|| body.get("node"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let generation = body
+        .get("generation")
+        .and_then(|v| v.as_i64())
+        .ok_or_else(|| DispatchOutcome::FleetErr("generation is required".to_string()))?;
+    let nonce = body
+        .get("nonce")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| DispatchOutcome::FleetErr("nonce is required".to_string()))?;
+    let owner_task = body
+        .get("owner_task")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| DispatchOutcome::FleetErr("owner_task is required".to_string()))?;
+    let ttl_seconds = body
+        .get("ttl_seconds")
+        .or_else(|| body.get("ttl"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(300)
+        .clamp(5, 86_400);
+
+    if lease_id.starts_with("local-") {
+        let now_us = now_utc_micros();
+        let mut m = gw
+            .lease_mirror
+            .write()
+            .map_err(|_| DispatchOutcome::FleetErr("lease_mirror_poisoned".to_string()))?;
+        let Some(pin) = m.local_pins.get(lease_id).cloned() else {
+            return Ok((
+                404,
+                json!({"ok": false, "error_code": "lease_not_found", "message": "local lease not found"}),
+            ));
+        };
+        if pin.expires_at_us <= now_us {
+            m.local_pins.remove(lease_id);
+            return Ok((
+                409,
+                json!({"ok": false, "error_code": "lease_expired", "message": "local lease expired"}),
+            ));
+        }
+        let node_ok = node_raw.is_empty()
+            || node_raw.eq_ignore_ascii_case("local")
+            || node_raw == pin.node_id;
+        if !node_ok
+            || pin.generation != generation
+            || pin.owner_task != owner_task
+            || !crate::constant_time_eq(&pin.nonce, nonce)
+        {
+            return Ok((
+                409,
+                json!({"ok": false, "error_code": "lease_cas_mismatch", "message": "lease compare-and-swap mismatch"}),
+            ));
+        }
+        let new_nonce = random_hex_16().map_err(DispatchOutcome::FleetErr)?;
+        let mut updated = pin;
+        updated.generation += 1;
+        updated.nonce = new_nonce;
+        updated.expires_at_us = now_us + ttl_seconds * 1_000_000;
+        let out_json = updated.to_json(true, now_us);
+        m.local_pins.insert(lease_id.to_string(), updated);
+        return Ok((
+            200,
+            json!({
+                "schema": CAP_LEASE_SCHEMA,
+                "ok": true,
+                "action": "renew",
+                "controller": gw.controller,
+                "yield_requested": false,
+                "this_node_yield_recommended": false,
+                "target_max_cards": Value::Null,
+                "yield_nodes": [],
+                "yield_mode": Value::Null,
+                "lease": out_json,
+            }),
+        ));
+    }
+
+    if node_raw.trim().is_empty() {
+        return Ok((
+            400,
+            json!({"ok": false, "error_code": "missing_node_id", "message": "node_id is required"}),
+        ));
+    }
+
+    match exec_gpu_or_cap_command(
+        &gw.ctx,
+        gw.has_custom_state_root,
+        GpuCommand::CapRenew {
+            node_id: node_raw.to_string(),
+            lease_id: lease_id.to_string(),
+            generation,
+            nonce: nonce.to_string(),
+            owner_task: owner_task.to_string(),
+            ttl_seconds,
+        },
+    ) {
+        Ok(out) => {
+            if let Ok((gen, recs)) = crate::load_lease_meta_and_records(&gw.ctx.state_root) {
+                update_lease_mirror_after_write(gw, gen, recs, None);
+            }
+            Ok((200, out.body))
+        }
+        Err(DispatchOutcome::FleetErr(msg)) => Ok(map_cas_error_to_http(&msg)),
+        Err(DispatchOutcome::Fallback) => Ok((
+            503,
+            json!({"ok": false, "error_code": "heartbeat_unavailable", "message": "lease store fallback"}),
+        )),
+    }
+}
+
+pub(crate) fn gateway_release_lease(
+    gw: &GatewayState,
+    body: &Value,
+) -> Result<(u16, Value), DispatchOutcome> {
+    let lease_id = body
+        .get("lease_id")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| DispatchOutcome::FleetErr("lease_id is required".to_string()))?;
+    let node_raw = body
+        .get("node_id")
+        .or_else(|| body.get("node"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let generation = body
+        .get("generation")
+        .and_then(|v| v.as_i64())
+        .ok_or_else(|| DispatchOutcome::FleetErr("generation is required".to_string()))?;
+    let nonce = body
+        .get("nonce")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| DispatchOutcome::FleetErr("nonce is required".to_string()))?;
+    let owner_task = body
+        .get("owner_task")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| DispatchOutcome::FleetErr("owner_task is required".to_string()))?;
+    let unload_self = body.get("unload_self").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    if lease_id.starts_with("local-") {
+        let now_us = now_utc_micros();
+        let mut m = gw
+            .lease_mirror
+            .write()
+            .map_err(|_| DispatchOutcome::FleetErr("lease_mirror_poisoned".to_string()))?;
+        let Some(pin) = m.local_pins.get(lease_id).cloned() else {
+            return Ok((
+                404,
+                json!({"ok": false, "error_code": "lease_not_found", "message": "local lease not found"}),
+            ));
+        };
+        if pin.expires_at_us <= now_us {
+            m.local_pins.remove(lease_id);
+            return Ok((
+                409,
+                json!({"ok": false, "error_code": "lease_expired", "message": "local lease expired"}),
+            ));
+        }
+        let node_ok = node_raw.is_empty()
+            || node_raw.eq_ignore_ascii_case("local")
+            || node_raw == pin.node_id;
+        if !node_ok
+            || pin.generation != generation
+            || pin.owner_task != owner_task
+            || !crate::constant_time_eq(&pin.nonce, nonce)
+        {
+            return Ok((
+                409,
+                json!({"ok": false, "error_code": "lease_cas_mismatch", "message": "lease compare-and-swap mismatch"}),
+            ));
+        }
+        m.local_pins.remove(lease_id);
+        let pub_rel = pin.to_json(false, now_us);
+        return Ok((
+            200,
+            json!({
+                "schema": CAP_LEASE_SCHEMA,
+                "ok": true,
+                "action": "release",
+                "controller": gw.controller,
+                "sticky_warm": true,
+                "unloaded_self": false,
+                "released": pub_rel,
+            }),
+        ));
+    }
+
+    if node_raw.trim().is_empty() {
+        return Ok((
+            400,
+            json!({"ok": false, "error_code": "missing_node_id", "message": "node_id is required"}),
+        ));
+    }
+
+    let snap_path = gpu_snapshot_path(&gw.ctx, gw.has_custom_state_root);
+    match release_cap_lease_core(
+        &gw.ctx,
+        &gw.controller,
+        &snap_path,
+        node_raw,
+        lease_id,
+        generation,
+        nonce,
+        owner_task,
+        unload_self,
+        false,
+    ) {
+        Ok((out, gen, recs)) => {
+            update_lease_mirror_after_write(gw, gen, recs, None);
+            if unload_self {
+                gw.wake_probe_loop();
+            }
+            Ok((200, out.body))
+        }
+        Err(DispatchOutcome::FleetErr(msg)) => Ok(map_cas_error_to_http(&msg)),
+        Err(DispatchOutcome::Fallback) => Ok((
+            503,
+            json!({"ok": false, "error_code": "release_unavailable", "message": "lease store fallback"}),
+        )),
+    }
+}
+
+fn release_cap_lease_core(
+    ctx: &RuntimeContext,
+    ctrl: &str,
+    snap_path: &Path,
+    node_id: &str,
+    lease_id: &str,
+    generation: i64,
+    nonce: &str,
+    owner_task: &str,
+    unload_self: bool,
+    write_cache: bool,
+) -> Result<(ExitJsonPayload, i64, Vec<Map<String, Value>>), DispatchOutcome> {
+    let target_node = normalize_node_id(node_id).map_err(DispatchOutcome::FleetErr)?;
+    let observed = now_utc_micros();
+    let lock_path = ctx.state_root.join("controller/leases.lock");
+    let (removed, other_same_svc_active, store_gen, store_records) = {
+        let _flock = FileFlock::acquire_exclusive(&lock_path, Duration::from_secs(15))
+            .map_err(DispatchOutcome::FleetErr)?;
+        let mut store = load_lease_store(&ctx.state_root)?;
+        store.schema = LEASE_SCHEMA_V3.to_string();
+        let idx = crate::resolve_cas_index(&store.records, &target_node, lease_id, owner_task)
+            .ok_or_else(|| {
+                DispatchOutcome::FleetErr(format!("node has no active lease: {target_node}"))
+            })?;
+        crate::verify_cas_record(
+            &store.records[idx],
+            lease_id,
+            generation,
+            nonce,
+            owner_task,
+            observed,
+        )
+        .map_err(DispatchOutcome::FleetErr)?;
+        let removed = store.records.remove(idx);
+        let (_, rel_svc) = infer_lease_capability_and_service(&removed);
+        let other_active = store.records.iter().any(|r| {
+            if r.get("node_id").and_then(|v| v.as_str()) != Some(target_node.as_str()) {
+                return false;
+            }
+            let exp_ok = r
+                .get("expires_at")
+                .and_then(|v| v.as_str())
+                .and_then(|s| parse_utc_micros(s).ok())
+                .map(|e| e > observed)
+                .unwrap_or(false);
+            if !exp_ok {
+                return false;
+            }
+            let (_, s2) = infer_lease_capability_and_service(r);
+            rel_svc.is_some() && s2 == rel_svc
+        });
+        store.generation += 1;
+        append_audit(&mut store, "release", &removed, observed, "gpu-owner-released");
+        save_lease_store(&ctx.state_root, &mut store)?;
+        let tickets = load_active_demand_tickets_locked(&ctx.state_root, observed);
+        if !tickets.is_empty() || gpu_demand_path(&ctx.state_root).is_file() {
+            let _ = sync_demand_doc_already_locked(&ctx.state_root, &store.records, &tickets, observed);
+        }
+        (removed, other_active, store.generation, store.records)
+    };
+    if write_cache {
+        write_lease_cache_best_effort(&ctx.state_root, ctrl);
+    }
+
+    let mut unloaded_self = false;
+    if unload_self && !other_same_svc_active {
+        let (_, rel_svc) = infer_lease_capability_and_service(&removed);
+        if let Some(sid) = rel_svc {
+            if let Ok(specs) = discover_cuda_nodes(ctx) {
+                if let Some(spec) = specs.iter().find(|s| s.node_id == target_node) {
+                    if let Some(svc_spec) = spec
+                        .services
+                        .iter()
+                        .find(|s| s.get("id").and_then(|v| v.as_str()) == Some(sid.as_str()))
+                    {
+                        unloaded_self = invoke_unload_hook(&ctx.home, spec, svc_spec).unwrap_or(false);
+                    }
+                }
+            }
+        }
+        let _ = build_fresh_gpu_status(ctx, ctrl, snap_path, true);
+    }
+
+    let pub_released = public_lease(&removed, observed).map_err(DispatchOutcome::FleetErr)?;
+    Ok((
+        ExitJsonPayload {
+            code: 0,
+            body: json!({
+                "schema": CAP_LEASE_SCHEMA,
+                "ok": true,
+                "action": "release",
+                "controller": ctrl,
+                "sticky_warm": !unload_self,
+                "unloaded_self": unloaded_self,
+                "released": pub_released,
+            }),
+        },
+        store_gen,
+        store_records,
+    ))
+}
+
+fn map_cas_error_to_http(msg: &str) -> (u16, Value) {
+    if msg.contains("no active lease") || msg.contains("not found") {
+        (
+            404,
+            json!({"ok": false, "error_code": "lease_not_found", "message": msg}),
+        )
+    } else if msg.contains("expired") {
+        (
+            409,
+            json!({"ok": false, "error_code": "lease_expired", "message": msg}),
+        )
+    } else if msg.contains("compare-and-swap") || msg.contains("owner mismatch") {
+        (
+            409,
+            json!({"ok": false, "error_code": "lease_cas_mismatch", "message": msg}),
+        )
+    } else {
+        (
+            409,
+            json!({"ok": false, "error_code": "lease_cas_mismatch", "message": msg}),
+        )
+    }
+}
+
+pub(crate) fn validate_bound_lease_for_gateway(
+    gw: &GatewayState,
+    capability: &str,
+    lease_id: &str,
+    node_hdr: &str,
+    local_port: Option<u16>,
+) -> Result<(String, String, String), (u16, Value)> {
+    let caps = load_capabilities(&gw.ctx.fleet_root);
+    let Some(cobj) = caps.get(capability).and_then(|v| v.as_object()) else {
+        return Err((
+            400,
+            json!({"ok": false, "error_code": "unknown_capability", "capability": capability}),
+        ));
+    };
+    let target_sid = cobj.get("service_id").and_then(|v| v.as_str()).unwrap_or("");
+    let now_us = now_utc_micros();
+
+    if lease_id.starts_with("local-") {
+        let m = gw.lease_mirror.read().map_err(|_| {
+            (
+                500,
+                json!({"ok": false, "error_code": "internal_error", "message": "lease mirror poisoned"}),
+            )
+        })?;
+        let Some(pin) = m.local_pins.get(lease_id) else {
+            return Err((
+                409,
+                json!({"ok": false, "error_code": "invalid_bound_lease", "message": "local bound lease not found"}),
+            ));
+        };
+        if pin.expires_at_us <= now_us {
+            return Err((
+                409,
+                json!({"ok": false, "error_code": "invalid_bound_lease", "message": "local bound lease expired"}),
+            ));
+        }
+        let node_ok = node_hdr.eq_ignore_ascii_case("local") || node_hdr == pin.node_id;
+        if !node_ok || pin.service_id != target_sid {
+            return Err((
+                409,
+                json!({
+                    "ok": false,
+                    "error_code": "invalid_bound_lease",
+                    "message": "bound lease node or service_id mismatch",
+                }),
+            ));
+        }
+        let ep = if let Some(lp) = local_port {
+            format!("{HTTP_PROTO}127.0.0.1:{lp}")
+        } else {
+            pin.endpoint.clone()
+        };
+        return Ok((ep, "local".to_string(), target_sid.to_string()));
+    }
+
+    let _ = refresh_lease_mirror_if_needed(gw);
+    let found_rec = {
+        let m = gw.lease_mirror.read().map_err(|_| {
+            (
+                500,
+                json!({"ok": false, "error_code": "internal_error", "message": "lease mirror poisoned"}),
+            )
+        })?;
+        m.records
+            .iter()
+            .find(|r| r.get("lease_id").and_then(|v| v.as_str()) == Some(lease_id))
+            .cloned()
+    };
+    let Some(rec) = found_rec else {
+        return Err((
+            409,
+            json!({"ok": false, "error_code": "invalid_bound_lease", "message": "bound lease not found"}),
+        ));
+    };
+    let exp_ok = rec
+        .get("expires_at")
+        .and_then(|v| v.as_str())
+        .and_then(|s| parse_utc_micros(s).ok())
+        .map(|exp| exp > now_us)
+        .unwrap_or(false);
+    if !exp_ok {
+        return Err((
+            409,
+            json!({"ok": false, "error_code": "invalid_bound_lease", "message": "bound lease expired"}),
+        ));
+    }
+    let rec_nid = rec.get("node_id").and_then(|v| v.as_str()).unwrap_or("");
+    let (_, rec_sid_opt) = infer_lease_capability_and_service(&rec);
+    if rec_sid_opt.as_deref() != Some(target_sid) {
+        return Err((
+            409,
+            json!({
+                "ok": false,
+                "error_code": "invalid_bound_lease",
+                "message": "bound lease service_id does not match target capability",
+            }),
+        ));
+    }
+    let specs = discover_cuda_nodes(&gw.ctx).unwrap_or_default();
+    let spec_opt = specs.iter().find(|s| s.node_id == rec_nid);
+    let node_matches = node_hdr == rec_nid
+        || spec_opt.map(|s| s.logical_node_id == node_hdr).unwrap_or(false);
+    if !node_matches {
+        return Err((
+            409,
+            json!({
+                "ok": false,
+                "error_code": "invalid_bound_lease",
+                "message": "bound lease node mismatch",
+            }),
+        ));
+    }
+
+    let cl_nodes = gw
+        .cluster
+        .read()
+        .map(|c| c.gpu_nodes.clone())
+        .unwrap_or_default();
+    let ep = cl_nodes
+        .iter()
+        .find(|n| n.get("node_id").and_then(|v| v.as_str()) == Some(rec_nid))
+        .and_then(|n| n.get("services").and_then(|v| v.as_array()))
+        .and_then(|arr| arr.iter().find(|s| s.get("id").and_then(|v| v.as_str()) == Some(target_sid)))
+        .and_then(|s| s.get("endpoint").and_then(|v| v.as_str()))
+        .map(|s| s.to_string())
+        .or_else(|| {
+            spec_opt.and_then(|sp| {
+                sp.services
+                    .iter()
+                    .find(|s| s.get("id").and_then(|v| v.as_str()) == Some(target_sid))
+                    .and_then(|s| s.get("port").and_then(|v| v.as_u64()))
+                    .map(|p| format!("{HTTP_PROTO}{}:{p}", sp.host))
+            })
+        })
+        .ok_or_else(|| {
+            (
+                503,
+                json!({"ok": false, "error_code": "endpoint_unavailable", "message": "bound node endpoint unavailable"}),
+            )
+        })?;
+    let label = spec_opt
+        .map(|s| s.logical_node_id.clone())
+        .unwrap_or_else(|| rec_nid.to_string());
+    Ok((ep, label, target_sid.to_string()))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn renew_for_gateway_creds(
+    gw: &GatewayState,
+    node_id: &str,
+    lease_id: &str,
+    generation: i64,
+    nonce: &str,
+    owner_task: &str,
+    ttl_seconds: i64,
+) -> Result<(i64, String), String> {
+    let body = json!({
+        "node_id": node_id,
+        "lease_id": lease_id,
+        "generation": generation,
+        "nonce": nonce,
+        "owner_task": owner_task,
+        "ttl_seconds": ttl_seconds,
+    });
+    match gateway_heartbeat_lease(gw, &body) {
+        Ok((200, resp)) => {
+            let new_gen = resp
+                .get("lease")
+                .and_then(|l| l.get("generation"))
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| "missing_renew_generation".to_string())?;
+            let new_nonce = resp
+                .get("lease")
+                .and_then(|l| l.get("nonce"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing_renew_nonce".to_string())?
+                .to_string();
+            Ok((new_gen, new_nonce))
+        }
+        Ok((code, resp)) => Err(format!(
+            "renew_status_{code}:{}",
+            resp.get("error_code").and_then(|v| v.as_str()).unwrap_or("err")
+        )),
+        Err(DispatchOutcome::FleetErr(m)) => Err(m),
+        Err(DispatchOutcome::Fallback) => Err("renew_fallback".to_string()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn release_for_gateway_creds(
+    gw: &GatewayState,
+    node_id: &str,
+    lease_id: &str,
+    generation: i64,
+    nonce: &str,
+    owner_task: &str,
+    unload_self: bool,
+) -> Result<Value, DispatchOutcome> {
+    let body = json!({
+        "node_id": node_id,
+        "lease_id": lease_id,
+        "generation": generation,
+        "nonce": nonce,
+        "owner_task": owner_task,
+        "unload_self": unload_self,
+    });
+    let (_, resp) = gateway_release_lease(gw, &body)?;
+    Ok(resp)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pre_check_gpu_lease_admission(
+    ctx: &RuntimeContext,
+    node_id: &str,
+    service_id: &str,
+    priority: i64,
+    online_node_ids: &[String],
+    probe_busy_node_ids: &HashSet<String>,
+    self_ticket_id: Option<&str>,
+    shared_pipeline: bool,
+    shared_backend: Option<&str>,
+    max_shared_slots: usize,
+) -> Option<String> {
+    let now_us = now_utc_micros();
+    let lock_path = ctx.state_root.join("controller/leases.lock");
+    let Ok(_flock) = FileFlock::acquire_exclusive(&lock_path, Duration::from_secs(5)) else {
+        return None;
+    };
+    let Ok(recs) = load_lease_records_only(&ctx.state_root) else {
+        return None;
+    };
+    let online_set: HashSet<&str> = online_node_ids.iter().map(|s| s.as_str()).collect();
+    let mut held_by_service_nodes: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut busy_online_nodes: HashSet<String> = probe_busy_node_ids.clone();
+    let mut same_node_shared_count: usize = 0;
+
+    for rec in &recs {
+        let rec_nid = rec.get("node_id").and_then(|v| v.as_str()).unwrap_or("");
+        let exp_ok = rec
+            .get("expires_at")
+            .and_then(|v| v.as_str())
+            .and_then(|s| parse_utc_micros(s).ok())
+            .map(|exp| exp > now_us)
+            .unwrap_or(true);
+        if !exp_ok {
+            continue;
+        }
+        let excl = rec.get("exclusive_node").and_then(|v| v.as_bool()).unwrap_or(true);
+        let has_gpu_tag = rec
+            .get("exclusive_tags")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().any(|x| x.as_str() == Some("gpu-exclusive")))
+            .unwrap_or(false);
+        if excl || has_gpu_tag {
+            let (_, r_svc) = infer_lease_capability_and_service(rec);
+            if rec_nid == node_id {
+                let rec_shared = rec.get("shared_pipeline").and_then(|v| v.as_bool()).unwrap_or(false);
+                let rec_be = rec.get("shared_backend").and_then(|v| v.as_str()).map(normalize_backend_name).unwrap_or_default();
+                let caller_be_norm = shared_backend.map(normalize_backend_name).unwrap_or_default();
+                let be_ok = caller_be_norm.is_empty() || rec_be.is_empty() || rec_be == caller_be_norm;
+                if shared_pipeline && rec_shared && r_svc.as_deref() == Some(service_id) && be_ok {
+                    same_node_shared_count += 1;
+                    if same_node_shared_count >= max_shared_slots.max(1) {
+                        return Some("shared_pipeline_full".to_string());
+                    }
+                } else {
+                    return Some("exclusive_tag_conflict:gpu-exclusive".to_string());
+                }
+            }
+            if online_set.contains(rec_nid) {
+                busy_online_nodes.insert(rec_nid.to_string());
+                if let Some(sid) = r_svc {
+                    held_by_service_nodes.entry(sid).or_default().insert(rec_nid.to_string());
+                }
+            }
+        }
+    }
+    let held_by_service: HashMap<String, usize> = held_by_service_nodes
+        .into_iter()
+        .map(|(k, v)| (k, v.len()))
+        .collect();
+    let tickets = load_active_demand_tickets_locked(&ctx.state_root, now_us);
+    if !(shared_pipeline && same_node_shared_count > 0) {
+        if let Some((reason, _reserved, waiting)) = evaluate_balance_zone_admission(
+            online_node_ids,
+            &held_by_service,
+            &busy_online_nodes,
+            &tickets,
+            service_id,
+            priority,
+            self_ticket_id,
+        ) {
+            return Some(format!("balance_zone_reserved:{reason}:{}", waiting.join(",")));
+        }
+    }
+    None
+}
+
+#[allow(dead_code)]
 pub(crate) fn build_gateway_status_payload(
     ctx: &RuntimeContext,
     has_custom_state_root: bool,
@@ -3920,115 +7252,19 @@ pub(crate) fn build_gateway_status_payload(
     }))
 }
 
+#[allow(dead_code)]
 pub(crate) fn route_capability_payload(
     ctx: &RuntimeContext,
     has_custom_state_root: bool,
     body: &Value,
 ) -> Result<Value, DispatchOutcome> {
-    let capability = body
-        .get("capability")
-        .and_then(|v| v.as_str())
-        .unwrap_or("render.video")
-        .trim();
-    if capability.starts_with("render.") {
-        let req_ct = body.get("require_coretext").and_then(|v| v.as_bool()).unwrap_or(false)
-            || capability == "render.coretext";
-        let seed_str = body.get("seed").and_then(|v| v.as_str()).unwrap_or("");
-        let mut nodes = probe_render_nodes(ctx);
-        let mut ranked: Vec<(i64, Value)> = Vec::new();
-        for n in nodes.drain(..) {
-            if n.get("online").and_then(|v| v.as_bool()) != Some(true) {
-                continue;
-            }
-            let is_ct = n.get("coretext").and_then(|v| v.as_bool()).unwrap_or(false);
-            if req_ct && !is_ct {
-                continue;
-            }
-            let enc = n.get("encoder").and_then(|v| v.as_str()).unwrap_or("");
-            let hw_bonus: i64 = if enc.contains("nvenc") || enc.contains("videotoolbox") { 200 } else { 0 };
-            let free = n.get("slots_free").and_then(|v| v.as_i64()).unwrap_or(0);
-            let prio = n.get("priority").and_then(|v| v.as_i64()).unwrap_or(500) / 10;
-            let lid = n.get("logical_node_id").and_then(|v| v.as_str()).unwrap_or("");
-            let tie: i64 = if !seed_str.is_empty() && !lid.is_empty() {
-                (seed_str.bytes().chain(lid.bytes()).fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32)) % 7) as i64
-            } else {
-                0
-            };
-            let score = hw_bonus + free * 40 + prio + tie;
-            let mut obj = n.clone();
-            if let Some(m) = obj.as_object_mut() {
-                m.insert("score".to_string(), json!(score));
-            }
-            ranked.push((score, obj));
-        }
-        ranked.sort_by(|a, b| b.0.cmp(&a.0));
-        let endpoints: Vec<Value> = ranked.into_iter().map(|(_, v)| v).collect();
-        return Ok(json!({
-            "ok": !endpoints.is_empty(),
-            "capability": capability,
-            "endpoints": endpoints,
-        }));
-    }
-
-    let ctrl = check_controller_guard(ctx)?;
-    let caps = load_capabilities(&ctx.fleet_root);
-    let cobj = caps.get(capability).and_then(|v| v.as_object());
-    let sid = cobj.and_then(|o| o.get("service_id")).and_then(|v| v.as_str()).unwrap_or("tts");
-    let def_model = cobj.and_then(|o| o.get("default_model_ref")).and_then(|v| v.as_str());
-    let want_be = body
-        .get("backend")
-        .and_then(|v| v.as_str())
-        .or_else(|| cobj.and_then(|o| o.get("backend_affinity")).and_then(|v| v.as_str()));
-    let track = body.get("track").and_then(|v| v.as_str()).unwrap_or("batch");
-    let prio = body.get("priority").and_then(|v| v.as_i64()).unwrap_or(400);
-    let specs = discover_cuda_nodes(ctx)?;
-    let gpu_doc = read_or_refresh_gpu_status(ctx, &ctrl, has_custom_state_root, false, false)?;
-    let live_nodes = gpu_doc.get("nodes").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-    let mut ranked: Vec<(i64, Value)> = Vec::new();
-    for spec in &specs {
-        let Some(ln) = live_nodes.iter().find(|n| n.get("node_id").and_then(|v| v.as_str()) == Some(spec.node_id.as_str())) else {
-            continue;
-        };
-        if ln.get("power_state").and_then(|v| v.as_str()) != Some("online")
-            || ln.get("desktop_occupied").and_then(|v| v.as_bool()) == Some(true)
-        {
-            continue;
-        }
-        let shared_mode = spec.concurrency_mode_by_service.get(sid).map(|m| m == "shared_pipeline").unwrap_or(false);
-        let max_sh = spec.max_shared_slots_by_service.get(sid).copied().unwrap_or(spec.tts_pipeline_slots);
-        let (busy_opt, sh_cnt) = node_busy_reason_for_request(ln, sid, want_be, shared_mode, max_sh);
-        if busy_opt.is_some() {
-            continue;
-        }
-        let (score, breakdown, warm) = score_gpu_node_for_service_v3(ln, spec, sid, def_model, want_be, track, prio, true, sh_cnt, shared_mode);
-        let ep = ln
-            .get("services")
-            .and_then(|v| v.as_array())
-            .and_then(|arr| arr.iter().find(|s| s.get("id").and_then(|v| v.as_str()) == Some(sid)))
-            .and_then(|s| s.get("endpoint").cloned())
-            .unwrap_or(Value::Null);
-        ranked.push((score, json!({
-            "node_id": spec.node_id,
-            "logical_node_id": spec.logical_node_id,
-            "endpoint": ep,
-            "warm_hit": warm,
-            "workload_role": spec.workload_role,
-            "pinned_backends": spec.pinned_backends,
-            "slots_free": max_sh.saturating_sub(sh_cnt),
-            "slots_total": max_sh,
-            "score": score,
-            "score_breakdown": breakdown,
-        })));
-    }
-    ranked.sort_by(|a, b| b.0.cmp(&a.0));
-    let endpoints: Vec<Value> = ranked.into_iter().map(|(_, v)| v).collect();
-    Ok(json!({
-        "ok": !endpoints.is_empty(),
-        "capability": capability,
-        "endpoints": endpoints,
-    }))
+    let gw = GatewayState::new(ctx.clone(), has_custom_state_root, "127.0.0.1:18945".to_string())?;
+    run_probe_cycle(&gw, false);
+    let (_, doc) = route_capability_from_state(&gw, body)?;
+    Ok(doc)
 }
 
+#[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn acquire_for_gateway(
     ctx: &RuntimeContext,
@@ -4081,7 +7317,7 @@ pub(crate) fn acquire_for_gateway(
         priority,
         360,
         owner_tag.as_deref(),
-        Some(std::process::id() as i64),
+        None,
         true,
         false,
         false,
@@ -4092,6 +7328,7 @@ pub(crate) fn acquire_for_gateway(
     )
 }
 
+#[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn release_for_gateway(
     ctx: &RuntimeContext,
@@ -4156,9 +7393,28 @@ fn node_busy_reason(live_node: &Value) -> Option<(String, String, i64)> {
     None
 }
 
-fn try_probe_local_tier0_endpoint(port: u16, service_id: &str) -> Option<String> {
-    if port == 0 {
-        return None;
+fn try_probe_local_tier0_endpoint_ports(preferred_port: Option<u16>, service_id: &str) -> Option<(u16, String)> {
+    let mut ports: Vec<u16> = Vec::new();
+    if let Some(p) = preferred_port.filter(|&p| p > 0) {
+        ports.push(p);
+    } else {
+        for (sid, p, _, _) in resolve_local_tier0_ports() {
+            if sid == service_id && p > 0 && !ports.contains(&p) {
+                ports.push(p);
+            }
+        }
+        if ports.is_empty() {
+            let def_p = match service_id {
+                "comfy" => 28189,
+                "tts" => 18940,
+                "rp-llm" => 8080,
+                "immich-ml" => 3003,
+                _ => 0,
+            };
+            if def_p > 0 {
+                ports.push(def_p);
+            }
+        }
     }
     let path = match service_id {
         "comfy" => "/queue",
@@ -4167,20 +7423,23 @@ fn try_probe_local_tier0_endpoint(port: u16, service_id: &str) -> Option<String>
         "immich-ml" => "/ping",
         _ => "/healthz",
     };
-    if let Ok((code, _, body, _)) = http_call_with_cutoff("127.0.0.1", port, "GET", path, None, 150, 400, None) {
-        if (200..300).contains(&code) {
-            let busy = if service_id == "comfy" {
-                body.get("queue_running")
-                    .and_then(|v| v.as_array())
-                    .map(|a| !a.is_empty())
-                    .unwrap_or(false)
-            } else {
-                body.get("streams_busy").and_then(|v| v.as_i64()).unwrap_or(0) > 0
-                    || body.get("workers_busy").and_then(|v| v.as_i64()).unwrap_or(0) > 0
-                    || body.get("busy").and_then(|v| v.as_bool()).unwrap_or(false)
-            };
-            if !busy {
-                return Some(format!("{HTTP_PROTO}127.0.0.1:{port}"));
+    for port in ports {
+        if let Ok((code, _, body, _)) = http_call_with_cutoff("127.0.0.1", port, "GET", path, None, 150, 400, None) {
+            if (200..300).contains(&code) {
+                let busy = if service_id == "comfy" {
+                    body.get("queue_running")
+                        .and_then(|v| v.as_array())
+                        .map(|a| !a.is_empty())
+                        .unwrap_or(false)
+                } else {
+                    body.get("streams_busy").and_then(|v| v.as_i64()).unwrap_or(0) > 0
+                        || body.get("workers_busy").and_then(|v| v.as_i64()).unwrap_or(0) > 0
+                        || body.get("slots_processing").and_then(|v| v.as_i64()).unwrap_or(0) > 0
+                        || body.get("busy").and_then(|v| v.as_bool()).unwrap_or(false)
+                };
+                if !busy {
+                    return Some((port, format!("{HTTP_PROTO}127.0.0.1:{port}")));
+                }
             }
         }
     }
@@ -4570,6 +7829,59 @@ fn acquire_capability_or_gpu_v3(
         _ => format!("cap-{}-{}", tag_prefix.trim_matches('-'), &short_rand[..8]),
     };
 
+    if requested_node.eq_ignore_ascii_case("local") {
+        if !allowed_tiers.iter().any(|t| t == "local") {
+            return Ok(ExitJsonPayload {
+                code: 2,
+                body: json!({
+                    "schema": CAP_LEASE_SCHEMA,
+                    "ok": false,
+                    "status": "unavailable",
+                    "code": 503,
+                    "error_code": "gpu_unavailable",
+                    "controller": ctrl,
+                    "capability": capability,
+                    "service_id": service_id,
+                    "local_fallback_allowed": false,
+                    "allow_cloud_fallback": allow_cloud_fallback,
+                    "message": "local tier is not allowed for this capability",
+                }),
+            });
+        }
+        if let Some((local_port, local_ep)) = try_probe_local_tier0_endpoint_ports(None, service_id) {
+            return issue_local_pin_lease(
+                None,
+                ctrl,
+                capability,
+                service_id,
+                default_model_ref,
+                params_profile,
+                allow_cloud_fallback,
+                local_port,
+                local_ep,
+                &resolved_owner,
+                ttl_seconds,
+                false,
+            );
+        }
+        return Ok(ExitJsonPayload {
+            code: 2,
+            body: json!({
+                "schema": CAP_LEASE_SCHEMA,
+                "ok": false,
+                "status": "unavailable",
+                "code": 503,
+                "error_code": "gpu_unavailable",
+                "controller": ctrl,
+                "capability": capability,
+                "service_id": service_id,
+                "local_fallback_allowed": true,
+                "allow_cloud_fallback": allow_cloud_fallback,
+                "message": "local Tier 0 endpoint unavailable or busy",
+            }),
+        });
+    }
+
     let clamped_wait_sec = wait_timeout_sec.clamp(1, 180);
     let deadline = Instant::now()
         + Duration::from_secs(if on_busy == "wait" {
@@ -4712,6 +8024,17 @@ fn acquire_capability_or_gpu_v3(
                             .cloned()
                             .unwrap_or(json!("unregistered_vram_busy")),
                         "unaccounted_vram_mib": live_node.get("unaccounted_vram_mib").cloned().unwrap_or(json!(0)),
+                    }));
+                    continue;
+                }
+                let has_svc_configured = spec.services.iter().any(|s| {
+                    s.get("id").and_then(|v| v.as_str()) == Some(service_id)
+                        && s.get("port").and_then(|v| v.as_u64()).unwrap_or(0) > 0
+                });
+                if !has_svc_configured {
+                    skipped_notes.push(json!({
+                        "node_id": spec.node_id,
+                        "reason": "service_not_configured",
                     }));
                     continue;
                 }
@@ -5048,6 +8371,60 @@ fn acquire_capability_or_gpu_v3(
                     continue;
                 }
 
+                let svc_spec_opt = spec
+                    .services
+                    .iter()
+                    .find(|s| s.get("id").and_then(|v| v.as_str()) == Some(service_id));
+                let svc_online_now = live_node
+                    .get("services")
+                    .and_then(|v| v.as_array())
+                    .and_then(|arr| arr.iter().find(|s| s.get("id").and_then(|v| v.as_str()) == Some(service_id)))
+                    .and_then(|s| s.get("online").and_then(|v| v.as_bool()))
+                    .unwrap_or(false);
+                let mut started_by_hook = false;
+                if let Some(svc_spec) = svc_spec_opt {
+                    if service_has_start_hook(svc_spec) && !svc_online_now {
+                        if let Some(reason_err) = pre_check_gpu_lease_admission(
+                            ctx,
+                            &spec.node_id,
+                            service_id,
+                            priority,
+                            &online_ids_for_commit,
+                            &probe_busy_for_commit,
+                            if ticket_guard.active { Some(ticket_id.as_str()) } else { None },
+                            node_shared_mode,
+                            norm_target_be.as_deref(),
+                            node_max_shared,
+                        ) {
+                            busy_holders.push(json!({
+                                "node_id": spec.node_id,
+                                "holder": reason_err,
+                                "ttl_remaining_sec": 60,
+                            }));
+                            continue;
+                        }
+                        match invoke_start_hook(&ctx.home, &spec, svc_spec, None) {
+                            Ok(ran) => {
+                                started_by_hook = ran;
+                                if ran {
+                                    let nl = active_leases_by_node(ctx, now_utc_micros())
+                                        .ok()
+                                        .and_then(|m| m.get(&spec.node_id).and_then(|v| v.as_array()).cloned())
+                                        .unwrap_or_default();
+                                    live_node = probe_single_node(spec.clone(), nl);
+                                }
+                            }
+                            Err(err) => {
+                                skipped_notes.push(json!({
+                                    "node_id": spec.node_id,
+                                    "reason": err,
+                                }));
+                                continue;
+                            }
+                        }
+                    }
+                }
+
                 let svc_entry = live_node
                     .get("services")
                     .and_then(|v| v.as_array())
@@ -5139,6 +8516,11 @@ fn acquire_capability_or_gpu_v3(
                         });
                     }
                     Err(conflict) => {
+                        if started_by_hook {
+                            if let Some(svc_spec) = svc_spec_opt {
+                                let _ = invoke_unload_hook(&ctx.home, &spec, svc_spec);
+                            }
+                        }
                         if conflict.starts_with("balance_zone_reserved:") {
                             let parts: Vec<&str> = conflict.splitn(3, ':').collect();
                             let bz_reason = parts.get(1).copied().unwrap_or("reserved").to_string();
@@ -5248,42 +8630,21 @@ fn acquire_capability_or_gpu_v3(
             && pinned_node.is_none()
             && allowed_tiers.iter().any(|t| t == "local")
         {
-            let default_port = match service_id {
-                "comfy" => 28189,
-                "tts" => 18940,
-                "rp-llm" => 8080,
-                "immich-ml" => 3003,
-                _ => 0,
-            };
-            if let Some(local_ep) = try_probe_local_tier0_endpoint(default_port, service_id) {
-                return Ok(ExitJsonPayload {
-                    code: 0,
-                    body: json!({
-                        "schema": CAP_LEASE_SCHEMA,
-                        "ok": true,
-                        "status": "acquired",
-                        "action": "acquire",
-                        "controller": ctrl,
-                        "capability": capability,
-                        "service_id": service_id,
-                        "tier": "local",
-                        "node_id": ctrl,
-                        "logical_node_id": ctrl,
-                        "display_name": "Local Apple Silicon MPS",
-                        "gpu_api": "metal",
-                        "gpu_name": "Apple Silicon MPS",
-                        "host": "127.0.0.1",
-                        "port": default_port,
-                        "endpoint": local_ep,
-                        "default_model_ref": default_model_ref,
-                        "params_profile": params_profile,
-                        "allow_cloud_fallback": allow_cloud_fallback,
-                        "warm_hit": false,
-                        "evicted_services": [],
-                        "fallback_tier": "local",
-                        "lease": Value::Null,
-                    }),
-                });
+            if let Some((local_port, local_ep)) = try_probe_local_tier0_endpoint_ports(None, service_id) {
+                return issue_local_pin_lease(
+                    None,
+                    ctrl,
+                    capability,
+                    service_id,
+                    default_model_ref,
+                    params_profile,
+                    allow_cloud_fallback,
+                    local_port,
+                    local_ep,
+                    &resolved_owner,
+                    ttl_seconds,
+                    true,
+                );
             }
         }
 
@@ -5619,6 +8980,34 @@ pub fn exec_gpu_or_cap_command(
             let mut eff_ttl = ttl_seconds.clamp(5, 86_400);
             let target_node = normalize_node_id(&node_id).map_err(DispatchOutcome::FleetErr)?;
             let observed = now_utc_micros();
+            if lease_id.starts_with("local-") {
+                let new_nonce = random_hex_16().map_err(DispatchOutcome::FleetErr)?;
+                let new_exp = format_utc_micros(observed + eff_ttl * 1_000_000, true);
+                return Ok(ExitJsonPayload {
+                    code: 0,
+                    body: json!({
+                        "schema": CAP_LEASE_SCHEMA,
+                        "ok": true,
+                        "action": "renew",
+                        "controller": ctrl,
+                        "yield_requested": false,
+                        "this_node_yield_recommended": false,
+                        "target_max_cards": Value::Null,
+                        "yield_nodes": [],
+                        "yield_mode": Value::Null,
+                        "lease": {
+                            "lease_id": lease_id,
+                            "node_id": target_node,
+                            "logical_node_id": "local",
+                            "tier": "local",
+                            "generation": generation + 1,
+                            "nonce": new_nonce,
+                            "owner_task": owner_task,
+                            "expires_at": new_exp,
+                        },
+                    }),
+                });
+            }
             let specs_opt = discover_cuda_nodes(ctx).ok();
             let snap_nodes_vec = if snap_path.is_file() {
                 fs::read_to_string(&snap_path)
@@ -5740,88 +9129,41 @@ pub fn exec_gpu_or_cap_command(
             owner_task,
             unload_self,
         } => {
-            let target_node = normalize_node_id(&node_id).map_err(DispatchOutcome::FleetErr)?;
-            let observed = now_utc_micros();
-            let lock_path = ctx.state_root.join("controller/leases.lock");
-            let (removed, other_same_svc_active) = {
-                let _flock = FileFlock::acquire_exclusive(&lock_path, Duration::from_secs(15))
-                    .map_err(DispatchOutcome::FleetErr)?;
-                let mut store = load_lease_store(&ctx.state_root)?;
-                store.schema = LEASE_SCHEMA_V3.to_string();
-                let idx = crate::resolve_cas_index(&store.records, &target_node, &lease_id, &owner_task)
-                    .ok_or_else(|| {
-                        DispatchOutcome::FleetErr(format!("node has no active lease: {target_node}"))
-                    })?;
-                crate::verify_cas_record(
-                    &store.records[idx],
-                    &lease_id,
-                    generation,
-                    &nonce,
-                    &owner_task,
-                    observed,
-                )
-                .map_err(DispatchOutcome::FleetErr)?;
-                let removed = store.records.remove(idx);
-                let (_, rel_svc) = infer_lease_capability_and_service(&removed);
-                let other_active = store.records.iter().any(|r| {
-                    if r.get("node_id").and_then(|v| v.as_str()) != Some(target_node.as_str()) {
-                        return false;
-                    }
-                    let exp_ok = r
-                        .get("expires_at")
-                        .and_then(|v| v.as_str())
-                        .and_then(|s| parse_utc_micros(s).ok())
-                        .map(|e| e > observed)
-                        .unwrap_or(false);
-                    if !exp_ok {
-                        return false;
-                    }
-                    let (_, s2) = infer_lease_capability_and_service(r);
-                    rel_svc.is_some() && s2 == rel_svc
+            if lease_id.starts_with("local-") {
+                let target_node = normalize_node_id(&node_id).map_err(DispatchOutcome::FleetErr)?;
+                return Ok(ExitJsonPayload {
+                    code: 0,
+                    body: json!({
+                        "schema": CAP_LEASE_SCHEMA,
+                        "ok": true,
+                        "action": "release",
+                        "controller": ctrl,
+                        "sticky_warm": true,
+                        "unloaded_self": false,
+                        "released": {
+                            "lease_id": lease_id,
+                            "node_id": target_node,
+                            "logical_node_id": "local",
+                            "tier": "local",
+                            "generation": generation,
+                            "owner_task": owner_task,
+                        },
+                    }),
                 });
-                store.generation += 1;
-                append_audit(&mut store, "release", &removed, observed, "gpu-owner-released");
-                save_lease_store(&ctx.state_root, &mut store)?;
-                let tickets = load_active_demand_tickets_locked(&ctx.state_root, observed);
-                if !tickets.is_empty() || gpu_demand_path(&ctx.state_root).is_file() {
-                    let _ = sync_demand_doc_already_locked(&ctx.state_root, &store.records, &tickets, observed);
-                }
-                (removed, other_active)
-            };
-            write_lease_cache_best_effort(&ctx.state_root, &ctrl);
-
-            let mut unloaded_self = false;
-            if unload_self && !other_same_svc_active {
-                let (_, rel_svc) = infer_lease_capability_and_service(&removed);
-                if let Some(sid) = rel_svc {
-                    if let Ok(specs) = discover_cuda_nodes(ctx) {
-                        if let Some(spec) = specs.iter().find(|s| s.node_id == target_node) {
-                            if let Some(svc_spec) = spec
-                                .services
-                                .iter()
-                                .find(|s| s.get("id").and_then(|v| v.as_str()) == Some(sid.as_str()))
-                            {
-                                unloaded_self = invoke_unload_hook(&ctx.home, spec, svc_spec).unwrap_or(false);
-                            }
-                        }
-                    }
-                }
-                let _ = build_fresh_gpu_status(ctx, &ctrl, &snap_path, true);
             }
-
-            let pub_released = public_lease(&removed, observed).map_err(DispatchOutcome::FleetErr)?;
-            Ok(ExitJsonPayload {
-                code: 0,
-                body: json!({
-                    "schema": CAP_LEASE_SCHEMA,
-                    "ok": true,
-                    "action": "release",
-                    "controller": ctrl,
-                    "sticky_warm": !unload_self,
-                    "unloaded_self": unloaded_self,
-                    "released": pub_released,
-                }),
-            })
+            let (out, _, _) = release_cap_lease_core(
+                ctx,
+                &ctrl,
+                &snap_path,
+                &node_id,
+                &lease_id,
+                generation,
+                &nonce,
+                &owner_task,
+                unload_self,
+                true,
+            )?;
+            Ok(out)
         }
         GpuCommand::CapStatus { capability, fresh } => {
             let caps = load_capabilities(&ctx.fleet_root);
@@ -5955,7 +9297,6 @@ pub fn exec_gpu_or_cap_command(
                 if node_busy_reason(n).is_some() {
                     continue;
                 }
-                let (score, breakdown, warm) = score_gpu_node_for_service(n, sid, def_model);
                 let ep = n
                     .get("services")
                     .and_then(|v| v.as_array())
@@ -5965,6 +9306,10 @@ pub fn exec_gpu_or_cap_command(
                             .and_then(|s| s.get("endpoint").cloned())
                     })
                     .unwrap_or(Value::Null);
+                if ep.is_null() {
+                    continue;
+                }
+                let (score, breakdown, warm) = score_gpu_node_for_service(n, sid, def_model);
                 let cand = json!({
                     "schema": CAP_STATUS_SCHEMA,
                     "ok": true,
@@ -7958,5 +11303,623 @@ mod tests {
             g.remove(&key_a);
             g.remove(&key_b);
         }
+    }
+
+    #[test]
+    fn test_v31_gateway_probe_backoff_lease_mirror_6_plus_6_local_pin_and_rpllm_rollback() {
+        let comfy_a = MockGpuServer::start(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(512)),
+            24564,
+        );
+        let tts_a = MockGpuServer::start(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(Mutex::new(6144)),
+            24564,
+        );
+        let comfy_b = MockGpuServer::start(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(512)),
+            24564,
+        );
+        let tts_b = MockGpuServer::start(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(Mutex::new(6144)),
+            24564,
+        );
+
+        // Mock rp-llm start_hook + unload_hook + health server (initially stopped -> started on acquire)
+        let rpllm_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let rpllm_port = rpllm_listener.local_addr().unwrap().port();
+        let _ = rpllm_listener.set_nonblocking(true);
+        let rpllm_running = Arc::new(AtomicBool::new(false));
+        let rpllm_start_calls = Arc::new(Mutex::new(0usize));
+        let rpllm_stop_calls = Arc::new(Mutex::new(0usize));
+        let rpllm_stop_flag = Arc::new(AtomicBool::new(false));
+        let rpllm_running_c = Arc::clone(&rpllm_running);
+        let rpllm_start_c = Arc::clone(&rpllm_start_calls);
+        let rpllm_stop_c = Arc::clone(&rpllm_stop_calls);
+        let rpllm_sf = Arc::clone(&rpllm_stop_flag);
+        let rpllm_thr = thread::spawn(move || {
+            while !rpllm_sf.load(Ordering::Relaxed) {
+                match rpllm_listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut buf = [0u8; 2048];
+                        let n = s.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let line = req.lines().next().unwrap_or("");
+                        let (code, body) = if line.starts_with("POST /hook/start") {
+                            *rpllm_start_c.lock().unwrap() += 1;
+                            rpllm_running_c.store(true, Ordering::Relaxed);
+                            (200, json!({"ok": true}).to_string())
+                        } else if line.starts_with("POST /hook/stop") {
+                            *rpllm_stop_c.lock().unwrap() += 1;
+                            rpllm_running_c.store(false, Ordering::Relaxed);
+                            (200, json!({"ok": true}).to_string())
+                        } else if line.starts_with("GET /health") {
+                            if rpllm_running_c.load(Ordering::Relaxed) {
+                                (200, json!({"status": "ok", "vram_used_mib": 19456}).to_string())
+                            } else {
+                                (503, json!({"status": "stopped"}).to_string())
+                            }
+                        } else {
+                            (200, json!({"ok": true}).to_string())
+                        };
+                        let resp = format!(
+                            "HTTP/1.0 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+
+        // Mock local Tier 0 comfy on :0 (ephemeral) configured via OPL_FLEET_TIER0_PORTS
+        let local_comfy = MockGpuServer::start(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(Mutex::new(4096)),
+            32768,
+        );
+
+        let ctx = build_two_gpu_ctx("v31-gw", comfy_a.port, tts_a.port, comfy_b.port, tts_b.port);
+        // Extend nodes.json with shared_pipeline: 6, rp-llm start_hook, and an offline sleeping node
+        let mut nodes_doc: Value = serde_json::from_str(&fs::read_to_string(ctx.fleet_root.join("nodes.json")).unwrap()).unwrap();
+        for nkey in ["gpu-primary", "gpu-secondary"] {
+            let svcs = nodes_doc["nodes"][nkey]["compute_workload"]["cuda_services"].as_array_mut().unwrap();
+            for s in svcs.iter_mut() {
+                if s["id"] == "tts" {
+                    s["concurrency_mode"] = json!("shared_pipeline");
+                    s["max_shared_slots"] = json!(6);
+                }
+            }
+            if nkey == "gpu-primary" {
+                svcs.push(json!({
+                    "id": "rp-llm",
+                    "port": rpllm_port,
+                    "kind": "llm",
+                    "vram_typical_gb": 20,
+                    "health_url": format!("{HTTP_PROTO}{{host}}:{rpllm_port}/health"),
+                    "busy_probe": {"type": "systemd_active", "unit": "rp-llm.service"},
+                    "start_hook": {"type": "http_post", "url": format!("{HTTP_PROTO}{{host}}:{rpllm_port}/hook/start"), "ready_timeout_sec": 5},
+                    "unload_hook": {"type": "http_post", "url": format!("{HTTP_PROTO}{{host}}:{rpllm_port}/hook/stop")},
+                    "eviction_policy": "systemd_stop"
+                }));
+            }
+        }
+        nodes_doc["nodes"]["gpu-offline"] = json!({
+            "approved": true,
+            "logical_node_id": "gpu-off",
+            "display_name": "Offline Sleeping Node",
+            "availability_policy": "on_demand",
+            "labels": ["gpu", "cuda", "linux"],
+            "scheduling": {"priority": 300, "max_slots": 2},
+            "compute_workload": {
+                "cuda_services": [{
+                    "id": "comfy",
+                    "port": 1,
+                    "kind": "diffusion",
+                    "vram_typical_gb": 10,
+                    "health_url": format!("{HTTP_PROTO}{{host}}:1/queue"),
+                    "busy_probe": {"type": "comfy_queue"},
+                    "unload_hook": Value::Null,
+                    "eviction_policy": "cooperative_http"
+                }],
+                "offline_state": "sleeping",
+                "render_port": 1
+            }
+        });
+        fs::write(ctx.fleet_root.join("nodes.json"), serde_json::to_vec_pretty(&nodes_doc).unwrap()).unwrap();
+
+        let routes_path = ctx.routes_override.clone().unwrap();
+        let mut routes_doc: Value = serde_json::from_str(&fs::read_to_string(&routes_path).unwrap()).unwrap();
+        routes_doc["routes"]["gpu-offline"] = json!({"lan_host": "127.0.0.1"});
+        fs::write(&routes_path, serde_json::to_vec(&routes_doc).unwrap()).unwrap();
+        enforce_mode_0600(&routes_path);
+
+        let gw = GatewayState::new(ctx.clone(), true, "127.0.0.1:0".to_string()).unwrap();
+        run_probe_cycle(&gw, true);
+        gw.wait_initial_probe(Duration::from_millis(300));
+
+        // 1. Offline node enters exponential backoff (`2s`) and status responds rapidly
+        let st_t0 = Instant::now();
+        let st_doc = build_gateway_status_from_state(&gw).unwrap();
+        let st_ms = st_t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(st_ms < 25.0, "gateway status took {st_ms:.2}ms");
+        let off_gpu = st_doc["gpu_nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["node_id"] == "gpu-offline")
+            .unwrap();
+        assert_eq!(off_gpu["probe_backoff_sec"], json!(2));
+        assert_eq!(off_gpu["consecutive_failures"], json!(1));
+        gw.reset_backoff_for_node("gpu-offline");
+        assert!(!gw.cluster.read().unwrap().backoff.contains_key("gpu:gpu-offline"));
+
+        // 2. 12-way concurrent tts.zh burst -> exact 6+6 split, zero 503, and owner_pid omitted stays None!
+        let gw_arc = Arc::clone(&gw);
+        let barrier = Arc::new(Barrier::new(12));
+        let mut handles = Vec::with_capacity(12);
+        for i in 0..12 {
+            let g = Arc::clone(&gw_arc);
+            let b = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                b.wait();
+                acquire_for_gateway_v3(
+                    &g,
+                    "tts.zh",
+                    "auto",
+                    "wait",
+                    10,
+                    400,
+                    120,
+                    Some(&format!("burst-{i}")),
+                    None,
+                    true,
+                    false,
+                    false,
+                    None,
+                    None,
+                    Some("breeze_tts_2"),
+                    "batch",
+                    None,
+                )
+                .unwrap()
+            }));
+        }
+        let mut acquired_docs = Vec::new();
+        let mut pri_cnt = 0usize;
+        let mut sec_cnt = 0usize;
+        for h in handles {
+            let res = h.join().unwrap();
+            assert_eq!(res.code, 0, "expected burst acquire ok, got {}", res.body);
+            assert!(res.body["lease"].get("owner_pid").is_none(), "gateway must NEVER fake owner_pid");
+            if res.body["node_id"] == "gpu-primary" {
+                pri_cnt += 1;
+            } else if res.body["node_id"] == "gpu-secondary" {
+                sec_cnt += 1;
+            }
+            acquired_docs.push(res.body);
+        }
+        assert_eq!((pri_cnt, sec_cnt), (6, 6), "expected exact 6+6 burst split, got ({pri_cnt}, {sec_cnt})");
+
+        // 13th tts.zh request with reject -> 409 gpu_busy
+        let (rej_code, rej_doc) = gateway_acquire_lease(
+            &gw,
+            &json!({"capability": "tts.zh", "on_busy": "reject", "owner_task": "burst-13"}),
+        )
+        .unwrap();
+        assert_eq!(rej_code, 409);
+        assert_eq!(rej_doc["error_code"], "gpu_busy");
+
+        // Release all 12
+        for d in &acquired_docs {
+            let l = &d["lease"];
+            let (rc, _) = gateway_release_lease(
+                &gw,
+                &json!({
+                    "node_id": d["node_id"],
+                    "lease_id": l["lease_id"],
+                    "generation": l["generation"],
+                    "nonce": l["nonce"],
+                    "owner_task": l["owner_task"],
+                }),
+            )
+            .unwrap();
+            assert_eq!(rc, 200);
+        }
+
+        // 3. Tier 0 local pin (`local-...`), heartbeat, bound validation, cross-service 409, and release
+        let lpin = issue_local_pin_lease(
+            Some(&gw),
+            &gw.controller,
+            Some("image.anime_nsfw"),
+            "comfy",
+            None,
+            None,
+            false,
+            local_comfy.port,
+            format!("{HTTP_PROTO}127.0.0.1:{}", local_comfy.port),
+            "local-pin-task",
+            120,
+            false,
+        )
+        .unwrap();
+        let pin_lid = lpin.body["lease"]["lease_id"].as_str().unwrap().to_string();
+        assert!(pin_lid.starts_with("local-"));
+        let (bound_ep, bound_lbl, bound_sid) =
+            validate_bound_lease_for_gateway(&gw, "image.realistic_nsfw", &pin_lid, "local", None).unwrap();
+        assert_eq!(bound_lbl, "local");
+        assert_eq!(bound_sid, "comfy");
+        assert!(bound_ep.ends_with(&format!(":{}", local_comfy.port)));
+        // Cross-service bound check (tts.zh using comfy's local lease) MUST fail with 409 invalid_bound_lease!
+        let err_bound = validate_bound_lease_for_gateway(&gw, "tts.zh", &pin_lid, "local", None).unwrap_err();
+        assert_eq!(err_bound.0, 409);
+        assert_eq!(err_bound.1["error_code"], "invalid_bound_lease");
+
+        let (hb_code, hb_doc) = gateway_heartbeat_lease(
+            &gw,
+            &json!({
+                "node_id": "local",
+                "lease_id": pin_lid,
+                "generation": 1,
+                "nonce": lpin.body["lease"]["nonce"],
+                "owner_task": "local-pin-task",
+                "ttl_seconds": 180,
+            }),
+        )
+        .unwrap();
+        assert_eq!(hb_code, 200);
+        let (rel_pin_code, _) = gateway_release_lease(
+            &gw,
+            &json!({
+                "node_id": "local",
+                "lease_id": pin_lid,
+                "generation": hb_doc["lease"]["generation"],
+                "nonce": hb_doc["lease"]["nonce"],
+                "owner_task": "local-pin-task",
+            }),
+        )
+        .unwrap();
+        assert_eq!(rel_pin_code, 200);
+
+        // 4. rp-llm start_hook cold-start + unload_self stop
+        run_probe_cycle(&gw, false);
+        let (llm_code, llm_doc) = gateway_acquire_lease(
+            &gw,
+            &json!({
+                "capability": "llm.rp_local",
+                "node": "gpu-primary",
+                "on_busy": "reject",
+                "owner_task": "rpllm-start-test",
+                "model": "rp-local-27b@q4_k_m",
+            }),
+        )
+        .unwrap();
+        assert_eq!(llm_code, 200, "rpllm acquire failed: {llm_doc}");
+        assert_eq!(*rpllm_start_calls.lock().unwrap(), 1);
+        assert!(rpllm_running.load(Ordering::Relaxed));
+
+        // 5. Verify CAS-failure rollback calls invoke_unload_hook when commit_gpu_lease_record conflicts
+        let (rel_llm_code, _) = gateway_release_lease(
+            &gw,
+            &json!({
+                "node_id": "gpu-primary",
+                "lease_id": llm_doc["lease"]["lease_id"],
+                "generation": llm_doc["lease"]["generation"],
+                "nonce": llm_doc["lease"]["nonce"],
+                "owner_task": "rpllm-start-test",
+                "unload_self": true,
+            }),
+        )
+        .unwrap();
+        assert_eq!(rel_llm_code, 200);
+        assert_eq!(*rpllm_stop_calls.lock().unwrap(), 1);
+        assert!(!rpllm_running.load(Ordering::Relaxed));
+
+        // Test build_systemd_start_cmd validation & formatting
+        assert_eq!(
+            build_systemd_start_cmd("rp-llm.service", Some("rp-local-27b@q4_k_m")).unwrap(),
+            "systemctl --user set-environment LLM_MODEL=rp-local-27b@q4_k_m && systemctl --user start rp-llm.service"
+        );
+        assert!(build_systemd_start_cmd("rp-llm.service", Some("bad;rm -rf /")).is_err());
+
+        rpllm_stop_flag.store(true, Ordering::Relaxed);
+        let _ = rpllm_thr.join();
+    }
+
+    #[test]
+    fn test_v31_asymmetric_node_missing_service_tcp_only_offline_cas_rollback_and_no_env_pid_leak() {
+        let comfy_a = MockGpuServer::start(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(512)),
+            24564,
+        );
+        let tts_a = MockGpuServer::start(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(Mutex::new(6144)),
+            24564,
+        );
+        let comfy_b = MockGpuServer::start(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(512)),
+            24564,
+        );
+
+        // Build context where gpu-secondary ONLY has comfy (no tts, no rp-llm),
+        // and gpu-primary has comfy + tts + rp-llm (start_hook injects a concurrent CAS conflict!).
+        let ctx = build_two_gpu_ctx("v31-asym", comfy_a.port, tts_a.port, comfy_b.port, 0);
+        let rpllm_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let rpllm_port = rpllm_listener.local_addr().unwrap().port();
+        let _ = rpllm_listener.set_nonblocking(true);
+        let rpllm_running = Arc::new(AtomicBool::new(false));
+        let rpllm_start_calls = Arc::new(Mutex::new(0usize));
+        let rpllm_stop_calls = Arc::new(Mutex::new(0usize));
+        let rpllm_stop_flag = Arc::new(AtomicBool::new(false));
+        let ctx_for_hook = ctx.clone();
+        let rpllm_running_c = Arc::clone(&rpllm_running);
+        let rpllm_start_c = Arc::clone(&rpllm_start_calls);
+        let rpllm_stop_c = Arc::clone(&rpllm_stop_calls);
+        let rpllm_sf = Arc::clone(&rpllm_stop_flag);
+        let rpllm_thr = thread::spawn(move || {
+            while !rpllm_sf.load(Ordering::Relaxed) {
+                match rpllm_listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut buf = [0u8; 2048];
+                        let n = s.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let line = req.lines().next().unwrap_or("");
+                        let (code, body) = if line.starts_with("POST /hook/start") {
+                            *rpllm_start_c.lock().unwrap() += 1;
+                            rpllm_running_c.store(true, Ordering::Relaxed);
+                            // Simulate a concurrent caller winning gpu-primary mid-cold-start -> CAS conflict!
+                            let _ = commit_gpu_lease_record(
+                                &ctx_for_hook,
+                                &ctx_for_hook.node_id,
+                                "gpu-primary",
+                                "concurrent-winner",
+                                None,
+                                Some("image.anime_nsfw"),
+                                "comfy",
+                                850,
+                                60,
+                                10,
+                                None,
+                                &["gpu-primary".to_string()],
+                                &HashSet::new(),
+                                None,
+                                false,
+                                None,
+                                1,
+                            );
+                            (200, json!({"ok": true}).to_string())
+                        } else if line.starts_with("POST /hook/stop") {
+                            *rpllm_stop_c.lock().unwrap() += 1;
+                            rpllm_running_c.store(false, Ordering::Relaxed);
+                            (200, json!({"ok": true}).to_string())
+                        } else if line.starts_with("GET /health") {
+                            if rpllm_running_c.load(Ordering::Relaxed) {
+                                (200, json!({"status": "ok", "vram_used_mib": 19456}).to_string())
+                            } else {
+                                (503, json!({"status": "stopped"}).to_string())
+                            }
+                        } else {
+                            (200, json!({"ok": true}).to_string())
+                        };
+                        let resp = format!(
+                            "HTTP/1.0 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+
+        let mut nodes_doc: Value = serde_json::from_str(&fs::read_to_string(ctx.fleet_root.join("nodes.json")).unwrap()).unwrap();
+        nodes_doc["nodes"]["gpu-primary"]["compute_workload"]["cuda_services"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "id": "rp-llm",
+                "port": rpllm_port,
+                "kind": "llm",
+                "vram_typical_gb": 20,
+                "health_url": format!("{HTTP_PROTO}{{host}}:{rpllm_port}/health"),
+                "busy_probe": {"type": "systemd_active", "unit": "rp-llm.service"},
+                "start_hook": {"type": "http_post", "url": format!("{HTTP_PROTO}{{host}}:{rpllm_port}/hook/start"), "ready_timeout_sec": 5},
+                "unload_hook": {"type": "http_post", "url": format!("{HTTP_PROTO}{{host}}:{rpllm_port}/hook/stop")},
+                "eviction_policy": "systemd_stop"
+            }));
+        // gpu-secondary ONLY has comfy (explicitly remove tts!)
+        nodes_doc["nodes"]["gpu-secondary"]["compute_workload"]["cuda_services"] = json!([
+            {
+                "id": "comfy",
+                "port": comfy_b.port,
+                "kind": "diffusion",
+                "vram_typical_gb": 10,
+                "health_url": format!("{HTTP_PROTO}{{host}}:{}/queue", comfy_b.port),
+                "busy_probe": { "type": "comfy_queue" },
+                "unload_hook": {
+                    "type": "http_post",
+                    "url": format!("{HTTP_PROTO}{{host}}:{}/api/free", comfy_b.port),
+                    "body": { "unload_models": true, "free_memory": true }
+                },
+                "eviction_policy": "cooperative_http"
+            }
+        ]);
+        fs::write(ctx.fleet_root.join("nodes.json"), serde_json::to_vec_pretty(&nodes_doc).unwrap()).unwrap();
+
+        let gw = GatewayState::new(ctx.clone(), true, "127.0.0.1:0".to_string()).unwrap();
+        run_probe_cycle(&gw, true);
+        gw.wait_initial_probe(Duration::from_millis(300));
+
+        // 1. Asymmetric-node routing & acquiring: tts.zh routes ONLY to gpu-primary; gpu-secondary is never returned with port 0!
+        let (rt_code, rt_doc) = route_capability_from_state(&gw, &json!({"capability": "tts.zh", "node": "auto"})).unwrap();
+        assert_eq!(rt_code, 200);
+        let eps = rt_doc["endpoints"].as_array().unwrap();
+        assert_eq!(eps.len(), 1);
+        assert_eq!(eps[0]["node_id"], "gpu-primary");
+
+        // Explicit acquire on gpu-secondary for tts.zh MUST fail cleanly with 503 + service_not_configured (NEVER port 0)!
+        let acq_missing = acquire_for_gateway_v3(
+            &gw,
+            "tts.zh",
+            "gpu-secondary",
+            "reject",
+            5,
+            800,
+            60,
+            Some("missing-svc-test"),
+            None,
+            true,
+            false,
+            false,
+            None,
+            None,
+            None,
+            "batch",
+            None,
+        )
+        .unwrap();
+        assert_eq!(acq_missing.code, 2);
+        assert_eq!(acq_missing.body["code"], 503);
+        assert_eq!(acq_missing.body["error_code"], "gpu_unavailable");
+        assert!(
+            acq_missing.body["skipped"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["node_id"] == "gpu-secondary" && s["reason"] == "service_not_configured"),
+            "expected service_not_configured in skipped: {}",
+            acq_missing.body
+        );
+
+        // 2. Gateway owner_pid filter MUST ignore OPL_FLEET_OWNER_PID and invalid PIDs (<= 1)
+        assert_eq!(resolve_gateway_owner_pid(None), None);
+        assert_eq!(resolve_gateway_owner_pid(Some(1)), None);
+        assert_eq!(resolve_gateway_owner_pid(Some(0)), None);
+        assert_eq!(resolve_gateway_owner_pid(Some(4242)), Some(4242));
+        let acq_env = acquire_for_gateway_v3(
+            &gw,
+            "tts.zh",
+            "auto",
+            "reject",
+            5,
+            800,
+            60,
+            Some("no-env-pid-leak"),
+            None,
+            true,
+            false,
+            false,
+            None,
+            None,
+            None,
+            "batch",
+            None,
+        )
+        .unwrap();
+        assert_eq!(acq_env.code, 0);
+        assert!(acq_env.body["lease"].get("owner_pid").is_none(), "omitted owner_pid must stay None");
+        let _ = gateway_release_lease(
+            &gw,
+            &json!({
+                "node_id": acq_env.body["node_id"],
+                "lease_id": acq_env.body["lease"]["lease_id"],
+                "generation": acq_env.body["lease"]["generation"],
+                "nonce": acq_env.body["lease"]["nonce"],
+                "owner_task": "no-env-pid-leak",
+            }),
+        );
+
+        // 3. Deterministic CAS-conflict rollback for rp-llm start_hook:
+        // start_hook injects a competing lease before commit -> commit fails -> unload_hook stops rp-llm!
+        run_probe_cycle(&gw, false);
+        let (cas_fail_code, cas_fail_doc) = gateway_acquire_lease(
+            &gw,
+            &json!({
+                "capability": "llm.rp_local",
+                "node": "auto",
+                "on_busy": "reject",
+                "owner_task": "cas-rollback-test",
+            }),
+        )
+        .unwrap();
+        assert_eq!(cas_fail_code, 409, "expected 409 on CAS conflict, got {cas_fail_doc}");
+        assert_eq!(*rpllm_start_calls.lock().unwrap(), 1);
+        assert_eq!(*rpllm_stop_calls.lock().unwrap(), 1, "expected unload_hook rollback on CAS failure");
+        assert!(!rpllm_running.load(Ordering::Relaxed));
+
+        // 4. TCP-SYN-accept-then-close (all HTTP probes fail) MUST keep node offline (never online!)
+        let tcp_only = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp_only_port = tcp_only.local_addr().unwrap().port();
+        let _ = tcp_only.set_nonblocking(true);
+        let tcp_stop = Arc::new(AtomicBool::new(false));
+        let tcp_stop_c = Arc::clone(&tcp_stop);
+        let tcp_thr = thread::spawn(move || {
+            while !tcp_stop_c.load(Ordering::Relaxed) {
+                match tcp_only.accept() {
+                    Ok((s, _)) => drop(s),
+                    Err(_) => thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+        let tcp_spec = CudaNodeSpec {
+            node_id: "gpu-tcp-intercept".to_string(),
+            logical_node_id: "gpu-tcp".to_string(),
+            display_name: "TCP Intercept".to_string(),
+            priority: 500,
+            occupancy_required: false,
+            idle_threshold_seconds: 0,
+            availability_policy: "always_on".to_string(),
+            offline_state: "offline".to_string(),
+            is_windows_or_wsl: false,
+            host: "127.0.0.1".to_string(),
+            fallback_host: String::new(),
+            ssh_target: String::new(),
+            wakeable: false,
+            wol_target: None,
+            services: vec![json!({
+                "id": "comfy",
+                "port": tcp_only_port,
+                "kind": "diffusion",
+                "vram_typical_gb": 10,
+                "health_url": format!("{HTTP_PROTO}{{host}}:{tcp_only_port}/queue"),
+                "busy_probe": {"type": "comfy_queue"},
+                "unload_hook": Value::Null,
+                "eviction_policy": "cooperative_http"
+            })],
+            workload_role: String::new(),
+            pinned_backends: Vec::new(),
+            tts_pipeline_slots: 6,
+            concurrency_mode_by_service: HashMap::new(),
+            max_shared_slots_by_service: HashMap::new(),
+        };
+        let probed_tcp = probe_single_node(tcp_spec, Vec::new());
+        assert_eq!(probed_tcp["power_state"], "offline");
+        assert_eq!(probed_tcp["vram_total_mib"], 0);
+        tcp_stop.store(true, Ordering::Relaxed);
+        let _ = tcp_thr.join();
+
+        rpllm_stop_flag.store(true, Ordering::Relaxed);
+        let _ = rpllm_thr.join();
     }
 }
