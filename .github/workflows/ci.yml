@@ -33,10 +33,11 @@ jobs:
       - uses: gaofeng21cn/opl-release/.github/actions/setup-python-uv@0b87eee7b185917533473217f0bb26ea679e9298
         with:
           python-version: '3.12'
-      - uses: gaofeng21cn/opl-release/.github/actions/setup-rust-cached@0b87eee7b185917533473217f0bb26ea679e9298
+      - uses: gaofeng21cn/opl-release/.github/actions/setup-rust-cached@0773ea39c8915083e262623f99e51ed938d8b246
         with:
           workspaces: native/opl-fleet-core -> target
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          install-nextest: 'true'
       - name: Install Python dependencies
         run: |
           uv sync --frozen --group dev
@@ -46,7 +47,7 @@ jobs:
           if ! dpkg -s libsqlite3-dev >/dev/null 2>&1; then
             sudo apt-get update && sudo apt-get install -y --no-install-recommends libsqlite3-dev
           fi
-          cargo test --manifest-path native/opl-fleet-core/Cargo.toml
+          cargo nextest run --manifest-path native/opl-fleet-core/Cargo.toml
           cargo build --release --manifest-path native/opl-fleet-core/Cargo.toml
       - name: Run core verification
         run: bash scripts/verify.sh core
