@@ -348,6 +348,118 @@ class OplFleetClientAndPhase5Tests(unittest.TestCase):
             self.assertTrue(rec_out["passive_model_sync"]["wol_forbidden"])
             self.assertEqual(rec_out["passive_model_sync"]["checked_online_nodes"], ["ctrl-mac"])
 
+    def test_v31_resolve_gateway_url_precedence(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            (home / ".config/opl").mkdir(parents=True)
+            (home / ".config/opl/node.toml").write_text('fleet_gateway_url = "http://127.0.0.1:29999/"\n', encoding="utf-8")
+            with mock.patch.dict(os.environ, {"HOME": str(home)}, clear=True):
+                self.assertEqual(sdk.resolve_gateway_url("http://127.0.0.1:19001/"), "http://127.0.0.1:19001")
+                self.assertEqual(sdk.resolve_gateway_url(), "http://127.0.0.1:29999")
+            with mock.patch.dict(os.environ, {"HOME": str(home), "OPL_FLEET_GATEWAY_URL": "http://127.0.0.1:19002/"}, clear=True):
+                self.assertEqual(sdk.resolve_gateway_url(), "http://127.0.0.1:19002")
+            empty_home = Path(td) / "empty"
+            empty_home.mkdir()
+            with mock.patch.dict(os.environ, {"HOME": str(empty_home)}, clear=True):
+                self.assertEqual(sdk.resolve_gateway_url(), f"{_HTTP}{_LOOPBACK}:18945")
+
+    def test_v31_http_gateway_client_and_isolation_contract(self) -> None:
+        requests_log: list[tuple[str, str, dict[str, Any] | None, dict[str, str]]] = []
+
+        class _MockGatewayHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                requests_log.append(("GET", self.path, None, dict(self.headers.items())))
+                if self.path == "/healthz":
+                    code, doc = 200, {"ok": True, "version": "3.1.0"}
+                elif self.path == "/v1/status":
+                    code, doc = 200, {"ok": True, "gpu_nodes": [], "render_nodes": []}
+                elif self.path.startswith("/v1/cap/image.anime_nsfw/"):
+                    code, doc = 200, {"ok": True, "proxied": self.path}
+                else:
+                    code, doc = 404, {"ok": False}
+                raw = json.dumps(doc).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_POST(self) -> None:
+                cl = int(self.headers.get("Content-Length") or "0")
+                raw_in = self.rfile.read(cl) if cl > 0 else b"{}"
+                body = json.loads(raw_in.decode("utf-8"))
+                requests_log.append(("POST", self.path, body, dict(self.headers.items())))
+                if self.path == "/v1/route":
+                    code, doc = 200, {"ok": True, "capability": body["capability"], "endpoints": [{"node_id": "gpu-primary", "endpoint": f"{_HTTP}{_LOOPBACK}:28189"}]}
+                elif self.path == "/v1/leases/acquire":
+                    code, doc = 200, {
+                        "ok": True,
+                        "node_id": "gpu-primary",
+                        "logical_node_id": "gpu-a",
+                        "tier": "lan",
+                        "service_id": "comfy",
+                        "endpoint": f"{_HTTP}{_LOOPBACK}:28189",
+                        "lease": {"lease_id": "gw-l1", "generation": 1, "nonce": "abc", "owner_task": "sdk-http"},
+                    }
+                elif self.path == "/v1/leases/heartbeat":
+                    code, doc = 200, {"ok": True, "lease": {"lease_id": "gw-l1", "generation": 2, "nonce": "def", "owner_task": "sdk-http"}}
+                elif self.path == "/v1/leases/release":
+                    code, doc = 200, {"ok": True, "action": "release"}
+                elif self.path.startswith("/v1/cap/image.anime_nsfw/"):
+                    code, doc = 200, {"ok": True, "prompt_id": "p-1"}
+                else:
+                    code, doc = 404, {"ok": False}
+                raw = json.dumps(doc).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+        srv = http.server.ThreadingHTTPServer((_LOOPBACK, 0), _MockGatewayHandler)
+        gw_url = f"{_HTTP}{_LOOPBACK}:{srv.server_address[1]}"
+        import threading
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            self.assertEqual(sdk.gateway_health(gateway_url=gw_url)["version"], "3.1.0")
+            self.assertTrue(sdk.gateway_status(gateway_url=gw_url)["ok"])
+            routed = sdk.route_capability("image.anime_nsfw", gateway_url=gw_url)
+            self.assertEqual(routed["endpoints"][0]["node_id"], "gpu-primary")
+            self.assertEqual(sdk.cap_proxy_url("image.anime_nsfw", "prompt", gateway_url=gw_url), f"{gw_url}/v1/cap/image.anime_nsfw/prompt")
+
+            with sdk.FleetCapabilityLease(
+                "image.anime_nsfw",
+                owner_task="sdk-http",
+                ttl_seconds=30,
+                renew_interval_sec=0.12,
+                gateway_url=gw_url,
+            ) as lease:
+                self.assertEqual(lease.proxy_endpoint, f"{gw_url}/v1/cap/image.anime_nsfw")
+                self.assertEqual(lease.lease_headers(), {"X-Opl-Lease-Id": "gw-l1", "X-Opl-Node": "gpu-primary"})
+                st_c, _, resp_b = sdk.cap_request("image.anime_nsfw", "POST", "/prompt", body={"x": 1}, lease_doc=lease.raw, gateway_url=gw_url)
+                self.assertEqual(st_c, 200)
+                self.assertEqual(json.loads(resp_b.decode())["prompt_id"], "p-1")
+                time.sleep(0.22)
+
+            paths = [p for _, p, _, _ in requests_log]
+            self.assertIn("/v1/leases/acquire", paths)
+            self.assertIn("/v1/leases/heartbeat", paths)
+            self.assertIn("/v1/leases/release", paths)
+            proxy_post = [hdrs for m, p, _, hdrs in requests_log if m == "POST" and p == "/v1/cap/image.anime_nsfw/prompt"][0]
+            self.assertEqual(proxy_post.get("X-Opl-Lease-Id"), "gw-l1")
+            self.assertEqual(proxy_post.get("X-Opl-Node"), "gpu-primary")
+
+            with mock.patch.dict(os.environ, {"OPL_FLEET_GATEWAY_STRICT": "1"}):
+                with self.assertRaises(sdk.FleetLeaseError) as err_ctx:
+                    sdk.FleetCapabilityLease("image.anime_nsfw", gateway_url=f"{_HTTP}{_LOOPBACK}:1", auto_renew=False).acquire()
+                self.assertEqual(err_ctx.exception.status_code, 503)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

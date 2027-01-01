@@ -1149,6 +1149,297 @@ class FleetGpuOrchestrationTests(unittest.TestCase):
                 custom / "gpu_status_snapshot.json",
             )
 
+    @unittest.skipUnless(NATIVE_BIN.is_file() and os.access(NATIVE_BIN, os.X_OK), "native opl-fleet-core binary not built")
+    def test_gateway_v31_e2e_status_route_leases_6_plus_6_streaming_and_local_pin(self) -> None:
+        import http.client
+        import socket
+        import urllib.error
+        import urllib.request
+
+        _LOOPBACK = ".".join(("127", "0", "0", "1"))
+        st_a = _MockCudaNodeState(comfy_warm=False, tts_warm=True, used_vram_mib=6144)
+        st_b = _MockCudaNodeState(comfy_warm=False, tts_warm=True, used_vram_mib=6144)
+        st_local = _MockCudaNodeState(comfy_warm=True, tts_warm=False, used_vram_mib=4096)
+        srvs: list[http.server.ThreadingHTTPServer] = []
+        gw_proc: subprocess.Popen[str] | None = None
+        llm_auth_seen: list[str] = []
+
+        class _LlmAndRenderHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self) -> None:
+                if self.path.startswith("/healthz"):
+                    raw = json.dumps({"ok": True, "max_jobs": 2, "active_jobs": 0, "encoder": "h264_nvenc"}).encode()
+                elif self.path.startswith("/health"):
+                    raw = json.dumps({"status": "ok", "vram_used_mib": 19456}).encode()
+                else:
+                    raw = json.dumps({"ok": True}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_POST(self) -> None:
+                cl = int(self.headers.get("Content-Length") or "0")
+                _ = self.rfile.read(cl) if cl > 0 else b""
+                llm_auth_seen.append(str(self.headers.get("Authorization") or ""))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                for chunk in (b"data: chunk-1\n\n", b"data: chunk-2\n\n"):
+                    self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
+                    self.wfile.flush()
+                    time.sleep(0.12)
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+        try:
+            s_ca, p_ca = _start_mock_service(st_a, "comfy")
+            s_ta, p_ta = _start_mock_service(st_a, "tts")
+            s_ia, p_ia = _start_mock_service(st_a, "immich")
+            s_cb, p_cb = _start_mock_service(st_b, "comfy")
+            s_tb, p_tb = _start_mock_service(st_b, "tts")
+            s_ib, p_ib = _start_mock_service(st_b, "immich")
+            s_loc, p_loc = _start_mock_service(st_local, "comfy")
+            s_llm = http.server.ThreadingHTTPServer((_LOOPBACK, 0), _LlmAndRenderHandler)
+            p_llm = int(s_llm.server_address[1])
+            threading.Thread(target=s_llm.serve_forever, daemon=True).start()
+            srvs.extend([s_ca, s_ta, s_ia, s_cb, s_tb, s_ib, s_loc, s_llm])
+
+            with tempfile.TemporaryDirectory() as td:
+                env = _build_fixture(Path(td), (p_ca, p_ta, p_ia), (p_cb, p_tb, p_ib), disable_native=False)
+                home = Path(env["HOME"])
+                inst = Path(td) / "instance"
+                (home / ".config/opl").mkdir(parents=True, exist_ok=True)
+                (home / ".config/opl/rp-llm.token").write_text("synthetic-llm-gw-tok\n", encoding="utf-8")
+
+                nodes_p = inst / "fleet/nodes.json"
+                ndoc = json.loads(nodes_p.read_text(encoding="utf-8"))
+                for nk in ("gpu-primary", "gpu-secondary"):
+                    for svc in ndoc["nodes"][nk]["compute_workload"]["cuda_services"]:
+                        if svc["id"] == "tts":
+                            svc["concurrency_mode"] = "shared_pipeline"
+                            svc["max_shared_slots"] = 6
+                    if nk == "gpu-primary":
+                        ndoc["nodes"][nk]["compute_workload"]["cuda_services"].append({
+                            "id": "rp-llm",
+                            "port": p_llm,
+                            "kind": "llm",
+                            "vram_typical_gb": 20,
+                            "health_url": f"{_HTTP}{{host}}:{p_llm}/health",
+                            "busy_probe": {"type": "systemd_active", "unit": "rp-llm.service"},
+                            "unload_hook": None,
+                            "eviction_policy": "cooperative_http",
+                        })
+                        ndoc["nodes"][nk]["compute_workload"]["render_port"] = p_llm
+                ndoc["nodes"]["gpu-offline"] = {
+                    "approved": True,
+                    "logical_node_id": "gpu-off",
+                    "display_name": "Sleeping Node",
+                    "availability_policy": "on_demand",
+                    "labels": ["gpu", "cuda", "linux"],
+                    "scheduling": {"priority": 300, "max_slots": 2},
+                    "compute_workload": {
+                        "offline_state": "sleeping",
+                        "render_port": 1,
+                        "cuda_services": [{"id": "comfy", "port": 1, "kind": "diffusion", "vram_typical_gb": 10, "health_url": f"{_HTTP}{{host}}:1/queue"}],
+                    },
+                }
+                nodes_p.write_text(json.dumps(ndoc), encoding="utf-8")
+
+                caps_p = inst / "fleet/capabilities.json"
+                cdoc = json.loads(caps_p.read_text(encoding="utf-8"))
+                cdoc["capabilities"]["tts.zh"]["concurrency_mode"] = "shared_pipeline"
+                cdoc["capabilities"]["image.anime_nsfw"]["allowed_tiers"] = ["lan", "local"]
+                cdoc["capabilities"]["llm.rp_local"] = {
+                    "service_id": "rp-llm",
+                    "min_vram_gb": 18,
+                    "allowed_tiers": ["lan", "local"],
+                    "default_model_ref": "rp-local-27b@q4_k_m",
+                    "allow_cloud_fallback": False,
+                }
+                cdoc["capabilities"]["render.video"] = {
+                    "service_id": "render",
+                    "min_vram_gb": 0,
+                    "allowed_tiers": ["lan", "local"],
+                    "allow_cloud_fallback": False,
+                }
+                caps_p.write_text(json.dumps(cdoc), encoding="utf-8")
+
+                routes_p = home / ".config/opl-flow/fleet/routes.json"
+                rdoc = json.loads(routes_p.read_text(encoding="utf-8"))
+                rdoc["routes"]["gpu-offline"] = {"lan_host": _LOOPBACK}
+                routes_p.write_text(json.dumps(rdoc), encoding="utf-8")
+
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s_free:
+                    s_free.bind((_LOOPBACK, 0))
+                    gw_port = int(s_free.getsockname()[1])
+
+                gw_env = {
+                    **env,
+                    "OPL_FLEET_TIER0_PORTS": f"comfy={p_loc},tts=0,immich-ml=0",
+                    "OPL_GATEWAY_HEARTBEAT_SEC": "0.1",
+                    "OPL_FLEET_OWNER_PID": "99999",
+                }
+                gw_proc = subprocess.Popen(
+                    [str(NATIVE_BIN), "gateway", "--listen", f"{_LOOPBACK}:{gw_port}"],
+                    env=gw_env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                gw_base = f"{_HTTP}{_LOOPBACK}:{gw_port}"
+
+                try:
+                    def _http_json(method: str, path: str, body: dict[str, Any] | None = None, headers: dict[str, str] | None = None) -> tuple[int, dict[str, Any]]:
+                        data = json.dumps(body).encode("utf-8") if body is not None else None
+                        hdrs = {"Content-Type": "application/json", **(headers or {})}
+                        req = urllib.request.Request(f"{gw_base}{path}", data=data, headers=hdrs, method=method)
+                        try:
+                            with urllib.request.urlopen(req, timeout=10.0) as resp:
+                                return int(resp.status), json.loads(resp.read().decode("utf-8"))
+                        except urllib.error.HTTPError as exc:
+                            return int(exc.code), json.loads(exc.read().decode("utf-8"))
+
+                    hz = {}
+                    for _ in range(40):
+                        try:
+                            code, hz = _http_json("GET", "/healthz")
+                            if code == 200 and hz.get("ok"):
+                                break
+                        except Exception:
+                            time.sleep(0.05)
+                    self.assertEqual(hz.get("version"), "3.1.0")
+
+                    # 1. Fast /v1/status & /v1/route across all capabilities + unknown capability 400
+                    t0 = time.perf_counter()
+                    st_code, st_doc = _http_json("GET", "/v1/status")
+                    self.assertEqual(st_code, 200)
+                    self.assertLess((time.perf_counter() - t0) * 1000.0, 200.0)
+                    for cap_name in ("image.anime_nsfw", "tts.zh", "llm.rp_local", "render.video"):
+                        rc_code, rc_doc = _http_json("POST", "/v1/route", {"capability": cap_name})
+                        self.assertEqual(rc_code, 200, (cap_name, rc_doc))
+                        self.assertTrue(rc_doc["endpoints"])
+                    unk_code, unk_doc = _http_json("POST", "/v1/route", {"capability": "no.such.cap"})
+                    self.assertEqual(unk_code, 400)
+                    self.assertEqual(unk_doc["error_code"], "unknown_capability")
+
+                    # 2. 12-way concurrent tts.zh burst -> exact 6+6, zero 503, owner_pid absent
+                    def _burst(idx: int) -> tuple[int, dict[str, Any]]:
+                        return _http_json("POST", "/v1/leases/acquire", {
+                            "capability": "tts.zh",
+                            "on_busy": "wait",
+                            "wait_timeout_sec": 10,
+                            "owner_task": f"gw-burst-{idx}",
+                            "track": "batch",
+                            "priority": 400,
+                        })
+
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
+                        burst_res = list(pool.map(_burst, range(12)))
+                    self.assertTrue(all(rc == 200 for rc, _ in burst_res), burst_res)
+                    nodes_hit = [doc["node_id"] for _, doc in burst_res]
+                    self.assertEqual(nodes_hit.count("gpu-primary"), 6)
+                    self.assertEqual(nodes_hit.count("gpu-secondary"), 6)
+                    for _, doc in burst_res:
+                        self.assertNotIn("owner_pid", doc["lease"])
+                        l_obj = doc["lease"]
+                        rel_c, _ = _http_json("POST", "/v1/leases/release", {
+                            "node_id": doc["node_id"],
+                            "lease_id": l_obj["lease_id"],
+                            "generation": l_obj["generation"],
+                            "nonce": l_obj["nonce"],
+                            "owner_task": l_obj["owner_task"],
+                        })
+                        self.assertEqual(rel_c, 200)
+
+                    # 3. Tier 0 local pin + bound proxy + cross-service 409 invalid_bound_lease
+                    lc_code, lc_doc = _http_json("POST", "/v1/leases/acquire", {
+                        "capability": "image.anime_nsfw",
+                        "node": "local",
+                        "owner_task": "local-workflow-1",
+                    })
+                    self.assertEqual(lc_code, 200, lc_doc)
+                    self.assertEqual(lc_doc["tier"], "local")
+                    pin_l = lc_doc["lease"]
+                    self.assertTrue(pin_l["lease_id"].startswith("local-"))
+
+                    conn = http.client.HTTPConnection(_LOOPBACK, gw_port, timeout=10)
+                    conn.request("POST", "/v1/cap/image.anime_nsfw/prompt", body=b"{}", headers={
+                        "Content-Type": "application/json",
+                        "X-Opl-Lease-Id": pin_l["lease_id"],
+                        "X-Opl-Node": "local",
+                    })
+                    proxy_resp = conn.getresponse()
+                    _ = proxy_resp.read()
+                    self.assertEqual(proxy_resp.status, 200)
+                    self.assertEqual(proxy_resp.getheader("X-Opl-Routed-Node"), "local")
+                    conn.close()
+
+                    conn_bad = http.client.HTTPConnection(_LOOPBACK, gw_port, timeout=10)
+                    conn_bad.request("GET", "/v1/cap/tts.zh/healthz", headers={
+                        "X-Opl-Lease-Id": pin_l["lease_id"],
+                        "X-Opl-Node": "local",
+                    })
+                    bad_resp = conn_bad.getresponse()
+                    bad_doc = json.loads(bad_resp.read().decode("utf-8"))
+                    self.assertEqual(bad_resp.status, 409)
+                    self.assertEqual(bad_doc["error_code"], "invalid_bound_lease")
+                    conn_bad.close()
+
+                    hb_c, hb_d = _http_json("POST", "/v1/leases/heartbeat", {
+                        "node_id": "local",
+                        "lease_id": pin_l["lease_id"],
+                        "generation": pin_l["generation"],
+                        "nonce": pin_l["nonce"],
+                        "owner_task": "local-workflow-1",
+                    })
+                    self.assertEqual(hb_c, 200)
+                    rl_c, _ = _http_json("POST", "/v1/leases/release", {
+                        "node_id": "local",
+                        "lease_id": pin_l["lease_id"],
+                        "generation": hb_d["lease"]["generation"],
+                        "nonce": hb_d["lease"]["nonce"],
+                        "owner_task": "local-workflow-1",
+                    })
+                    self.assertEqual(rl_c, 200)
+
+                    # 4. OpenAI /v1/chat/completions zero-buffer SSE + Bearer token injection + heartbeat guard
+                    conn_chat = http.client.HTTPConnection(_LOOPBACK, gw_port, timeout=10)
+                    conn_chat.request("POST", "/v1/chat/completions", body=json.dumps({"stream": True}).encode(), headers={
+                        "Content-Type": "application/json",
+                    })
+                    chat_resp = conn_chat.getresponse()
+                    self.assertEqual(chat_resp.status, 200)
+                    self.assertEqual(chat_resp.getheader("X-Opl-Capability"), "llm.rp_local")
+                    chat_raw = chat_resp.read().decode("utf-8")
+                    conn_chat.close()
+                    self.assertIn("data: chunk-1", chat_raw)
+                    self.assertIn("data: chunk-2", chat_raw)
+                    self.assertEqual(llm_auth_seen, ["Bearer synthetic-llm-gw-tok"])
+                finally:
+                    gw_proc.terminate()
+                    try:
+                        gw_proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        gw_proc.kill()
+                        gw_proc.wait(timeout=2)
+                    gw_proc = None
+        finally:
+            if gw_proc is not None:
+                gw_proc.terminate()
+                try:
+                    gw_proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    gw_proc.kill()
+            for s in srvs:
+                s.shutdown()
+                s.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
