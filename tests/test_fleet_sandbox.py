@@ -191,6 +191,92 @@ class FleetSandboxTests(unittest.TestCase):
         self.assertNotIn("--privileged", cmd)
         self.assertNotIn("host", [cmd[i + 1] for i, x in enumerate(cmd) if x == "--network"])
 
+    def test_mount_spec_supports_colons_and_emits_mount_flag(self) -> None:
+        digest_ro = "a" * 64
+        digest_rw = "b" * 64
+        derived_ro = self.workspace / "derived" / f"sha256:{digest_ro}"
+        derived_rw = self.workspace / "derived" / f"sha256:{digest_rw}"
+        derived_ro.mkdir(parents=True)
+        derived_rw.mkdir(parents=True)
+        colon_host = self.workspace / "a:b"
+        colon_host.mkdir()
+
+        ro_spec = f"{derived_ro}:/work/derived/sha256:{digest_ro}"
+        rw_spec = f"{derived_rw}:/work/derived/sha256:{digest_rw}"
+        colon_spec = f"{colon_host}:/data/raw"
+
+        parsed_ro = fleet_sandbox.parse_and_validate_mount_spec(ro_spec, readonly=True, home=self.fake_home)
+        self.assertEqual(parsed_ro.host_path, os.path.realpath(str(derived_ro)))
+        self.assertEqual(parsed_ro.container_path, f"/work/derived/sha256:{digest_ro}")
+        self.assertTrue(parsed_ro.readonly)
+
+        parsed_rw = fleet_sandbox.parse_and_validate_mount_spec(rw_spec, readonly=False, home=self.fake_home)
+        self.assertEqual(parsed_rw.host_path, os.path.realpath(str(derived_rw)))
+        self.assertEqual(parsed_rw.container_path, f"/work/derived/sha256:{digest_rw}")
+        self.assertFalse(parsed_rw.readonly)
+
+        parsed_colon = fleet_sandbox.parse_and_validate_mount_spec(colon_spec, readonly=True, home=self.fake_home)
+        self.assertEqual(parsed_colon.host_path, os.path.realpath(str(colon_host)))
+        self.assertEqual(parsed_colon.container_path, "/data/raw")
+
+        for bad_spec in (":/data/raw", "/tmp/a:", "/tmp/a:rel", "/tmp/a", "", "/tmp/a\n:/data/raw"):
+            with self.assertRaises(fleet_common.FleetError) as ctx:
+                fleet_sandbox.parse_and_validate_mount_spec(bad_spec, readonly=True, home=self.fake_home)
+            self.assertEqual(ctx.exception.error_code, "invalid_mount_spec", msg=bad_spec)
+
+        iso = fleet_sandbox.normalize_isolation_options(
+            isolation="sandbox",
+            mount_ro=[ro_spec, colon_spec],
+            mount_rw=[rw_spec],
+            run_id="run-colon-1",
+            timeout_seconds=60,
+            home=self.fake_home,
+        )
+        self.assertEqual(len(iso.mounts), 3)
+
+        docker_backend = fleet_sandbox.BackendProbeResult("orbstack-docker", "/usr/local/bin/docker", ("sandbox",))
+        cmd, _ = fleet_sandbox.build_container_command(iso, docker_backend, ["true"])
+        self.assertNotIn("-v", cmd)
+        mount_args = [cmd[i + 1] for i, tok in enumerate(cmd) if tok == "--mount"]
+        self.assertEqual(
+            mount_args,
+            [
+                f"type=bind,source={os.path.realpath(str(derived_ro))},target=/work/derived/sha256:{digest_ro},readonly",
+                f"type=bind,source={os.path.realpath(str(colon_host))},target=/data/raw,readonly",
+                f"type=bind,source={os.path.realpath(str(derived_rw))},target=/work/derived/sha256:{digest_rw}",
+            ],
+        )
+
+        # apple-container uses -v only when neither side contains ':' and falls back to --mount otherwise
+        apple_backend = fleet_sandbox.BackendProbeResult("apple-container", "/usr/local/bin/container", ("sandbox",))
+        apple_iso = fleet_sandbox.normalize_isolation_options(
+            isolation="sandbox",
+            mount_ro=[f"{self.workspace / 'raw'}:/data/raw"],
+            mount_rw=[rw_spec],
+            run_id="run-colon-apple",
+            timeout_seconds=60,
+            home=self.fake_home,
+        )
+        apple_cmd, _ = fleet_sandbox.build_container_command(apple_iso, apple_backend, ["true"])
+        self.assertIn("-v", apple_cmd)
+        self.assertIn(f"{os.path.realpath(str(self.workspace / 'raw'))}:/data/raw:ro", apple_cmd)
+        self.assertIn("--mount", apple_cmd)
+        self.assertIn(f"type=bind,source={os.path.realpath(str(derived_rw))},target=/work/derived/sha256:{digest_rw}", apple_cmd)
+
+        # Comma in path must be rejected when emitting --mount
+        comma_dir = self.workspace / "bad,dir"
+        comma_dir.mkdir()
+        comma_iso = fleet_sandbox.normalize_isolation_options(
+            isolation="sandbox",
+            mount_ro=[f"{comma_dir}:/data/raw"],
+            run_id="run-comma",
+            timeout_seconds=60,
+            home=self.fake_home,
+        )
+        with self.assertRaises(fleet_common.FleetError) as comma_ctx:
+            fleet_sandbox.build_container_command(comma_iso, docker_backend, ["true"])
+        self.assertEqual(comma_ctx.exception.error_code, "invalid_mount_spec")
+
     def test_process_group_timeout_kills_descendant_processes(self) -> None:
         pid_file = self.root / "child.pid"
         script = (

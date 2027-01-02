@@ -130,10 +130,15 @@ def _is_same_or_descendant(child: str, parent: str) -> bool:
 def _split_mount_spec(raw: str) -> tuple[str, str]:
     if not isinstance(raw, str) or not raw or any(ch in raw for ch in ("\x00", "\r", "\n")):
         raise FleetError("mount spec must be a non-empty <host>:<dst> string", error_code="invalid_mount_spec")
-    # Split on the rightmost colon so Windows drive letters like C:\dir:/dst still parse cleanly.
     if ":" not in raw:
         raise FleetError(f"mount spec must use <host>:<dst>: {raw!r}", error_code="invalid_mount_spec")
-    host_raw, dst_raw = raw.rsplit(":", 1)
+    # Prefer the rightmost ':/' boundary so colons inside container paths (e.g. /work/derived/sha256:<hex>)
+    # and Windows drive letters like C:\dir:/dst both parse cleanly.
+    if ":/" in raw:
+        host_raw, dst_tail = raw.rsplit(":/", 1)
+        dst_raw = "/" + dst_tail
+    else:
+        host_raw, dst_raw = raw.rsplit(":", 1)
     if not host_raw.strip() or not dst_raw.strip():
         raise FleetError(f"mount spec has empty path segment: {raw!r}", error_code="invalid_mount_spec")
     return host_raw.strip(), dst_raw.strip()
@@ -546,8 +551,17 @@ def build_container_command(
     for k, v in env_pairs:
         cmd.extend(["-e", f"{k}={v}"])
     for mount in spec.mounts:
-        mode_flag = "ro" if mount.readonly else "rw"
-        cmd.extend(["-v", f"{mount.host_path}:{mount.container_path}:{mode_flag}"])
+        if backend.backend != "apple-container" or ":" in mount.host_path or ":" in mount.container_path:
+            if "," in mount.host_path or "," in mount.container_path:
+                raise FleetError(
+                    f"mount path contains ',' which breaks --mount syntax: {mount.host_path} -> {mount.container_path}",
+                    error_code="invalid_mount_spec",
+                )
+            ro_suffix = ",readonly" if mount.readonly else ""
+            cmd.extend(["--mount", f"type=bind,source={mount.host_path},target={mount.container_path}{ro_suffix}"])
+        else:
+            mode_flag = "ro" if mount.readonly else "rw"
+            cmd.extend(["-v", f"{mount.host_path}:{mount.container_path}:{mode_flag}"])
     cmd.append(image)
     cmd.extend(argv)
     return cmd, container_name
