@@ -21,6 +21,7 @@ from typing import Any, Callable, Literal
 import urllib.error
 import urllib.request
 
+from . import opl_fleet_client
 from .fleet_common import FleetError, MAX_EXECUTION_OUTPUT_BYTES, utc_now
 
 try:
@@ -422,41 +423,22 @@ def issue_cap_token_loopback(
     home: Path | None = None,
     timeout_sec: float = 5.0,
 ) -> dict[str, Any]:
-    headers = {"Content-Type": "application/json", "Accept": "application/json"}
-    if adm_tok := _load_admin_token(home):
-        headers["Authorization"] = f"Bearer {adm_tok}"
-    payload = json.dumps(
-        {
-            "allowed_capabilities": list(allowed_capabilities),
-            "max_requests": int(max_requests),
-            "ttl_seconds": int(ttl_seconds),
-            "owner_run_id": owner_run_id,
-        }
-    ).encode("utf-8")
-    req = urllib.request.Request(
-        f"{gateway_url.rstrip('/')}/v1/tokens/issue",
-        data=payload,
-        headers=headers,
-        method="POST",
-    )
+    admin_tok = (_load_admin_token(home) or "") if home is not None else None
     try:
-        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-            doc = json.loads(resp.read().decode("utf-8", errors="replace"))
-            if isinstance(doc, dict) and doc.get("ok") and isinstance(doc.get("token"), str):
-                return doc
-            raise FleetError("gateway returned invalid token issue response", error_code="cap_token_issue_failed")
-    except urllib.error.HTTPError as exc:
-        raw = exc.read().decode("utf-8", errors="replace")
-        try:
-            doc = json.loads(raw)
-        except ValueError:
-            doc = {}
-        raise FleetError(
-            str(doc.get("message") or f"token issue failed with HTTP {exc.code}"),
-            error_code=str(doc.get("error_code") or "cap_token_issue_failed"),
-        ) from exc
-    except (urllib.error.URLError, OSError, TimeoutError) as exc:
-        raise FleetError(f"gateway unreachable for token issue: {exc}", error_code="gateway_unreachable") from exc
+        doc = opl_fleet_client.issue_scoped_token(
+            list(allowed_capabilities),
+            owner_run_id,
+            max_requests=max_requests,
+            ttl_seconds=ttl_seconds,
+            gateway_url=gateway_url,
+            admin_token=admin_tok,
+            timeout_sec=timeout_sec,
+        )
+    except opl_fleet_client.FleetLeaseError as exc:
+        raise FleetError(str(exc), error_code=exc.error_code) from exc
+    if isinstance(doc, dict) and doc.get("ok") and isinstance(doc.get("token"), str):
+        return doc
+    raise FleetError("gateway returned invalid token issue response", error_code="cap_token_issue_failed")
 
 
 def revoke_cap_token_loopback(
@@ -467,26 +449,19 @@ def revoke_cap_token_loopback(
     home: Path | None = None,
     timeout_sec: float = 5.0,
 ) -> bool:
-    body: dict[str, Any] = {}
-    if token_id:
-        body["token_id"] = token_id
-    if owner_run_id:
-        body["owner_run_id"] = owner_run_id
-    if not body:
+    if not token_id and not owner_run_id:
         return False
-    headers = {"Content-Type": "application/json", "Accept": "application/json"}
-    if adm_tok := _load_admin_token(home):
-        headers["Authorization"] = f"Bearer {adm_tok}"
-    req = urllib.request.Request(
-        f"{gateway_url.rstrip('/')}/v1/tokens/revoke",
-        data=json.dumps(body).encode("utf-8"),
-        headers=headers,
-        method="POST",
-    )
+    admin_tok = (_load_admin_token(home) or "") if home is not None else None
     try:
-        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-            return 200 <= int(resp.status) < 300
-    except (urllib.error.URLError, urllib.error.HTTPError, OSError, TimeoutError):
+        opl_fleet_client.revoke_scoped_token(
+            token_id=token_id,
+            owner_run_id=owner_run_id,
+            gateway_url=gateway_url,
+            admin_token=admin_tok,
+            timeout_sec=timeout_sec,
+        )
+        return True
+    except opl_fleet_client.FleetLeaseError:
         return False
 
 

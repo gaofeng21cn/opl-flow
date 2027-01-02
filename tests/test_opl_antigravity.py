@@ -43,12 +43,64 @@ class OplAntigravityTests(unittest.TestCase):
         cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
         return plugin_dir
 
+    def _seed_codex_supervisor_plugin(self, *, version: str = "1.5.4") -> Path:
+        sup_dir = self.gemini_home / "config" / "plugins" / "codex-supervisor"
+        ctl_path = sup_dir / "skills" / "codex-supervisor" / "scripts" / "codex-ctl.mjs"
+        ctl_path.parent.mkdir(parents=True, exist_ok=True)
+        ctl_path.write_text("// stub ctl\n", encoding="utf-8")
+        (sup_dir / "plugin.json").write_text(
+            json.dumps({"name": "codex-supervisor", "version": version}),
+            encoding="utf-8",
+        )
+        return sup_dir
+
+    def _make_bundled_fixture_manifest(
+        self,
+        plugin_id: str,
+        version: str,
+        extra_files: dict[str, str],
+    ) -> tuple[Path, dict]:
+        fixture_root = self.root / f"fixture-{plugin_id}"
+        bundle_dir = fixture_root / "assets" / "antigravity-plugins" / plugin_id
+        bundle_dir.mkdir(parents=True, exist_ok=True)
+        (bundle_dir / "plugin.json").write_text(
+            json.dumps({"name": plugin_id, "version": version}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        for rel, content in extra_files.items():
+            path = bundle_dir / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+        # Copy minimal template files referenced by baseline-manifest.json
+        manifest = json.loads(json.dumps(opl_antigravity.load_baseline_manifest(REPO_ROOT)))
+        for entry in manifest["plugins"]:
+            if entry["id"] == plugin_id:
+                entry["bundled_path"] = f"assets/antigravity-plugins/{plugin_id}"
+            elif entry.get("bundled_path"):
+                entry.pop("bundled_path", None)
+        manifest_path = fixture_root / "templates" / "antigravity" / "baseline-manifest.json"
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        for rel in (
+            *(r["template_path"] for r in manifest["rules"]),
+            *(s["template_path"] for s in manifest["skills"] if s.get("source") == "bundled_template"),
+        ):
+            dst = fixture_root / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_text((REPO_ROOT / rel).read_text(encoding="utf-8"), encoding="utf-8")
+        return fixture_root, manifest
+
     def test_baseline_manifest_and_templates_are_valid(self) -> None:
         manifest = opl_antigravity.load_baseline_manifest(REPO_ROOT)
         self.assertEqual(manifest["schema"], "opl_flow_antigravity_baseline.v1")
         plugins_by_id = {p["id"]: p for p in manifest["plugins"]}
+        self.assertIn("agy-fast", plugins_by_id)
+        self.assertNotIn("bundled_path", plugins_by_id["agy-fast"])
+        self.assertTrue(plugins_by_id["agy-fast"].get("install_command"))
         self.assertIn("codex-supervisor", plugins_by_id)
         self.assertFalse(plugins_by_id["codex-supervisor"]["required"])
+        self.assertNotIn("bundled_path", plugins_by_id["codex-supervisor"])
+        self.assertTrue(plugins_by_id["codex-supervisor"].get("install_command"))
         self.assertIn("gemini-supervisor", plugins_by_id)
         self.assertFalse(plugins_by_id["gemini-supervisor"]["required"])
         self.assertTrue(plugins_by_id["gemini-supervisor"].get("requires_gemini_app"))
@@ -76,22 +128,8 @@ class OplAntigravityTests(unittest.TestCase):
         for skill in manifest["skills"]:
             if skill["source"] == "bundled_template":
                 self.assertTrue((REPO_ROOT / skill["template_path"]).is_file())
-        agy_bundled = REPO_ROOT / "assets" / "antigravity-plugins" / "agy-fast"
-        self.assertTrue((agy_bundled / "dist" / "benchmark.mjs").is_file())
-        self.assertTrue((agy_bundled / "dist" / "updater.mjs").is_file())
-        agy_ver = opl_antigravity._parse_semver(opl_antigravity._read_plugin_version(agy_bundled))
-        self.assertIsNotNone(agy_ver)
-        self.assertGreaterEqual(agy_ver, (0, 4, 1))
-        sup_bundled = REPO_ROOT / "assets" / "antigravity-plugins" / "codex-supervisor"
-        self.assertTrue((sup_bundled / "lib" / "session-management.mjs").is_file())
-        self.assertTrue((sup_bundled / "lib" / "toml.mjs").is_file())
-        self.assertTrue((sup_bundled / "lib" / "draft-selection.mjs").is_file())
-        self.assertTrue((sup_bundled / "assets" / "logo.png").is_file())
-        self.assertTrue((sup_bundled / "assets" / "mascot.png").is_file())
-        self.assertTrue((sup_bundled / "skills" / "codex-supervisor" / "scripts" / "watchdog-core.mjs").is_file())
-        sup_ver = opl_antigravity._parse_semver(opl_antigravity._read_plugin_version(sup_bundled))
-        self.assertIsNotNone(sup_ver)
-        self.assertGreaterEqual(sup_ver, (1, 5, 4))
+        self.assertFalse((REPO_ROOT / "assets" / "antigravity-plugins" / "agy-fast").exists())
+        self.assertFalse((REPO_ROOT / "assets" / "antigravity-plugins" / "codex-supervisor").exists())
         gem_bundled = REPO_ROOT / "assets" / "antigravity-plugins" / "gemini-supervisor"
         self.assertTrue((gem_bundled / "plugin.json").is_file())
         self.assertTrue((gem_bundled / "rules" / "AGENTS.md").is_file())
@@ -136,6 +174,20 @@ class OplAntigravityTests(unittest.TestCase):
         (impeccable_src / "SKILL.md").write_text("---\nname: impeccable\ndescription: ui\n---\n", encoding="utf-8")
 
         with patch.object(opl_antigravity, "_clone_plugin_repo", side_effect=AssertionError("unexpected network access")):
+            fresh = opl_antigravity.antigravity_apply(
+                gemini_home=self.gemini_home,
+                agents_home=self.agents_home,
+                root=REPO_ROOT,
+                run_plugin_doctor=False,
+            )
+        # Unbundled agy-fast is not cloned offline; doctor reports degraded + install_command.
+        self.assertEqual(fresh["doctor_readback"]["status"], "degraded")
+        manifest = opl_antigravity.load_baseline_manifest(REPO_ROOT)
+        agy_install_cmd = next(p["install_command"] for p in manifest["plugins"] if p["id"] == "agy-fast")
+        self.assertTrue(any(agy_install_cmd in rec for rec in fresh["doctor_readback"]["recommended_actions"]))
+
+        self._seed_agy_fast_plugin()
+        with patch.object(opl_antigravity, "_clone_plugin_repo", side_effect=AssertionError("unexpected network access")):
             first = opl_antigravity.antigravity_apply(
                 gemini_home=self.gemini_home,
                 agents_home=self.agents_home,
@@ -146,10 +198,7 @@ class OplAntigravityTests(unittest.TestCase):
         cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
         self.assertEqual(cfg["userSetting"], preferences["userSetting"])
         self.assertEqual(cfg["plugins"]["personal"], preferences["plugins"]["personal"])
-        for pid in ("agy-fast", "codex-supervisor"):
-            action = next(a for a in first["actions"] if a["target"] == f"plugin:{pid}")
-            self.assertEqual(action["detail"]["source"], "bundled_payload")
-            self.assertTrue(cfg["plugins"][pid]["enabled"])
+        self.assertTrue(cfg["plugins"]["agy-fast"]["enabled"])
         gemini_md = (self.gemini_home / "GEMINI.md").read_text(encoding="utf-8")
         self.assertIn("<!-- OPL_FLOW_AGY_BASELINE_START -->", gemini_md)
         self.assertIn("高频终端与批量编辑微基线", gemini_md)
@@ -268,7 +317,6 @@ class OplAntigravityTests(unittest.TestCase):
                 run_plugin_doctor=False,
             )
         cfg_after = json.loads(cfg_path.read_text(encoding="utf-8"))
-        self.assertEqual(cfg_after.pop("plugins"), {**cfg_before.pop("plugins"), "codex-supervisor": {"enabled": True}})
         self.assertEqual(cfg_after, cfg_before)
         sidecar_path = self.gemini_home / "config/sidecars/weekly-agy-env-audit/sidecar.json"
         self.assertTrue(sidecar_path.is_file())
@@ -442,18 +490,8 @@ class OplAntigravityTests(unittest.TestCase):
         dry_actions = {a["target"]: a["action"] for a in dry["actions"]}
         self.assertEqual(dry_actions["plugin:codex-supervisor"], "would_install")
 
-        sup_dir = self.gemini_home / "config" / "plugins" / "codex-supervisor"
-        ctl_path = sup_dir / "skills" / "codex-supervisor" / "scripts" / "codex-ctl.mjs"
-        ctl_path.parent.mkdir(parents=True, exist_ok=True)
-        ctl_path.write_text("// stub ctl\n", encoding="utf-8")
-        bundled_sup_ver = opl_antigravity._read_plugin_version(
-            REPO_ROOT / "assets" / "antigravity-plugins" / "codex-supervisor"
-        )
-        self.assertIsNotNone(bundled_sup_ver)
-        (sup_dir / "plugin.json").write_text(
-            json.dumps({"name": "codex-supervisor", "version": bundled_sup_ver}),
-            encoding="utf-8",
-        )
+        self._seed_codex_supervisor_plugin(version="1.5.4")
+        bundled_sup_ver = "1.5.4"
 
         applied = opl_antigravity.antigravity_apply(
             gemini_home=self.gemini_home,
@@ -469,7 +507,7 @@ class OplAntigravityTests(unittest.TestCase):
         self.assertTrue(opt_after["codex_supervisor_installed"])
         self.assertTrue(opt_after["codex_supervisor_enabled"])
         self.assertEqual(opt_after["codex_supervisor_version"], bundled_sup_ver)
-        self.assertEqual(opt_after["codex_supervisor_bundled_version"], bundled_sup_ver)
+        self.assertIsNone(opt_after["codex_supervisor_bundled_version"])
         self.assertFalse(opt_after["codex_supervisor_outdated"])
         self.assertTrue(opt_after["codex_supervisor_ctl_present"])
         self.assertIn("codex-supervisor", applied["doctor_readback"]["planes"]["runtime_surface"]["enabled_plugins"])
@@ -768,17 +806,24 @@ class OplAntigravityTests(unittest.TestCase):
         self.assertTrue(receipt["doctor_readback"]["planes"]["optional_enhancements"]["weekly_audit_sidecar_present"])
 
     def test_bundled_plugin_upgrade_preserves_local_overrides_and_never_downgrades(self) -> None:
+        fixture_root, _ = self._make_bundled_fixture_manifest(
+            "agy-fast",
+            "0.4.1",
+            {
+                "dist/benchmark.mjs": "// bench\n",
+                "dist/updater.mjs": "// updater\n",
+                "rules/AGENTS.md": "# agy-fast\n",
+            },
+        )
         opl_antigravity.antigravity_apply(
             gemini_home=self.gemini_home,
             agents_home=self.agents_home,
-            root=REPO_ROOT,
+            root=fixture_root,
             dry_run=False,
             run_plugin_doctor=False,
         )
         agy_dir = self.gemini_home / "config" / "plugins" / "agy-fast"
-        bundled_dir = REPO_ROOT / "assets" / "antigravity-plugins" / "agy-fast"
-        bundled_ver = opl_antigravity._read_plugin_version(bundled_dir)
-        self.assertIsNotNone(bundled_ver)
+        bundled_ver = "0.4.1"
 
         (agy_dir / "plugin.json").write_text(
             json.dumps({"name": "agy-fast", "version": "0.3.4"}, indent=2) + "\n",
@@ -796,7 +841,7 @@ class OplAntigravityTests(unittest.TestCase):
         doc = opl_antigravity.antigravity_doctor(
             gemini_home=self.gemini_home,
             agents_home=self.agents_home,
-            root=REPO_ROOT,
+            root=fixture_root,
             days=0,
             run_plugin_doctor=False,
         )
@@ -811,7 +856,7 @@ class OplAntigravityTests(unittest.TestCase):
         dry = opl_antigravity.antigravity_apply(
             gemini_home=self.gemini_home,
             agents_home=self.agents_home,
-            root=REPO_ROOT,
+            root=fixture_root,
             dry_run=True,
             run_plugin_doctor=False,
         )
@@ -824,7 +869,7 @@ class OplAntigravityTests(unittest.TestCase):
         upg = opl_antigravity.antigravity_apply(
             gemini_home=self.gemini_home,
             agents_home=self.agents_home,
-            root=REPO_ROOT,
+            root=fixture_root,
             dry_run=False,
             run_plugin_doctor=False,
         )
@@ -844,7 +889,7 @@ class OplAntigravityTests(unittest.TestCase):
         idem = opl_antigravity.antigravity_apply(
             gemini_home=self.gemini_home,
             agents_home=self.agents_home,
-            root=REPO_ROOT,
+            root=fixture_root,
             dry_run=False,
             run_plugin_doctor=False,
         )
@@ -859,7 +904,7 @@ class OplAntigravityTests(unittest.TestCase):
         newer = opl_antigravity.antigravity_apply(
             gemini_home=self.gemini_home,
             agents_home=self.agents_home,
-            root=REPO_ROOT,
+            root=fixture_root,
             dry_run=False,
             run_plugin_doctor=False,
         )
@@ -868,17 +913,25 @@ class OplAntigravityTests(unittest.TestCase):
         self.assertEqual(opl_antigravity._read_plugin_version(agy_dir), "9.9.9")
 
     def test_codex_supervisor_outdated_detection_and_upgrade_to_bundled_latest(self) -> None:
+        fixture_root, _ = self._make_bundled_fixture_manifest(
+            "codex-supervisor",
+            "1.5.4",
+            {
+                "lib/toml.mjs": "// toml\n",
+                "lib/draft-selection.mjs": "// draft\n",
+                "assets/mascot.png": "png",
+                "sidecars/codex_panel/index.html": "<html></html>\n",
+            },
+        )
         opl_antigravity.antigravity_apply(
             gemini_home=self.gemini_home,
             agents_home=self.agents_home,
-            root=REPO_ROOT,
+            root=fixture_root,
             dry_run=False,
             run_plugin_doctor=False,
         )
         sup_dir = self.gemini_home / "config" / "plugins" / "codex-supervisor"
-        bundled_dir = REPO_ROOT / "assets" / "antigravity-plugins" / "codex-supervisor"
-        bundled_ver = opl_antigravity._read_plugin_version(bundled_dir)
-        self.assertIsNotNone(bundled_ver)
+        bundled_ver = "1.5.4"
 
         (sup_dir / "plugin.json").write_text(
             json.dumps({"name": "codex-supervisor", "version": "1.5.2"}, indent=2) + "\n",
@@ -892,7 +945,7 @@ class OplAntigravityTests(unittest.TestCase):
         doc = opl_antigravity.antigravity_doctor(
             gemini_home=self.gemini_home,
             agents_home=self.agents_home,
-            root=REPO_ROOT,
+            root=fixture_root,
             days=0,
             run_plugin_doctor=False,
         )
@@ -906,7 +959,7 @@ class OplAntigravityTests(unittest.TestCase):
         upg = opl_antigravity.antigravity_apply(
             gemini_home=self.gemini_home,
             agents_home=self.agents_home,
-            root=REPO_ROOT,
+            root=fixture_root,
             dry_run=False,
             run_plugin_doctor=False,
         )
@@ -956,6 +1009,7 @@ class OplAntigravityTests(unittest.TestCase):
         self.assertEqual(opt["codex_supervisor_mode"], "explicit_or_fallback")
 
     def test_adaptive_routing_falls_back_to_proactive_codex_when_gemini_app_absent(self) -> None:
+        self._seed_codex_supervisor_plugin(version="1.5.4")
         with patch.object(opl_antigravity, "_is_gemini_app_installed", return_value=False):
             applied = opl_antigravity.antigravity_apply(
                 gemini_home=self.gemini_home,
