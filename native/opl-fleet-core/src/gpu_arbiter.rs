@@ -15,7 +15,7 @@ use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::FromRawFd;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, RwLock};
 use std::thread;
@@ -3448,19 +3448,23 @@ fn invoke_start_hook(
                 return Err("missing_systemd_unit_or_ssh_target".to_string());
             }
             let remote_cmd = build_systemd_start_cmd(unit, model_opt)?;
-            let cp = Command::new("ssh")
-                .args([
+            let status = run_ssh_with_timeout(
+                &[
                     "-o",
                     "BatchMode=yes",
                     "-o",
                     "ConnectTimeout=4",
+                    "-o",
+                    "ServerAliveInterval=3",
+                    "-o",
+                    "ServerAliveCountMax=2",
                     &spec.ssh_target,
                     &remote_cmd,
-                ])
-                .output()
-                .map_err(|e| format!("ssh_spawn_failed:{e}"))?;
-            if !cp.status.success() {
-                return Err(format!("systemd_start_failed:{}", cp.status.code().unwrap_or(-1)));
+                ],
+                Duration::from_secs(20),
+            )?;
+            if !status.success() {
+                return Err(format!("systemd_start_failed:{}", status.code().unwrap_or(-1)));
             }
         }
         _ => return Ok(false),
@@ -3483,6 +3487,7 @@ fn invoke_start_hook(
         return Ok(true);
     }
     let deadline = Instant::now() + Duration::from_secs(ready_timeout_sec);
+    let mut poll_backoff_ms: u64 = 40;
     loop {
         if let Ok((code, _, _, _)) = http_call_with_cutoff(&h, p, "GET", &hpath, None, 400, 600, None) {
             if (200..300).contains(&code) {
@@ -3496,12 +3501,85 @@ fn invoke_start_hook(
                 }
             }
         }
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        if now >= deadline {
             let _ = invoke_unload_hook(home, spec, svc_spec);
             return Err("start_hook_health_timeout".to_string());
         }
-        thread::sleep(Duration::from_millis(120));
+        let rem = deadline.saturating_duration_since(now);
+        let jitter = bounded_jitter_ms((poll_backoff_ms / 4).max(5).min(30));
+        thread::sleep(Duration::from_millis(poll_backoff_ms + jitter).min(rem));
+        poll_backoff_ms = (poll_backoff_ms * 2).min(500);
     }
+}
+
+fn bounded_jitter_ms(max_jitter_ms: u64) -> u64 {
+    if max_jitter_ms == 0 {
+        return 0;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let mut x = nanos ^ ((std::process::id() as u64) << 16);
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    x % (max_jitter_ms + 1)
+}
+
+fn run_ssh_with_timeout(args: &[&str], timeout: Duration) -> Result<std::process::ExitStatus, String> {
+    let mut child = Command::new("ssh")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("ssh_spawn_failed:{e}"))?;
+    let stdout_drain = child.stdout.take().map(|mut s| {
+        thread::spawn(move || {
+            let mut sink = [0u8; 4096];
+            while s.read(&mut sink).unwrap_or(0) > 0 {}
+        })
+    });
+    let stderr_drain = child.stderr.take().map(|mut s| {
+        thread::spawn(move || {
+            let mut sink = [0u8; 4096];
+            while s.read(&mut sink).unwrap_or(0) > 0 {}
+        })
+    });
+    let deadline = Instant::now() + timeout;
+    let mut backoff_ms: u64 = 10;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Ok(st),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err("ssh_timeout".to_string());
+                }
+                let rem = deadline.saturating_duration_since(now);
+                thread::sleep(Duration::from_millis(backoff_ms).min(rem));
+                backoff_ms = (backoff_ms * 2).min(100);
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(format!("ssh_wait_failed:{e}"));
+            }
+        }
+    };
+    if let Some(h) = stdout_drain {
+        let _ = h.join();
+    }
+    if let Some(h) = stderr_drain {
+        let _ = h.join();
+    }
+    status
 }
 
 fn invoke_unload_hook(home: &Path, spec: &CudaNodeSpec, svc_spec: &Value) -> Result<bool, String> {
@@ -3559,21 +3637,26 @@ fn invoke_unload_hook(home: &Path, spec: &CudaNodeSpec, svc_spec: &Value) -> Res
             if unit.is_empty() || spec.ssh_target.is_empty() {
                 return Err("missing_systemd_unit_or_ssh_target".to_string());
             }
-            let cp = Command::new("ssh")
-                .args([
+            let remote_stop = format!("systemctl --user stop {unit}");
+            let status = run_ssh_with_timeout(
+                &[
                     "-o",
                     "BatchMode=yes",
                     "-o",
                     "ConnectTimeout=4",
+                    "-o",
+                    "ServerAliveInterval=3",
+                    "-o",
+                    "ServerAliveCountMax=2",
                     &spec.ssh_target,
-                    &format!("systemctl --user stop {unit}"),
-                ])
-                .output()
-                .map_err(|e| format!("ssh_spawn_failed:{e}"))?;
-            if cp.status.success() {
+                    &remote_stop,
+                ],
+                Duration::from_secs(15),
+            )?;
+            if status.success() {
                 Ok(true)
             } else {
-                Err(format!("systemd_stop_failed:{}", cp.status.code().unwrap_or(-1)))
+                Err(format!("systemd_stop_failed:{}", status.code().unwrap_or(-1)))
             }
         }
         _ => Ok(false),
@@ -6406,8 +6489,10 @@ pub(crate) fn acquire_for_gateway_v3(
                 }
                 evicted_services = ev;
                 if !evicted_services.is_empty() {
+                    let backoff_steps = [60u64, 140, 260, 400];
                     for wait_step in 0..4 {
-                        thread::sleep(Duration::from_millis(if wait_step == 0 { 120 } else { 350 }));
+                        let base_ms = backoff_steps[wait_step];
+                        thread::sleep(Duration::from_millis(base_ms + bounded_jitter_ms(25)));
                         let nl = active_leases_by_node(&gw.ctx, now_utc_micros())
                             .ok()
                             .and_then(|m| m.get(&spec.node_id).and_then(|v| v.as_array()).cloned())
@@ -6598,7 +6683,7 @@ pub(crate) fn acquire_for_gateway_v3(
                     ticket_ttl,
                 );
             }
-            let sleep_ms = (150 + (attempt as u64 * 50)).min(450);
+            let sleep_ms = (150 + (attempt as u64 * 50)).min(450) + bounded_jitter_ms(40);
             thread::sleep(Duration::from_millis(sleep_ms));
             continue;
         }
@@ -8633,12 +8718,10 @@ fn acquire_capability_or_gpu_v3(
                     }
                     evicted_services = ev;
                     if !evicted_services.is_empty() {
+                        let backoff_steps = [60u64, 140, 260, 400];
                         for wait_step in 0..4 {
-                            if wait_step > 0 {
-                                thread::sleep(Duration::from_millis(350));
-                            } else {
-                                thread::sleep(Duration::from_millis(120));
-                            }
+                            let base_ms = backoff_steps[wait_step];
+                            thread::sleep(Duration::from_millis(base_ms + bounded_jitter_ms(25)));
                             let now_us = now_utc_micros();
                             let nl = active_leases_by_node(ctx, now_us)
                                 .ok()
@@ -8924,7 +9007,7 @@ fn acquire_capability_or_gpu_v3(
                     ticket_ttl,
                 );
             }
-            let sleep_ms = (250 + (attempt as u64 * 75)).min(600);
+            let sleep_ms = (250 + (attempt as u64 * 75)).min(600) + bounded_jitter_ms(50);
             thread::sleep(Duration::from_millis(sleep_ms));
             continue;
         }

@@ -23,6 +23,7 @@ import re
 import shutil
 import socket
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -198,46 +199,91 @@ def _native_core_bin() -> Path | None:
     return None
 
 
+_HTTP_LOCAL = threading.local()
+
+
+def _get_workload_http_pool() -> dict[tuple[str, str, int], Any]:
+    pool = getattr(_HTTP_LOCAL, "conns", None)
+    if pool is None:
+        pool = {}
+        _HTTP_LOCAL.conns = pool
+    return pool
+
+
 def _curl_json(url: str, *, method: str = "GET", payload: dict[str, Any] | None = None, bearer: str = "", timeout_sec: int = 5) -> tuple[int, dict[str, Any]]:
-    curl_bin = shutil.which("curl") or "/usr/bin/curl"
-    if Path(curl_bin).is_file():
-        cmd = [curl_bin, "-sS", "--noproxy", "*", "-m", str(timeout_sec), "-w", "\n%{http_code}", "-X", method]
-        if bearer:
-            cmd.extend(["-H", f"Authorization: Bearer {bearer}"])
-        if payload is not None:
-            cmd.extend(["-H", "Content-Type: application/json", "-d", json.dumps(payload, ensure_ascii=False)])
-        cmd.append(url)
-        cp = subprocess.run(cmd, text=True, capture_output=True, timeout=timeout_sec + 3, check=False)
-        lines = cp.stdout.rstrip().splitlines()
-        if cp.returncode == 0 and lines:
-            code_str = lines[-1].strip()
-            http_code = int(code_str) if code_str.isdigit() else 0
-            raw_body = "\n".join(lines[:-1]).strip()
-            if not raw_body:
-                return http_code, {}
-            try:
-                parsed = json.loads(raw_body)
-                return http_code, parsed if isinstance(parsed, dict) else {"data": parsed}
-            except json.JSONDecodeError:
-                return http_code, {"raw": raw_body}
+    import http.client
+    from urllib import parse as urlparse
 
-    from urllib import error as urlerror, request as urlrequest
-
+    parsed = urlparse.urlsplit(url)
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"} or not parsed.hostname:
+        return 0, {}
+    host = parsed.hostname
+    port = parsed.port or (443 if scheme == "https" else 80)
+    target = parsed.path or "/"
+    if parsed.query:
+        target = f"{target}?{parsed.query}"
     body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
-    headers = {"Accept": "application/json"}
+    headers = {"Accept": "application/json", "Connection": "keep-alive"}
     if bearer:
         headers["Authorization"] = f"Bearer {bearer}"
     if body_bytes is not None:
         headers["Content-Type"] = "application/json"
-    req = urlrequest.Request(url, data=body_bytes, method=method, headers=headers)
-    try:
-        with urlrequest.urlopen(req, timeout=max(1.0, float(timeout_sec))) as resp:
-            raw = resp.read().decode("utf-8", errors="replace").strip()
-            return int(resp.status), (json.loads(raw) if raw else {})
-    except urlerror.HTTPError as exc:
-        return int(exc.code), {}
-    except (OSError, ValueError):
-        return 0, {}
+
+    timeout = max(1.0, float(timeout_sec))
+    key = (scheme, host, port)
+    pool = _get_workload_http_pool()
+    for attempt in range(2):
+        reused = key in pool
+        conn = pool.get(key)
+        if conn is None:
+            cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+            conn = cls(host, port, timeout=timeout)
+            pool[key] = conn
+        else:
+            conn.timeout = timeout
+            if conn.sock is not None:
+                try:
+                    conn.sock.settimeout(timeout)
+                except OSError:
+                    pool.pop(key, None)
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+                    cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+                    conn = cls(host, port, timeout=timeout)
+                    pool[key] = conn
+                    reused = False
+        try:
+            conn.request(method.upper(), target, body=body_bytes, headers=headers)
+            resp = conn.getresponse()
+            raw_body = resp.read().decode("utf-8", errors="replace").strip()
+            http_code = int(resp.status)
+            conn_hdr = (resp.getheader("Connection") or "").lower()
+            if (resp.version == 10 and "keep-alive" not in conn_hdr) or "close" in conn_hdr:
+                pool.pop(key, None)
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+            if not raw_body:
+                return http_code, {}
+            try:
+                parsed_json = json.loads(raw_body)
+                return http_code, parsed_json if isinstance(parsed_json, dict) else {"data": parsed_json}
+            except json.JSONDecodeError:
+                return http_code, {"raw": raw_body}
+        except (http.client.HTTPException, OSError, TimeoutError):
+            pool.pop(key, None)
+            try:
+                conn.close()
+            except OSError:
+                pass
+            if reused and attempt == 0:
+                continue
+            return 0, {}
+    return 0, {}
 
 
 def _send_wol_packet(mac: str, broadcast: str = "255.255.255.255", port: int = 9) -> dict[str, Any]:

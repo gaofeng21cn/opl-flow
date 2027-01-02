@@ -207,14 +207,33 @@ impl Drop for ThreadPoolPermit {
     }
 }
 
+const MAX_KEEPALIVE_REQUESTS: usize = 128;
+const KEEPALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+
 struct HttpRequest {
     method: String,
     target: String,
     path: String,
     query: String,
+    version: String,
     headers: HashMap<String, String>,
     raw_headers: Vec<(String, String)>,
     body: Vec<u8>,
+}
+
+fn should_keep_alive(req: &HttpRequest) -> bool {
+    let conn = req
+        .headers
+        .get("connection")
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if conn.contains("close") {
+        return false;
+    }
+    if req.version == "HTTP/1.0" {
+        return conn.contains("keep-alive");
+    }
+    true
 }
 
 fn read_chunked_body<R: BufRead>(reader: &mut R, limit: usize) -> Result<Vec<u8>, String> {
@@ -253,12 +272,23 @@ fn read_chunked_body<R: BufRead>(reader: &mut R, limit: usize) -> Result<Vec<u8>
     Ok(out)
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
-    let mut reader = BufReader::new(stream.try_clone().map_err(|e| format!("clone_failed:{e}"))?);
+fn read_http_request_from_reader(
+    reader: &mut BufReader<TcpStream>,
+    stream: &mut TcpStream,
+) -> Result<HttpRequest, String> {
     let mut req_line = String::new();
-    let n = reader
-        .read_line(&mut req_line)
-        .map_err(|e| format!("req_line_read_failed:{e}"))?;
+    let n = match reader.read_line(&mut req_line) {
+        Ok(n) => n,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) =>
+        {
+            return Err("empty_connection".to_string());
+        }
+        Err(e) => return Err(format!("req_line_read_failed:{e}")),
+    };
     if n == 0 {
         return Err("empty_connection".to_string());
     }
@@ -268,6 +298,10 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
     }
     let method = parts[0].to_ascii_uppercase();
     let target = parts[1].to_string();
+    let version = parts
+        .get(2)
+        .map(|s| s.to_ascii_uppercase())
+        .unwrap_or_else(|| "HTTP/1.1".to_string());
     let (path, query) = match target.split_once('?') {
         Some((p, q)) => (p.to_string(), q.to_string()),
         None => (target.clone(), String::new()),
@@ -314,7 +348,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
         .map(|v| v.to_ascii_lowercase().contains("chunked"))
         .unwrap_or(false);
     let body = if is_chunked {
-        read_chunked_body(&mut reader, MAX_REQ_BODY_BYTES)?
+        read_chunked_body(reader, MAX_REQ_BODY_BYTES)?
     } else if let Some(cl_raw) = headers.get("content-length") {
         let cl = cl_raw
             .parse::<usize>()
@@ -338,10 +372,17 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
         target,
         path,
         query,
+        version,
         headers,
         raw_headers,
         body,
     })
+}
+
+#[cfg(test)]
+fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
+    let mut reader = BufReader::new(stream.try_clone().map_err(|e| format!("clone_failed:{e}"))?);
+    read_http_request_from_reader(&mut reader, stream)
 }
 
 fn reason_phrase(status: u16) -> &'static str {
@@ -363,19 +404,22 @@ fn reason_phrase(status: u16) -> &'static str {
     }
 }
 
-fn write_http_response(
+fn write_http_response_conn(
     stream: &mut TcpStream,
     status: u16,
     content_type: &str,
     extra_headers: &[(&str, &str)],
     body: &[u8],
+    keep_alive: bool,
 ) {
+    let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
     let mut head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: {}\r\n",
         status,
         reason_phrase(status),
         content_type,
-        body.len()
+        body.len(),
+        conn_hdr,
     );
     for (k, v) in extra_headers {
         let clean_v = v.replace(&['\r', '\n'][..], " ");
@@ -389,9 +433,13 @@ fn write_http_response(
     let _ = stream.flush();
 }
 
-fn write_json_response(stream: &mut TcpStream, status: u16, payload: &Value) {
+fn write_json_response_conn(stream: &mut TcpStream, status: u16, payload: &Value, keep_alive: bool) {
     let raw = serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec());
-    write_http_response(stream, status, "application/json", &[], &raw);
+    write_http_response_conn(stream, status, "application/json", &[], &raw, keep_alive);
+}
+
+fn write_json_response(stream: &mut TcpStream, status: u16, payload: &Value) {
+    write_json_response_conn(stream, status, payload, false);
 }
 
 fn parse_bool_header(headers: &HashMap<String, String>, name: &str, default_val: bool) -> bool {
@@ -848,36 +896,39 @@ fn authorize_proxy_request(
     }
 }
 
-fn handle_batch_route(stream: &mut TcpStream, gw: &GatewayState, req: &HttpRequest) {
+fn handle_batch_route(stream: &mut TcpStream, gw: &GatewayState, req: &HttpRequest, keep_alive: bool) {
     let body_json: Value = match serde_json::from_slice(&req.body) {
         Ok(v) => v,
         Err(e) => {
-            write_json_response(
+            write_json_response_conn(
                 stream,
                 400,
                 &json!({"ok": false, "error_code": "invalid_json", "message": format!("invalid_json:{e}")}),
+                keep_alive,
             );
             return;
         }
     };
     let Some(items) = body_json.get("requests").and_then(|v| v.as_array()) else {
-        write_json_response(
+        write_json_response_conn(
             stream,
             400,
             &json!({"ok": false, "error_code": "empty_batch_requests", "message": "requests must be a non-empty array"}),
+            keep_alive,
         );
         return;
     };
     if items.is_empty() {
-        write_json_response(
+        write_json_response_conn(
             stream,
             400,
             &json!({"ok": false, "error_code": "empty_batch_requests", "message": "requests must contain 1..=64 items"}),
+            keep_alive,
         );
         return;
     }
     if items.len() > MAX_BATCH_ROUTE_REQUESTS {
-        write_json_response(
+        write_json_response_conn(
             stream,
             400,
             &json!({
@@ -886,6 +937,7 @@ fn handle_batch_route(stream: &mut TcpStream, gw: &GatewayState, req: &HttpReque
                 "max_requests": MAX_BATCH_ROUTE_REQUESTS,
                 "message": format!("requests must not exceed {MAX_BATCH_ROUTE_REQUESTS} items"),
             }),
+            keep_alive,
         );
         return;
     }
@@ -975,7 +1027,7 @@ fn handle_batch_route(stream: &mut TcpStream, gw: &GatewayState, req: &HttpReque
     }
 
     let elapsed_us = started.elapsed().as_micros() as u64;
-    write_json_response(
+    write_json_response_conn(
         stream,
         200,
         &json!({
@@ -989,6 +1041,7 @@ fn handle_batch_route(stream: &mut TcpStream, gw: &GatewayState, req: &HttpReque
                 "elapsed_us": elapsed_us,
             },
         }),
+        keep_alive,
     );
 }
 
@@ -1281,384 +1334,445 @@ fn handle_connection(
     active_requests: &AtomicUsize,
     is_bridge_listener: bool,
 ) {
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(stream_io_timeout_ms())));
     let peer_is_loopback = stream
         .peer_addr()
         .map(|a| a.ip().is_loopback())
         .unwrap_or(false);
-
-    let req = match read_http_request(&mut stream) {
-        Ok(r) => r,
-        Err(e) if e == "empty_connection" => return,
-        Err(e) => {
-            write_json_response(&mut stream, 400, &json!({"ok": false, "error": e}));
-            return;
-        }
+    let reader_stream = match stream.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
     };
+    let mut reader = BufReader::new(reader_stream);
 
-    if is_bridge_listener {
-        let is_allowed_bridge_route = req.path.starts_with("/v1/cap/")
-            || (req.method == "POST"
-                && matches!(
-                    req.path.as_str(),
-                    "/v1/chat/completions"
-                        | "/chat/completions"
-                        | "/v1/tts/synthesize-shard"
-                        | "/synthesize-shard"
-                ));
-        if !is_allowed_bridge_route {
-            write_json_response(
-                &mut stream,
-                403,
-                &json!({
-                    "ok": false,
-                    "error_code": "forbidden_on_bridge",
-                    "message": "route is disabled on the container bridge listener",
-                }),
-            );
-            return;
+    for req_idx in 0..MAX_KEEPALIVE_REQUESTS {
+        if req_idx > 0 {
+            let _ = stream.set_read_timeout(Some(KEEPALIVE_IDLE_TIMEOUT));
         }
-    }
-
-    if req.method == "GET" && req.path == "/healthz" {
-        let (probe_cycle, shared_cnt, pin_cnt) = gw.active_stats();
-        write_json_response(
-            &mut stream,
-            200,
-            &json!({
-                "ok": true,
-                "engine": "opl-fleet-gateway",
-                "version": GATEWAY_VERSION,
-                "listen": listen_addr,
-                "probe_cycle": probe_cycle,
-                "active_requests": active_requests.load(Ordering::Relaxed),
-                "active_shared_tts_leases": shared_cnt,
-                "active_local_pins": pin_cnt,
-                "active_cap_tokens": gw.cap_tokens.active_count(),
-            }),
-        );
-        return;
-    }
-
-    if req.method == "POST" && (req.path == "/v1/tokens/issue" || req.path == "/v1/tokens/revoke") {
-        if let Err((st, err_body)) =
-            cap_tokens::check_admin_surface(peer_is_loopback, is_bridge_listener, &req.headers, &gw.ctx.home)
-        {
-            write_json_response(&mut stream, st, &err_body);
-            return;
-        }
-        let body_json: Value = match serde_json::from_slice(&req.body) {
-            Ok(v) => v,
+        let req = match read_http_request_from_reader(&mut reader, &mut stream) {
+            Ok(r) => r,
+            Err(e) if e == "empty_connection" => return,
             Err(e) => {
-                write_json_response(
-                    &mut stream,
-                    400,
-                    &json!({"ok": false, "error_code": "invalid_json", "message": format!("invalid_json:{e}")}),
-                );
+                write_json_response_conn(&mut stream, 400, &json!({"ok": false, "error": e}), false);
                 return;
             }
         };
-        if req.path == "/v1/tokens/issue" {
-            let issue_req = match cap_tokens::parse_issue_request(&body_json) {
-                Ok(r) => r,
-                Err((st, err_body)) => {
-                    write_json_response(&mut stream, st, &err_body);
+        let keep_alive = (req_idx + 1 < MAX_KEEPALIVE_REQUESTS) && should_keep_alive(&req);
+
+        if is_bridge_listener {
+            let is_allowed_bridge_route = req.path.starts_with("/v1/cap/")
+                || (req.method == "POST"
+                    && matches!(
+                        req.path.as_str(),
+                        "/v1/chat/completions"
+                            | "/chat/completions"
+                            | "/v1/tts/synthesize-shard"
+                            | "/synthesize-shard"
+                    ));
+            if !is_allowed_bridge_route {
+                write_json_response_conn(
+                    &mut stream,
+                    403,
+                    &json!({
+                        "ok": false,
+                        "error_code": "forbidden_on_bridge",
+                        "message": "route is disabled on the container bridge listener",
+                    }),
+                    keep_alive,
+                );
+                if !keep_alive {
                     return;
+                }
+                continue;
+            }
+        }
+
+        if req.method == "GET" && req.path == "/healthz" {
+            let (probe_cycle, shared_cnt, pin_cnt) = gw.active_stats();
+            write_json_response_conn(
+                &mut stream,
+                200,
+                &json!({
+                    "ok": true,
+                    "engine": "opl-fleet-gateway",
+                    "version": GATEWAY_VERSION,
+                    "listen": listen_addr,
+                    "probe_cycle": probe_cycle,
+                    "active_requests": active_requests.load(Ordering::Relaxed),
+                    "active_shared_tts_leases": shared_cnt,
+                    "active_local_pins": pin_cnt,
+                    "active_cap_tokens": gw.cap_tokens.active_count(),
+                }),
+                keep_alive,
+            );
+            if !keep_alive {
+                return;
+            }
+            continue;
+        }
+
+        if req.method == "POST" && (req.path == "/v1/tokens/issue" || req.path == "/v1/tokens/revoke") {
+            if let Err((st, err_body)) =
+                cap_tokens::check_admin_surface(peer_is_loopback, is_bridge_listener, &req.headers, &gw.ctx.home)
+            {
+                write_json_response_conn(&mut stream, st, &err_body, keep_alive);
+                if !keep_alive {
+                    return;
+                }
+                continue;
+            }
+            let body_json: Value = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(e) => {
+                    write_json_response_conn(
+                        &mut stream,
+                        400,
+                        &json!({"ok": false, "error_code": "invalid_json", "message": format!("invalid_json:{e}")}),
+                        keep_alive,
+                    );
+                    if !keep_alive {
+                        return;
+                    }
+                    continue;
                 }
             };
-            match gw.cap_tokens.issue(issue_req) {
-                Ok(issued) => write_json_response(&mut stream, 201, &issued.to_json()),
-                Err((st, err_body)) => write_json_response(&mut stream, st, &err_body),
-            }
-        } else {
-            match gw.cap_tokens.revoke(&body_json) {
-                Ok(resp) => write_json_response(&mut stream, 200, &resp),
-                Err((st, err_body)) => write_json_response(&mut stream, st, &err_body),
-            }
-        }
-        return;
-    }
-
-    if req.method == "POST" && req.path == "/v1/batch/route" {
-        handle_batch_route(&mut stream, gw, &req);
-        return;
-    }
-
-    if req.method == "GET" && req.path == "/v1/status" {
-        match gpu_arbiter::build_gateway_status_from_state(gw) {
-            Ok(doc) => write_json_response(&mut stream, 200, &doc),
-            Err(DispatchOutcome::FleetErr(msg)) => {
-                write_json_response(&mut stream, 500, &json!({"ok": false, "error": msg}));
-            }
-            Err(DispatchOutcome::Fallback) => {
-                write_json_response(&mut stream, 503, &json!({"ok": false, "error": "status_unavailable"}));
-            }
-        }
-        return;
-    }
-
-    if req.method == "POST" && req.path == "/v1/route" {
-        let body_json: Value = match serde_json::from_slice(&req.body) {
-            Ok(v) => v,
-            Err(e) => {
-                write_json_response(
-                    &mut stream,
-                    400,
-                    &json!({"ok": false, "error": format!("invalid_json:{e}")}),
-                );
-                return;
-            }
-        };
-        match gpu_arbiter::route_capability_from_state(gw, &body_json) {
-            Ok((st, doc)) => write_json_response(&mut stream, st, &doc),
-            Err(DispatchOutcome::FleetErr(msg)) => {
-                write_json_response(&mut stream, 400, &json!({"ok": false, "error": msg}));
-            }
-            Err(DispatchOutcome::Fallback) => {
-                write_json_response(&mut stream, 503, &json!({"ok": false, "error": "route_unavailable"}));
-            }
-        }
-        return;
-    }
-
-    if req.method == "POST"
-        && matches!(
-            req.path.as_str(),
-            "/v1/leases/acquire" | "/v1/leases/heartbeat" | "/v1/leases/release"
-        )
-    {
-        let body_json: Value = match serde_json::from_slice(&req.body) {
-            Ok(v) => v,
-            Err(e) => {
-                write_json_response(
-                    &mut stream,
-                    400,
-                    &json!({"ok": false, "error_code": "invalid_json", "message": format!("invalid_json:{e}")}),
-                );
-                return;
-            }
-        };
-        let res = match req.path.as_str() {
-            "/v1/leases/acquire" => gpu_arbiter::gateway_acquire_lease(gw, &body_json),
-            "/v1/leases/heartbeat" => gpu_arbiter::gateway_heartbeat_lease(gw, &body_json),
-            _ => gpu_arbiter::gateway_release_lease(gw, &body_json),
-        };
-        match res {
-            Ok((st, doc)) => write_json_response(&mut stream, st, &doc),
-            Err(DispatchOutcome::FleetErr(msg)) => {
-                write_json_response(&mut stream, 400, &json!({"ok": false, "error_code": "invalid_request", "message": msg}));
-            }
-            Err(DispatchOutcome::Fallback) => {
-                write_json_response(&mut stream, 503, &json!({"ok": false, "error_code": "lease_unavailable"}));
-            }
-        }
-        return;
-    }
-
-    if req.method == "POST"
-        && matches!(
-            req.path.as_str(),
-            "/v1/tts/synthesize-shard" | "/synthesize-shard"
-        )
-    {
-        let (capability, backend, track, cohort, priority, allow_mps_fallback, wait_sec) =
-            infer_tts_routing_intent(&req.headers, &req.body);
-        let Ok(cap_tok_id_opt) =
-            authorize_proxy_request(&mut stream, gw, &req, &capability, is_bridge_listener)
-        else {
-            return;
-        };
-        let cap_token_used = cap_tok_id_opt.is_some();
-        let fwd_path = if req.query.is_empty() {
-            "/synthesize-shard".to_string()
-        } else {
-            format!("/synthesize-shard?{}", req.query)
-        };
-        let req_node = req
-            .headers
-            .get("x-opl-node")
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("auto");
-        let ttl_seconds: i64 = 360;
-        let acq_res = gpu_arbiter::acquire_for_gateway_v3(
-            gw,
-            &capability,
-            req_node,
-            "wait",
-            wait_sec,
-            priority,
-            ttl_seconds,
-            None,
-            None,
-            true,
-            false,
-            false,
-            None,
-            None,
-            backend.as_deref(),
-            &track,
-            cohort.as_deref(),
-        );
-
-        let mut _hb_guard: Option<GatewayHeartbeatGuard> = None;
-        let (endpoint, routed_node_label, lease_id_out) = match acq_res {
-            Ok(payload) if payload.code == 0 => {
-                let ep = payload
-                    .body
-                    .get("endpoint")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let label = payload
-                    .body
-                    .get("logical_node_id")
-                    .or_else(|| payload.body.get("node_id"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("unknown")
-                    .to_string();
-                _hb_guard = GatewayHeartbeatGuard::from_acquire_body(
-                    Arc::clone(gw),
-                    &payload.body,
-                    ttl_seconds,
-                );
-                let lid = _hb_guard.as_ref().and_then(|g| g.lease_id());
-                (ep, label, lid)
-            }
-            Ok(payload) => {
-                if allow_mps_fallback {
-                    (
-                        gpu_arbiter::resolve_local_mps_tts_url(),
-                        "local-mps".to_string(),
-                        None,
-                    )
-                } else {
-                    let st = payload.body.get("code").and_then(|v| v.as_u64()).unwrap_or(503) as u16;
-                    write_json_response(&mut stream, st.max(400), &payload.body);
-                    return;
+            if req.path == "/v1/tokens/issue" {
+                let issue_req = match cap_tokens::parse_issue_request(&body_json) {
+                    Ok(r) => r,
+                    Err((st, err_body)) => {
+                        write_json_response_conn(&mut stream, st, &err_body, keep_alive);
+                        if !keep_alive {
+                            return;
+                        }
+                        continue;
+                    }
+                };
+                match gw.cap_tokens.issue(issue_req) {
+                    Ok(issued) => write_json_response_conn(&mut stream, 201, &issued.to_json(), keep_alive),
+                    Err((st, err_body)) => write_json_response_conn(&mut stream, st, &err_body, keep_alive),
+                }
+            } else {
+                match gw.cap_tokens.revoke(&body_json) {
+                    Ok(resp) => write_json_response_conn(&mut stream, 200, &resp, keep_alive),
+                    Err((st, err_body)) => write_json_response_conn(&mut stream, st, &err_body, keep_alive),
                 }
             }
-            Err(DispatchOutcome::FleetErr(msg)) => {
-                if allow_mps_fallback {
-                    (
-                        gpu_arbiter::resolve_local_mps_tts_url(),
-                        "local-mps".to_string(),
-                        None,
-                    )
-                } else {
-                    write_json_response(&mut stream, 503, &json!({"ok": false, "error": msg}));
-                    return;
+            if !keep_alive {
+                return;
+            }
+            continue;
+        }
+
+        if req.method == "POST" && req.path == "/v1/batch/route" {
+            handle_batch_route(&mut stream, gw, &req, keep_alive);
+            if !keep_alive {
+                return;
+            }
+            continue;
+        }
+
+        if req.method == "GET" && req.path == "/v1/status" {
+            match gpu_arbiter::build_gateway_status_from_state(gw) {
+                Ok(doc) => write_json_response_conn(&mut stream, 200, &doc, keep_alive),
+                Err(DispatchOutcome::FleetErr(msg)) => {
+                    write_json_response_conn(&mut stream, 500, &json!({"ok": false, "error": msg}), keep_alive);
+                }
+                Err(DispatchOutcome::Fallback) => {
+                    write_json_response_conn(&mut stream, 503, &json!({"ok": false, "error": "status_unavailable"}), keep_alive);
                 }
             }
-            Err(DispatchOutcome::Fallback) => {
-                if allow_mps_fallback {
-                    (
-                        gpu_arbiter::resolve_local_mps_tts_url(),
-                        "local-mps".to_string(),
-                        None,
-                    )
-                } else {
-                    write_json_response(
+            if !keep_alive {
+                return;
+            }
+            continue;
+        }
+
+        if req.method == "POST" && req.path == "/v1/route" {
+            let body_json: Value = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(e) => {
+                    write_json_response_conn(
                         &mut stream,
-                        503,
-                        &json!({"ok": false, "error": "no_tts_capacity"}),
+                        400,
+                        &json!({"ok": false, "error": format!("invalid_json:{e}")}),
+                        keep_alive,
                     );
-                    return;
+                    if !keep_alive {
+                        return;
+                    }
+                    continue;
+                }
+            };
+            match gpu_arbiter::route_capability_from_state(gw, &body_json) {
+                Ok((st, doc)) => write_json_response_conn(&mut stream, st, &doc, keep_alive),
+                Err(DispatchOutcome::FleetErr(msg)) => {
+                    write_json_response_conn(&mut stream, 400, &json!({"ok": false, "error": msg}), keep_alive);
+                }
+                Err(DispatchOutcome::Fallback) => {
+                    write_json_response_conn(&mut stream, 503, &json!({"ok": false, "error": "route_unavailable"}), keep_alive);
                 }
             }
-        };
-
-        let caller_auth = if cap_token_used {
-            None
-        } else {
-            extract_caller_bearer(&req.headers)
-        };
-        let bearer = caller_auth.or_else(|| {
-            gpu_arbiter::resolve_service_bearer_token(&gw.ctx.home, &gw.ctx.fleet_root, "tts", &capability)
-        });
-        if let Err(e) = proxy_streaming_request(
-            &mut stream,
-            &endpoint,
-            "POST",
-            &fwd_path,
-            &req.raw_headers,
-            &req.body,
-            bearer.as_deref(),
-            cap_token_used,
-            &routed_node_label,
-            &capability,
-            lease_id_out.as_deref(),
-        ) {
-            write_json_response(
-                &mut stream,
-                502,
-                &json!({
-                    "ok": false,
-                    "error": e,
-                    "routed_node": routed_node_label,
-                }),
-            );
+            if !keep_alive {
+                return;
+            }
+            continue;
         }
-        return;
-    }
 
-    if req.method == "POST"
-        && matches!(
-            req.path.as_str(),
-            "/v1/chat/completions" | "/chat/completions"
-        )
-    {
-        let body_json: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
-        let capability = req
-            .headers
-            .get("x-opl-capability")
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                body_json
-                    .get("capability")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            })
-            .unwrap_or_else(|| "llm.rp_local".to_string());
-        let fwd_path = if req.query.is_empty() {
-            "/v1/chat/completions".to_string()
-        } else {
-            format!("/v1/chat/completions?{}", req.query)
-        };
-        handle_capability_proxy(&mut stream, gw, &req, &capability, &fwd_path, is_bridge_listener);
-        return;
-    }
+        if req.method == "POST"
+            && matches!(
+                req.path.as_str(),
+                "/v1/leases/acquire" | "/v1/leases/heartbeat" | "/v1/leases/release"
+            )
+        {
+            let body_json: Value = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(e) => {
+                    write_json_response_conn(
+                        &mut stream,
+                        400,
+                        &json!({"ok": false, "error_code": "invalid_json", "message": format!("invalid_json:{e}")}),
+                        keep_alive,
+                    );
+                    if !keep_alive {
+                        return;
+                    }
+                    continue;
+                }
+            };
+            let res = match req.path.as_str() {
+                "/v1/leases/acquire" => gpu_arbiter::gateway_acquire_lease(gw, &body_json),
+                "/v1/leases/heartbeat" => gpu_arbiter::gateway_heartbeat_lease(gw, &body_json),
+                _ => gpu_arbiter::gateway_release_lease(gw, &body_json),
+            };
+            match res {
+                Ok((st, doc)) => write_json_response_conn(&mut stream, st, &doc, keep_alive),
+                Err(DispatchOutcome::FleetErr(msg)) => {
+                    write_json_response_conn(&mut stream, 400, &json!({"ok": false, "error_code": "invalid_request", "message": msg}), keep_alive);
+                }
+                Err(DispatchOutcome::Fallback) => {
+                    write_json_response_conn(&mut stream, 503, &json!({"ok": false, "error_code": "lease_unavailable"}), keep_alive);
+                }
+            }
+            if !keep_alive {
+                return;
+            }
+            continue;
+        }
 
-    if let Some(rest) = req.path.strip_prefix("/v1/cap/") {
-        let (cap_raw, tail) = match rest.split_once('/') {
-            Some((c, t)) => (c, if t.is_empty() { "/".to_string() } else { format!("/{t}") }),
-            None => (rest, "/".to_string()),
-        };
-        if cap_raw.trim().is_empty() {
-            write_json_response(
-                &mut stream,
-                400,
-                &json!({"ok": false, "error_code": "missing_capability"}),
+        if req.method == "POST"
+            && matches!(
+                req.path.as_str(),
+                "/v1/tts/synthesize-shard" | "/synthesize-shard"
+            )
+        {
+            let (capability, backend, track, cohort, priority, allow_mps_fallback, wait_sec) =
+                infer_tts_routing_intent(&req.headers, &req.body);
+            let Ok(cap_tok_id_opt) =
+                authorize_proxy_request(&mut stream, gw, &req, &capability, is_bridge_listener)
+            else {
+                return;
+            };
+            let cap_token_used = cap_tok_id_opt.is_some();
+            let fwd_path = if req.query.is_empty() {
+                "/synthesize-shard".to_string()
+            } else {
+                format!("/synthesize-shard?{}", req.query)
+            };
+            let req_node = req
+                .headers
+                .get("x-opl-node")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("auto");
+            let ttl_seconds: i64 = 360;
+            let acq_res = gpu_arbiter::acquire_for_gateway_v3(
+                gw,
+                &capability,
+                req_node,
+                "wait",
+                wait_sec,
+                priority,
+                ttl_seconds,
+                None,
+                None,
+                true,
+                false,
+                false,
+                None,
+                None,
+                backend.as_deref(),
+                &track,
+                cohort.as_deref(),
             );
+
+            let mut _hb_guard: Option<GatewayHeartbeatGuard> = None;
+            let (endpoint, routed_node_label, lease_id_out) = match acq_res {
+                Ok(payload) if payload.code == 0 => {
+                    let ep = payload
+                        .body
+                        .get("endpoint")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let label = payload
+                        .body
+                        .get("logical_node_id")
+                        .or_else(|| payload.body.get("node_id"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown")
+                        .to_string();
+                    _hb_guard = GatewayHeartbeatGuard::from_acquire_body(
+                        Arc::clone(gw),
+                        &payload.body,
+                        ttl_seconds,
+                    );
+                    let lid = _hb_guard.as_ref().and_then(|g| g.lease_id());
+                    (ep, label, lid)
+                }
+                Ok(payload) => {
+                    if allow_mps_fallback {
+                        (
+                            gpu_arbiter::resolve_local_mps_tts_url(),
+                            "local-mps".to_string(),
+                            None,
+                        )
+                    } else {
+                        let st = payload.body.get("code").and_then(|v| v.as_u64()).unwrap_or(503) as u16;
+                        write_json_response(&mut stream, st.max(400), &payload.body);
+                        return;
+                    }
+                }
+                Err(DispatchOutcome::FleetErr(msg)) => {
+                    if allow_mps_fallback {
+                        (
+                            gpu_arbiter::resolve_local_mps_tts_url(),
+                            "local-mps".to_string(),
+                            None,
+                        )
+                    } else {
+                        write_json_response(&mut stream, 503, &json!({"ok": false, "error": msg}));
+                        return;
+                    }
+                }
+                Err(DispatchOutcome::Fallback) => {
+                    if allow_mps_fallback {
+                        (
+                            gpu_arbiter::resolve_local_mps_tts_url(),
+                            "local-mps".to_string(),
+                            None,
+                        )
+                    } else {
+                        write_json_response(
+                            &mut stream,
+                            503,
+                            &json!({"ok": false, "error": "no_tts_capacity"}),
+                        );
+                        return;
+                    }
+                }
+            };
+
+            let caller_auth = if cap_token_used {
+                None
+            } else {
+                extract_caller_bearer(&req.headers)
+            };
+            let bearer = caller_auth.or_else(|| {
+                gpu_arbiter::resolve_service_bearer_token(&gw.ctx.home, &gw.ctx.fleet_root, "tts", &capability)
+            });
+            if let Err(e) = proxy_streaming_request(
+                &mut stream,
+                &endpoint,
+                "POST",
+                &fwd_path,
+                &req.raw_headers,
+                &req.body,
+                bearer.as_deref(),
+                cap_token_used,
+                &routed_node_label,
+                &capability,
+                lease_id_out.as_deref(),
+            ) {
+                write_json_response(
+                    &mut stream,
+                    502,
+                    &json!({
+                        "ok": false,
+                        "error": e,
+                        "routed_node": routed_node_label,
+                    }),
+                );
+            }
             return;
         }
-        let fwd_path = if req.query.is_empty() {
-            tail
-        } else {
-            format!("{tail}?{}", req.query)
-        };
-        handle_capability_proxy(&mut stream, gw, &req, cap_raw, &fwd_path, is_bridge_listener);
-        return;
-    }
 
-    write_json_response(
-        &mut stream,
-        404,
-        &json!({"ok": false, "error": "not_found", "path": req.target}),
-    );
+        if req.method == "POST"
+            && matches!(
+                req.path.as_str(),
+                "/v1/chat/completions" | "/chat/completions"
+            )
+        {
+            let body_json: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+            let capability = req
+                .headers
+                .get("x-opl-capability")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    body_json
+                        .get("capability")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_else(|| "llm.rp_local".to_string());
+            let fwd_path = if req.query.is_empty() {
+                "/v1/chat/completions".to_string()
+            } else {
+                format!("/v1/chat/completions?{}", req.query)
+            };
+            handle_capability_proxy(&mut stream, gw, &req, &capability, &fwd_path, is_bridge_listener);
+            return;
+        }
+
+        if let Some(rest) = req.path.strip_prefix("/v1/cap/") {
+            let (cap_raw, tail) = match rest.split_once('/') {
+                Some((c, t)) => (c, if t.is_empty() { "/".to_string() } else { format!("/{t}") }),
+                None => (rest, "/".to_string()),
+            };
+            if cap_raw.trim().is_empty() {
+                write_json_response_conn(
+                    &mut stream,
+                    400,
+                    &json!({"ok": false, "error_code": "missing_capability"}),
+                    keep_alive,
+                );
+                if !keep_alive {
+                    return;
+                }
+                continue;
+            }
+            let fwd_path = if req.query.is_empty() {
+                tail
+            } else {
+                format!("{tail}?{}", req.query)
+            };
+            handle_capability_proxy(&mut stream, gw, &req, cap_raw, &fwd_path, is_bridge_listener);
+            return;
+        }
+
+        write_json_response_conn(
+            &mut stream,
+            404,
+            &json!({"ok": false, "error": "not_found", "path": req.target}),
+            keep_alive,
+        );
+        if !keep_alive {
+            return;
+        }
+    }
 }
 
 pub fn run_gateway_server(
@@ -2212,6 +2326,42 @@ mod tests {
         assert_eq!(batch_resp["summary"]["invalid"], 1);
         assert_eq!(batch_resp["summary"]["unavailable"], 1);
         assert!(batch_resp["summary"]["elapsed_us"].as_u64().unwrap() < 5_000);
+
+        // 8. HTTP/1.1 Keep-Alive: 5 sequential requests reuse one TCP connection
+        let mut ka_stream = TcpStream::connect(&admin_addr).unwrap();
+        ka_stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut ka_reader = BufReader::new(ka_stream.try_clone().unwrap());
+        for _ in 0..5 {
+            ka_stream
+                .write_all(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n")
+                .unwrap();
+            ka_stream.flush().unwrap();
+            let mut status_line = String::new();
+            ka_reader.read_line(&mut status_line).unwrap();
+            assert!(status_line.contains("200"), "unexpected status line: {status_line:?}");
+            let mut content_len = 0usize;
+            let mut saw_keepalive = false;
+            loop {
+                let mut hline = String::new();
+                ka_reader.read_line(&mut hline).unwrap();
+                let t = hline.trim();
+                if t.is_empty() {
+                    break;
+                }
+                let tl = t.to_ascii_lowercase();
+                if tl == "connection: keep-alive" {
+                    saw_keepalive = true;
+                }
+                if let Some(cl) = tl.strip_prefix("content-length:") {
+                    content_len = cl.trim().parse::<usize>().unwrap();
+                }
+            }
+            assert!(saw_keepalive, "expected Connection: keep-alive header");
+            let mut body_buf = vec![0u8; content_len];
+            ka_reader.read_exact(&mut body_buf).unwrap();
+            let parsed: Value = serde_json::from_slice(&body_buf).unwrap();
+            assert_eq!(parsed["ok"], true);
+        }
 
         gw.stop.store(true, Ordering::Relaxed);
         let _ = fs::remove_dir_all(&base);

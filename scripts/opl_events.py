@@ -23,20 +23,94 @@ import uuid
 
 try:
     from . import opl_runtime as runtime, opl_state_store as state_store
-    from . import opl_dsh_bridge, opl_execution, opl_ledger, opl_session_discovery, opl_supervisor
+    from . import opl_execution
 except ImportError:  # Direct script execution.
     import opl_runtime as runtime
     import opl_state_store as state_store
-    import opl_dsh_bridge
     import opl_execution
-    import opl_ledger
-    import opl_session_discovery
-    import opl_supervisor
 
-try:
-    from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
-except (ModuleNotFoundError, ImportError):
-    from opl_runtime import BaseModel, ConfigDict, Field, StrictStr, field_validator  # type: ignore[attr-defined]
+_LAZY_SUBMODULES = {
+    "opl_dsh_bridge",
+    "opl_ledger",
+    "opl_session_discovery",
+    "opl_supervisor",
+}
+
+
+class _LazyModuleProxy:
+    def __init__(self, mod_name: str) -> None:
+        self._mod_name = mod_name
+        self._loaded: Any = None
+
+    def _resolve(self) -> Any:
+        if self._loaded is None:
+            if __package__:
+                import importlib
+
+                self._loaded = importlib.import_module(f".{self._mod_name}", __package__)
+            else:
+                self._loaded = __import__(self._mod_name)
+        return self._loaded
+
+    def __getattr__(self, attr: str) -> Any:
+        return getattr(self._resolve(), attr)
+
+
+opl_dsh_bridge: Any = _LazyModuleProxy("opl_dsh_bridge")
+opl_ledger: Any = _LazyModuleProxy("opl_ledger")
+opl_session_discovery: Any = _LazyModuleProxy("opl_session_discovery")
+opl_supervisor: Any = _LazyModuleProxy("opl_supervisor")
+
+_GRAPH_SPEC_MODEL: Any = None
+
+
+def _get_graph_spec_model() -> Any:
+    global _GRAPH_SPEC_MODEL
+    if _GRAPH_SPEC_MODEL is not None:
+        return _GRAPH_SPEC_MODEL
+    try:
+        from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
+    except (ModuleNotFoundError, ImportError):
+        from opl_runtime import BaseModel, ConfigDict, Field, StrictStr, field_validator  # type: ignore[attr-defined]
+
+    class _GraphSliceModel(BaseModel):
+        model_config = ConfigDict(extra="allow")
+        key: Annotated[StrictStr, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")]
+        title: StrictStr
+        scope: StrictStr
+        write_set: list[Any] = Field(default_factory=list)
+        depends_on: list[Any] = Field(default_factory=list)
+        envelope: dict[str, Any] | None = None
+        resumability: dict[str, Any] | None = None
+
+        @field_validator("key", "title", "scope", mode="before")
+        @classmethod
+        def _strip_text(cls, value: Any) -> str:
+            text = str(value or "").strip()
+            if not text:
+                raise ValueError("graph slice requires non-empty key, title, and scope")
+            return text
+
+    class _GraphSpecModel(BaseModel):
+        model_config = ConfigDict(extra="allow")
+        graph_id: Annotated[StrictStr, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")]
+        epic: dict[str, Any]
+        slices: Annotated[list[_GraphSliceModel], Field(min_length=1)]
+
+        @field_validator("graph_id", mode="before")
+        @classmethod
+        def _strip_graph_id(cls, value: Any) -> str:
+            return str(value or "").strip()
+
+        @field_validator("epic")
+        @classmethod
+        def _epic_title(cls, value: dict[str, Any]) -> dict[str, Any]:
+            if not str(value.get("title") or "").strip():
+                raise ValueError("graph epic must declare a non-empty title")
+            return value
+
+    _GRAPH_SPEC_MODEL = _GraphSpecModel
+    return _GRAPH_SPEC_MODEL
 
 
 EVENT_SCHEMA = "opl_workflow_event.v1"
@@ -571,49 +645,11 @@ def intake_objective(
     return {"schema": "opl_intake_result.v1", "bead": bead, "event": emitted["event"], "deduplicated": emitted["deduplicated"]}
 
 
-class _GraphSliceModel(BaseModel):
-    model_config = ConfigDict(extra="allow")
-    key: Annotated[StrictStr, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")]
-    title: StrictStr
-    scope: StrictStr
-    write_set: list[Any] = Field(default_factory=list)
-    depends_on: list[Any] = Field(default_factory=list)
-    envelope: dict[str, Any] | None = None
-    resumability: dict[str, Any] | None = None
-
-    @field_validator("key", "title", "scope", mode="before")
-    @classmethod
-    def _strip_text(cls, value: Any) -> str:
-        text = str(value or "").strip()
-        if not text:
-            raise ValueError("graph slice requires non-empty key, title, and scope")
-        return text
-
-
-class _GraphSpecModel(BaseModel):
-    model_config = ConfigDict(extra="allow")
-    graph_id: Annotated[StrictStr, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")]
-    epic: dict[str, Any]
-    slices: Annotated[list[_GraphSliceModel], Field(min_length=1)]
-
-    @field_validator("graph_id", mode="before")
-    @classmethod
-    def _strip_graph_id(cls, value: Any) -> str:
-        return str(value or "").strip()
-
-    @field_validator("epic")
-    @classmethod
-    def _epic_title(cls, value: dict[str, Any]) -> dict[str, Any]:
-        if not str(value.get("title") or "").strip():
-            raise ValueError("graph epic must declare a non-empty title")
-        return value
-
-
 def _validate_graph_spec(graph_spec: Any) -> tuple[str, dict[str, Any], list[dict[str, Any]]]:
     if not isinstance(graph_spec, dict):
         raise EventControlError("graph_spec must be a JSON object")
-    parsed = runtime.validate_model(_GraphSpecModel, graph_spec, error_cls=EventControlError)
-    assert isinstance(parsed, _GraphSpecModel)
+    spec_cls = _get_graph_spec_model()
+    parsed = runtime.validate_model(spec_cls, graph_spec, error_cls=EventControlError)
     graph_id, epic = parsed.graph_id, parsed.epic
     by_key: dict[str, dict[str, Any]] = {}
     for raw_item, slice_model in zip(graph_spec["slices"], parsed.slices):

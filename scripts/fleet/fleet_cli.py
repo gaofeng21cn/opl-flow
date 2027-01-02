@@ -11,26 +11,93 @@ import os
 import re
 import sys
 import typer
-from fleet_inventory import collect_inventory
-import http.client
-import platform
-import tempfile
 from . import fleet_common
-from . import fleet_discover
-from . import fleet_model_cache
-from . import fleet_telemetry
 from .fleet_common import FleetError, GPU_APIS, LOCAL_DISPATCH_ADAPTERS, STATE_ROOT, configure_instance, effective_routes_source, effective_state_root, install_fleet_command, node_identity, normalize_node_id, parse_requirements, run, runtime_path_overrides, utc_now, write_instance_pointer
-from .fleet_control import control_commit, fetch_state_file, manifest, node_registry, remote_asset_catalog
-from .fleet_lease import acquire_lease_record, active_lease_map, active_node_leases, lease_lock, node_leases_from_store, normalize_exclusive_tags, public_lease, read_lease_store, reap_expired_leases, release_lease_record, renew_lease_record, score_node_candidate, select_nodes, write_lease_store
-from .fleet_runner import assert_lease_admission, assert_runner_role_node, assert_runner_role_workload, build_admission_receipt, controller_guard, doctor_result, fleet_runner_renew, fleet_runner_start, fleet_runner_status, fleet_runner_stop, power_sleep, power_status, power_wake, read_routes, verify_lease_record
-from .fleet_dispatch import dispatch_adapter_from_args, fleet_dispatch_acquire, fleet_dispatch_execute, fleet_dispatch_plan, fleet_dispatch_release, fleet_dispatch_verify, fleet_run_pool, record_external_run_history, run_data_job, validate_execution_argv
 
-_ACTIVE_LEASE_MAP_CODE = active_lease_map.__code__
+_HANDLERS_LOADED = False
+_ACTIVE_LEASE_MAP_CODE: Any = None
+_LAZY_HANDLER_NAMES = frozenset({
+    "collect_inventory", "http", "platform", "tempfile",
+    "fleet_discover", "fleet_model_cache", "fleet_telemetry", "state_store",
+    "control_commit", "fetch_state_file", "manifest", "node_registry", "remote_asset_catalog",
+    "acquire_lease_record", "active_lease_map", "active_node_leases", "lease_lock", "node_leases_from_store",
+    "normalize_exclusive_tags", "public_lease", "read_lease_store", "reap_expired_leases",
+    "release_lease_record", "renew_lease_record", "score_node_candidate", "select_nodes", "write_lease_store",
+    "assert_lease_admission", "assert_runner_role_node", "assert_runner_role_workload", "build_admission_receipt",
+    "controller_guard", "doctor_result", "fleet_runner_renew", "fleet_runner_start", "fleet_runner_status",
+    "fleet_runner_stop", "power_sleep", "power_status", "power_wake", "read_routes", "verify_lease_record",
+    "dispatch_adapter_from_args", "fleet_dispatch_acquire", "fleet_dispatch_execute", "fleet_dispatch_plan",
+    "fleet_dispatch_release", "fleet_dispatch_verify", "fleet_run_pool", "record_external_run_history",
+    "run_data_job", "validate_execution_argv", "_ACTIVE_LEASE_MAP_CODE",
+})
 
-try:
-    from .. import opl_state_store as state_store
-except (ImportError, ValueError):  # Direct script execution.
-    import opl_state_store as state_store
+
+def _ensure_handlers_loaded() -> None:
+    global _HANDLERS_LOADED, _ACTIVE_LEASE_MAP_CODE
+    if _HANDLERS_LOADED:
+        return
+    import http.client
+    import platform
+    import tempfile
+    from fleet_inventory import collect_inventory
+    from . import fleet_discover, fleet_model_cache, fleet_telemetry
+    from .fleet_control import control_commit, fetch_state_file, manifest, node_registry, remote_asset_catalog
+    from .fleet_lease import (
+        acquire_lease_record, active_lease_map, active_node_leases, lease_lock, node_leases_from_store,
+        normalize_exclusive_tags, public_lease, read_lease_store, reap_expired_leases,
+        release_lease_record, renew_lease_record, score_node_candidate, select_nodes, write_lease_store,
+    )
+    from .fleet_runner import (
+        assert_lease_admission, assert_runner_role_node, assert_runner_role_workload, build_admission_receipt,
+        controller_guard, doctor_result, fleet_runner_renew, fleet_runner_start, fleet_runner_status,
+        fleet_runner_stop, power_sleep, power_status, power_wake, read_routes, verify_lease_record,
+    )
+    from .fleet_dispatch import (
+        dispatch_adapter_from_args, fleet_dispatch_acquire, fleet_dispatch_execute, fleet_dispatch_plan,
+        fleet_dispatch_release, fleet_dispatch_verify, fleet_run_pool, record_external_run_history,
+        run_data_job, validate_execution_argv,
+    )
+    try:
+        from .. import opl_state_store as _state_store
+    except (ImportError, ValueError):  # Direct script execution.
+        import opl_state_store as _state_store
+    g = globals()
+    g.update({
+        "collect_inventory": collect_inventory, "http": http, "platform": platform, "tempfile": tempfile,
+        "fleet_discover": fleet_discover, "fleet_model_cache": fleet_model_cache,
+        "fleet_telemetry": fleet_telemetry, "state_store": _state_store,
+        "control_commit": control_commit, "fetch_state_file": fetch_state_file, "manifest": manifest,
+        "node_registry": node_registry, "remote_asset_catalog": remote_asset_catalog,
+        "acquire_lease_record": acquire_lease_record, "active_lease_map": active_lease_map,
+        "active_node_leases": active_node_leases, "lease_lock": lease_lock,
+        "node_leases_from_store": node_leases_from_store, "normalize_exclusive_tags": normalize_exclusive_tags,
+        "public_lease": public_lease, "read_lease_store": read_lease_store,
+        "reap_expired_leases": reap_expired_leases, "release_lease_record": release_lease_record,
+        "renew_lease_record": renew_lease_record, "score_node_candidate": score_node_candidate,
+        "select_nodes": select_nodes, "write_lease_store": write_lease_store,
+        "assert_lease_admission": assert_lease_admission, "assert_runner_role_node": assert_runner_role_node,
+        "assert_runner_role_workload": assert_runner_role_workload,
+        "build_admission_receipt": build_admission_receipt, "controller_guard": controller_guard,
+        "doctor_result": doctor_result, "fleet_runner_renew": fleet_runner_renew,
+        "fleet_runner_start": fleet_runner_start, "fleet_runner_status": fleet_runner_status,
+        "fleet_runner_stop": fleet_runner_stop, "power_sleep": power_sleep, "power_status": power_status,
+        "power_wake": power_wake, "read_routes": read_routes, "verify_lease_record": verify_lease_record,
+        "dispatch_adapter_from_args": dispatch_adapter_from_args,
+        "fleet_dispatch_acquire": fleet_dispatch_acquire, "fleet_dispatch_execute": fleet_dispatch_execute,
+        "fleet_dispatch_plan": fleet_dispatch_plan, "fleet_dispatch_release": fleet_dispatch_release,
+        "fleet_dispatch_verify": fleet_dispatch_verify, "fleet_run_pool": fleet_run_pool,
+        "record_external_run_history": record_external_run_history, "run_data_job": run_data_job,
+        "validate_execution_argv": validate_execution_argv,
+    })
+    _ACTIVE_LEASE_MAP_CODE = active_lease_map.__code__
+    _HANDLERS_LOADED = True
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_HANDLER_NAMES:
+        _ensure_handlers_loaded()
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _reconcile_mod() -> Any:
@@ -54,6 +121,7 @@ def _adapter_mod() -> Any:
 
 
 def fleet_status() -> int:
+    _ensure_handlers_loaded()
     spec = manifest()
     result = run(
         [
@@ -91,10 +159,12 @@ def fleet_status() -> int:
     return 0
 
 def fleet_assets() -> int:
+    _ensure_handlers_loaded()
     print(fetch_state_file("ASSETS.md").rstrip())
     return 0
 
 def fleet_nodes(*, json_output: bool) -> int:
+    _ensure_handlers_loaded()
     catalog = remote_asset_catalog()
     if json_output:
         # Data-job consumers need the controller identity to separate the
@@ -117,6 +187,7 @@ def fleet_nodes(*, json_output: bool) -> int:
     return 0
 
 def fleet_select(args: argparse.Namespace) -> int:
+    _ensure_handlers_loaded()
     if args.min_memory_gb < 0:
         raise FleetError("minimum memory must not be negative")
     required = {
@@ -177,6 +248,7 @@ def _active_cli_state_root() -> Path:
 
 
 def fleet_power_command(args: argparse.Namespace) -> int:
+    _ensure_handlers_loaded()
     try:
         if args.power_action == "status":
             result = power_status(args.node_id)
@@ -227,6 +299,7 @@ def _resolve_run_argv(args: argparse.Namespace) -> list[str]:
 
 
 def fleet_run_command(args: argparse.Namespace) -> int:
+    _ensure_handlers_loaded()
     result = fleet_run_pool(
         argv=_resolve_run_argv(args),
         requires=args.requires,
@@ -282,6 +355,7 @@ def fleet_run_command(args: argparse.Namespace) -> int:
 
 
 def fleet_runs_command(args: argparse.Namespace) -> int:
+    _ensure_handlers_loaded()
     limit = int(getattr(args, "limit", 20))
     if not 1 <= limit <= 10_000:
         raise FleetError("runs limit must be between 1 and 10000")
@@ -310,6 +384,7 @@ def fleet_runs_command(args: argparse.Namespace) -> int:
 
 
 def fleet_run_record_command(args: argparse.Namespace) -> int:
+    _ensure_handlers_loaded()
     raw_prefer = str(getattr(args, "prefer", "") or "").strip()
     raw_requires = str(getattr(args, "requires", "") or "").strip()
     auto_prefer_applied = False
@@ -361,6 +436,7 @@ def fleet_run_record_command(args: argparse.Namespace) -> int:
 
 
 def fleet_discover_command(args: argparse.Namespace) -> int:
+    _ensure_handlers_loaded()
     include_mdns = not bool(getattr(args, "no_mdns", False))
     approve_id = getattr(args, "approve", None)
     if approve_id:
@@ -409,6 +485,7 @@ def fleet_discover_command(args: argparse.Namespace) -> int:
 
 
 def fleet_analytics_command(args: argparse.Namespace) -> int:
+    _ensure_handlers_loaded()
     days = getattr(args, "days", None)
     since_iso: str | None = None
     if days is not None:
@@ -485,6 +562,7 @@ def _resolve_matrix_viewport_url(default_port: int = 38475) -> tuple[str, int, s
 
 
 def fleet_matrix_command(args: argparse.Namespace) -> int:
+    _ensure_handlers_loaded()
     url, resolved_port, view_token = _resolve_matrix_viewport_url(int(getattr(args, "port", 38475)))
     demo_triggered = False
     if bool(getattr(args, "demo", False)) and view_token:
@@ -532,11 +610,13 @@ def fleet_matrix_command(args: argparse.Namespace) -> int:
     return 0
 
 def fleet_doctor(node_id: str) -> int:
+    _ensure_handlers_loaded()
     result = doctor_result(node_id)
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0 if result["ready_for_dispatch"] else 1
 
 def fleet_data_job_run(args: argparse.Namespace) -> int:
+    _ensure_handlers_loaded()
     stdin_text = None
     if args.stdin_file:
         stdin_text = args.stdin_file.read_text(encoding="utf-8")
@@ -553,6 +633,7 @@ def fleet_data_job_run(args: argparse.Namespace) -> int:
     return 0 if payload["status"] == "completed" else 2 if payload["status"] == "skipped" else 1
 
 def fleet_lease_show(args: argparse.Namespace) -> int:
+    _ensure_handlers_loaded()
     controller_guard()
     observed = utc_now()
     with lease_lock(exclusive=False):
@@ -573,6 +654,7 @@ def fleet_lease_show(args: argparse.Namespace) -> int:
     return 0
 
 def fleet_lease_acquire(args: argparse.Namespace) -> int:
+    _ensure_handlers_loaded()
     controller_guard()
     required = parse_requirements(args.requires)
     registry = node_registry()
@@ -639,6 +721,7 @@ def fleet_lease_acquire(args: argparse.Namespace) -> int:
     return 0
 
 def fleet_lease_verify(args: argparse.Namespace) -> int:
+    _ensure_handlers_loaded()
     controller_guard()
     observed = utc_now()
     node_id = normalize_node_id(args.node_id)
@@ -679,6 +762,7 @@ def fleet_lease_verify(args: argparse.Namespace) -> int:
     return 0
 
 def fleet_lease_renew(args: argparse.Namespace) -> int:
+    _ensure_handlers_loaded()
     controller_guard()
     lease = renew_lease_record(
         node_id=args.node_id,
@@ -704,6 +788,7 @@ def fleet_lease_renew(args: argparse.Namespace) -> int:
     return 0
 
 def fleet_lease_release(args: argparse.Namespace) -> int:
+    _ensure_handlers_loaded()
     controller_guard()
     lease = release_lease_record(
         node_id=args.node_id,
@@ -727,6 +812,7 @@ def fleet_lease_release(args: argparse.Namespace) -> int:
     return 0
 
 def fleet_lease_reap(args: argparse.Namespace) -> int:
+    _ensure_handlers_loaded()
     controller_guard()
     observed = utc_now()
     node_id = normalize_node_id(args.node_id) if args.node_id else None
@@ -1674,6 +1760,7 @@ def _main_in_context(args: argparse.Namespace) -> int:
         else:
             print(destination)
         return 0
+    _ensure_handlers_loaded()
     if args.action == "matrix":
         return fleet_matrix_command(args)
     if args.action == "model" and args.model_action in {"ensure", "evict", "status"}:

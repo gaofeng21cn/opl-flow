@@ -149,16 +149,31 @@ impl FileFlock {
                     .map_err(|e| format!("failed to create lock directory {}: {e}", parent.display()))?;
             }
         }
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(lock_path)
+            .map_err(|e| format!("failed to open lock file {}: {e}", lock_path.display()))?;
+        enforce_mode_0600(lock_path);
+        let fd = file.as_raw_fd();
         let deadline = Instant::now() + timeout;
+        let mut backoff_ms: u64 = 2;
         loop {
-            if let Some(flock) = Self::try_acquire_exclusive(lock_path)? {
-                return Ok(flock);
+            let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+            if rc == 0 {
+                return Ok(Self { file });
             }
-            if Instant::now() >= deadline {
+            let now = Instant::now();
+            if now >= deadline {
                 return Err(format!("Timed out acquiring lock {}", lock_path.display()));
             }
-            let jitter_ms = random_jitter_ms(10);
-            thread::sleep(Duration::from_millis(12 + jitter_ms));
+            let jitter_ms = random_jitter_ms((backoff_ms / 2).max(2).min(12));
+            let remaining = deadline.saturating_duration_since(now);
+            let sleep_dur = Duration::from_millis(backoff_ms + jitter_ms).min(remaining);
+            thread::sleep(sleep_dur);
+            backoff_ms = (backoff_ms * 2).min(50);
         }
     }
 }
