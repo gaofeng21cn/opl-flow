@@ -5266,9 +5266,23 @@ pub(crate) fn build_gateway_status_from_state(gw: &GatewayState) -> Result<Value
     }))
 }
 
+#[derive(Default)]
+pub(crate) struct BatchRouteCache {
+    caps: Option<Map<String, Value>>,
+    gpu_ctx: Option<(Vec<Value>, Vec<CudaNodeSpec>)>,
+}
+
 pub(crate) fn route_capability_from_state(
     gw: &GatewayState,
     body: &Value,
+) -> Result<(u16, Value), DispatchOutcome> {
+    route_capability_from_state_cached(gw, body, None)
+}
+
+pub(crate) fn route_capability_from_state_cached(
+    gw: &GatewayState,
+    body: &Value,
+    cache: Option<&mut BatchRouteCache>,
 ) -> Result<(u16, Value), DispatchOutcome> {
     let capability = body
         .get("capability")
@@ -5282,8 +5296,15 @@ pub(crate) fn route_capability_from_state(
         ));
     }
 
-    let caps = load_capabilities(&gw.ctx.fleet_root);
-    let cobj_opt = caps.get(capability).and_then(|v| v.as_object());
+    let mut cache = cache;
+    let caps_owned: Map<String, Value>;
+    let caps_ref: &Map<String, Value> = if let Some(c) = cache.as_deref_mut() {
+        c.caps.get_or_insert_with(|| load_capabilities(&gw.ctx.fleet_root))
+    } else {
+        caps_owned = load_capabilities(&gw.ctx.fleet_root);
+        &caps_owned
+    };
+    let cobj_opt = caps_ref.get(capability).and_then(|v| v.as_object());
     let is_render_cap = capability.starts_with("render.")
         || cobj_opt.and_then(|o| o.get("service_id")).and_then(|v| v.as_str()) == Some("render");
 
@@ -5375,21 +5396,27 @@ pub(crate) fn route_capability_from_state(
     }
 
     let cobj = cobj_opt.unwrap();
-    let sid = cobj.get("service_id").and_then(|v| v.as_str()).unwrap_or("comfy");
-    let def_model = cobj.get("default_model_ref").and_then(|v| v.as_str());
+    let sid_owned = cobj.get("service_id").and_then(|v| v.as_str()).unwrap_or("comfy").to_string();
+    let sid = sid_owned.as_str();
+    let def_model_owned = cobj.get("default_model_ref").and_then(|v| v.as_str()).map(|s| s.to_string());
+    let def_model = def_model_owned.as_deref();
     let allowed_tiers: Vec<String> = cobj
         .get("allowed_tiers")
         .and_then(|v| v.as_array())
         .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
         .unwrap_or_else(|| vec!["lan".to_string(), "local".to_string()]);
-    let cap_conc_mode = cobj
+    let cap_conc_mode_owned = cobj
         .get("concurrency_mode")
         .and_then(|v| v.as_str())
-        .unwrap_or(if sid == "tts" { "shared_pipeline" } else { "exclusive" });
-    let want_be = body
+        .unwrap_or(if sid == "tts" { "shared_pipeline" } else { "exclusive" })
+        .to_string();
+    let cap_conc_mode = cap_conc_mode_owned.as_str();
+    let want_be_owned = body
         .get("backend")
         .and_then(|v| v.as_str())
-        .or_else(|| cobj.get("backend_affinity").and_then(|v| v.as_str()));
+        .or_else(|| cobj.get("backend_affinity").and_then(|v| v.as_str()))
+        .map(|s| s.to_string());
+    let want_be = want_be_owned.as_deref();
     let track = body.get("track").and_then(|v| v.as_str()).unwrap_or("batch");
     let prio = body
         .get("priority")
@@ -5398,22 +5425,43 @@ pub(crate) fn route_capability_from_state(
     let force_occupied = body.get("force_occupied").and_then(|v| v.as_bool()).unwrap_or(false);
     let local_port = body.get("local_port").and_then(|v| v.as_u64()).map(|p| p as u16);
 
-    refresh_lease_mirror_if_needed(gw)?;
-    let now_us = now_utc_micros();
-    let raw_nodes = gw
-        .cluster
-        .read()
-        .map_err(|_| DispatchOutcome::FleetErr("cluster_state_poisoned".to_string()))?
-        .gpu_nodes
-        .clone();
-    let (live_nodes, _) = overlay_mirror_onto_nodes(gw, raw_nodes, now_us);
-    let specs = discover_cuda_nodes(&gw.ctx)?;
+    let owned_gpu_ctx: (Vec<Value>, Vec<CudaNodeSpec>);
+    let (live_nodes, specs): (&[Value], &[CudaNodeSpec]) = if let Some(c) = cache.as_deref_mut() {
+        if c.gpu_ctx.is_none() {
+            refresh_lease_mirror_if_needed(gw)?;
+            let now_us = now_utc_micros();
+            let raw_nodes = gw
+                .cluster
+                .read()
+                .map_err(|_| DispatchOutcome::FleetErr("cluster_state_poisoned".to_string()))?
+                .gpu_nodes
+                .clone();
+            let (ln, _) = overlay_mirror_onto_nodes(gw, raw_nodes, now_us);
+            let sp = discover_cuda_nodes(&gw.ctx)?;
+            c.gpu_ctx = Some((ln, sp));
+        }
+        let (ln, sp) = c.gpu_ctx.as_ref().unwrap();
+        (ln.as_slice(), sp.as_slice())
+    } else {
+        refresh_lease_mirror_if_needed(gw)?;
+        let now_us = now_utc_micros();
+        let raw_nodes = gw
+            .cluster
+            .read()
+            .map_err(|_| DispatchOutcome::FleetErr("cluster_state_poisoned".to_string()))?
+            .gpu_nodes
+            .clone();
+        let (ln, _) = overlay_mirror_onto_nodes(gw, raw_nodes, now_us);
+        let sp = discover_cuda_nodes(&gw.ctx)?;
+        owned_gpu_ctx = (ln, sp);
+        (owned_gpu_ctx.0.as_slice(), owned_gpu_ctx.1.as_slice())
+    };
 
     let mut ranked: Vec<(i64, Value)> = Vec::new();
     if norm_pin.as_deref() != Some("local") && allowed_tiers.iter().any(|t| t == "lan") {
         let mut has_flex = false;
         let mut cand_specs = Vec::new();
-        for spec in &specs {
+        for spec in specs {
             if let Some(ref pin) = norm_pin {
                 if &spec.node_id != pin && &spec.logical_node_id != pin {
                     continue;

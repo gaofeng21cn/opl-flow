@@ -18,7 +18,7 @@ _SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
-from fleet import fleet_cli, fleet_common, fleet_dispatch, fleet_sandbox, opl_fleet_client  # noqa: E402
+from fleet import fleet_cli, fleet_common, fleet_dispatch, fleet_reconcile, fleet_sandbox, opl_fleet_client  # noqa: E402
 
 
 class _FakeCompleted:
@@ -526,6 +526,87 @@ class FleetSandboxTests(unittest.TestCase):
         self.assertIn("sandbox-ro-ok", exec_res["stdout"])
         self.assertIn("ro-enforced", exec_res["stdout"])
         self.assertTrue(meta["container_cleaned"])
+
+    def test_reconcile_orphan_sandboxes_cleans_expired_and_revokes_idempotently(self) -> None:
+        import datetime as dt
+
+        now = dt.datetime(2027, 1, 2, 12, 0, tzinfo=dt.timezone.utc)
+        backend = fleet_sandbox.BackendProbeResult("orbstack-docker", "/usr/local/bin/docker", ("sandbox",))
+        inspected_docs = [
+            {
+                "Id": "111111111111abcdef",
+                "Name": "/opl-run-expired-1",
+                "Config": {"Labels": {"org.opl.run_id": "expired-1", "org.opl.expires_at": "2027-01-02T11:59:00Z"}},
+            },
+            {
+                "Id": "222222222222abcdef",
+                "Name": "/opl-run-expired-1-dup",
+                "Config": {"Labels": {"org.opl.run_id": "expired-1", "org.opl.expires_at": "2027-01-02T11:50:00+00:00"}},
+            },
+            {
+                "Id": "333333333333abcdef",
+                "Name": "/opl-run-active-1",
+                "Config": {"Labels": {"org.opl.run_id": "active-1", "org.opl.expires_at": "2027-01-02T12:30:00Z"}},
+            },
+            {
+                "Id": "444444444444abcdef",
+                "Name": "/opl-run-bad-ts",
+                "Config": {"Labels": {"org.opl.run_id": "bad-ts", "org.opl.expires_at": "not-a-timestamp"}},
+            },
+            {
+                "Id": "555555555555abcdef",
+                "Name": "/opl-run-missing-ts",
+                "Config": {"Labels": {"org.opl.run_id": "missing-ts"}},
+            },
+        ]
+        commands: list[list[str]] = []
+        revoked: list[tuple[str, str | None]] = []
+
+        def fake_run(argv, **kw):
+            commands.append(list(argv))
+            if argv[1:4] == ["ps", "-aq", "--filter"]:
+                if "org.opl.run_id=" in argv[4]:
+                    return _FakeCompleted(0, "")
+                return _FakeCompleted(0, "\n".join(d["Id"][:12] for d in inspected_docs) + "\n")
+            if argv[1] == "inspect":
+                return _FakeCompleted(0, "\n".join(json.dumps(d) for d in inspected_docs) + "\n")
+            if argv[1:3] == ["rm", "-f"]:
+                return _FakeCompleted(0, "")
+            return _FakeCompleted(0, "")
+
+        def fake_revoke(gw_url, *, owner_run_id=None, **kw):
+            revoked.append((gw_url, owner_run_id))
+            raise OSError("gateway offline")
+
+        summary = fleet_reconcile.reconcile_orphan_sandboxes(
+            now=now,
+            gateway_url="http://127.0.0.1:18945",
+            backend_override=backend,
+            home=self.fake_home,
+            run_fn=fake_run,
+            revoke_fn=fake_revoke,
+        )
+        self.assertEqual(summary["status"], "ok")
+        self.assertEqual(summary["inspected"], 5)
+        self.assertEqual(summary["skipped_active"], 3)
+        self.assertEqual([c["name"] for c in summary["cleaned"]], ["opl-run-expired-1", "opl-run-expired-1-dup"])
+        self.assertEqual(summary["errors"], [])
+        # Deduplicated per owner_run_id and fail-open when gateway is unreachable
+        self.assertEqual(revoked, [("http://127.0.0.1:18945", "expired-1")])
+        self.assertEqual(summary["revoked_runs"], [{"run_id": "expired-1", "ok": False}])
+        removed_names = [cmd[3] for cmd in commands if cmd[1:3] == ["rm", "-f"]]
+        self.assertEqual(removed_names, ["opl-run-expired-1", "opl-run-expired-1-dup"])
+
+    def test_reconcile_orphan_sandboxes_skips_when_backend_unavailable(self) -> None:
+        with mock.patch.object(
+            fleet_sandbox,
+            "detect_isolation_backend",
+            side_effect=fleet_common.FleetError("no backend", error_code="sandbox_backend_unavailable"),
+        ):
+            summary = fleet_reconcile.reconcile_orphan_sandboxes(home=self.fake_home)
+        self.assertEqual(summary["status"], "skipped")
+        self.assertEqual(summary["reason"], "sandbox_backend_unavailable")
+        self.assertEqual(summary["cleaned"], [])
 
 
 if __name__ == "__main__":

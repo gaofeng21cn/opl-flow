@@ -891,6 +891,7 @@ fn handle_batch_route(stream: &mut TcpStream, gw: &GatewayState, req: &HttpReque
     }
 
     let started = Instant::now();
+    let mut route_cache = gpu_arbiter::BatchRouteCache::default();
     let mut results = Vec::with_capacity(items.len());
     let mut routable: usize = 0;
     let mut unavailable: usize = 0;
@@ -914,7 +915,7 @@ fn handle_batch_route(stream: &mut TcpStream, gw: &GatewayState, req: &HttpReque
             }));
             continue;
         }
-        match gpu_arbiter::route_capability_from_state(gw, item) {
+        match gpu_arbiter::route_capability_from_state_cached(gw, item, Some(&mut route_cache)) {
             Ok((st, doc)) => {
                 let is_ok = st == 200 && doc.get("ok").and_then(|v| v.as_bool()) == Some(true);
                 if is_ok {
