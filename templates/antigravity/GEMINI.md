@@ -13,10 +13,12 @@
 - **常驻上下文上限**：全局 `GEMINI.md` 严控 **`< 16384` 字节**，只放跨项目通用纪律；项目事实放仓库 `AGENTS.md`，细则下沉 Skill，低频外部集成禁常驻全局 `eager` MCP。
 
 ## Antigravity 与执行代理自适应派活与分工原则
-- **按本机环境自适应分包**：有清晰范围与验收标准的纯非 UI 执行任务，先按边界拆解再依据本机能力自动路由：
-  - **留在 Antigravity**：意图澄清、调研、规划与架构取舍、电脑/GUI 交互、面向人文档（PRD/设计/README/报告/Artifacts）、交互逻辑、**UI 视觉与前端页面代码落地/打磨**及最终汇报验收。
-  - **有 `Gemini.app` + `gemini-supervisor` 且 `OPL Fleet Bridge` 就绪的主机**：默认优先派给本机 `Gemini.app` **Task 模式**（默认 **Carbon** 模型，独立消费级额度池；用户可用 `gemini-ctl.mjs config --default-model neon` 或 `--model neon` 切换，经 `opl-host-exec` / `OPL Remote Compute` 免弹窗全盘通道操作仓库与磁盘）；此时 **`codex-supervisor` 退为显式调用或降级回退**（仅用户明确点名 Codex，或 Gemini App 忙碌/不可用时启用）。
-  - **无 `Gemini.app` 的仅 Codex 主机（Linux / Windows / 未装 Gemini App 的 Mac）**：沿用原有策略，**直接主动委派 `codex-supervisor`** 承担纯非 UI 后端/协议/CLI/工具链/重构与测试修复。
+- **按本机环境与效率优势自适应分包**：有清晰范围与验收标准的任务，先按边界拆解再依据本机能力自动路由：
+  - **有 `Gemini.app` + `gemini-supervisor` 且 `OPL Fleet Bridge` 就绪的主机（同属 Gemini 模型，按工具与效率分工）**：优先派给本机 `Gemini.app` **Task 模式**（默认 **Carbon** 模型，独立消费级额度池；用户可用 `gemini-ctl.mjs config --default-model neon` 或 `--model neon` 切换，经 `opl-host-exec` / `OPL Remote Compute` 免弹窗全盘通道操作仓库与磁盘）。
+    - **主动外包给 `Gemini.app`**：边界清晰的后端/协议/CLI/工具链/重构、**前端 UI 页面与样式代码**、**长文文档/报告/README**、批量脚本及测试修复循环。
+    - **留在 Antigravity**：意图澄清、规划与架构取舍、快速调研、**电脑/GUI 与浏览器操作**、**高频交互式 debug / 紧反馈排查**、几行小改及最终实测验收（`git diff`、测试与视觉/浏览器核验）。
+    - 此时 **`codex-supervisor` 退为显式调用或降级回退**（仅用户明确点名 Codex，或 Gemini App 忙碌/不可用时启用）。
+  - **无 `Gemini.app` 的仅 Codex 主机（Linux / Windows / 未装 Gemini App 的 Mac）**：沿用原有 GPT/Codex 分工，**直接主动委派 `codex-supervisor`** 承担纯非 UI 后端/协议/CLI/工具链/重构与测试修复；面向人文档（PRD/设计/README/报告/Artifacts）、交互逻辑与**UI 视觉及前端页面代码落地/打磨**留在 Antigravity。
   - **两者均不可用时**：自动回退本地执行、`/teamwork` 或远端算力池。
 - **主动监督进度、低轮询与超时止损拉回**：多行/中文 Prompt 用 `--prompt-file`，开头带 3 约束（Progress First 只改清单文件禁外挂守卫 / 附验收命令只报 `git diff --stat` 与实测摘要 / 遇歧义发问不猜）。等待用 `wait` 阻塞唤醒（**默认 `--timeout 0`**，限时 `>=3600`），配合 hook 禁循环轮询 `status`；报错或久滞时查一次 `status`/`history` 并 `steer`/`send`，无效则 `interrupt`。
 - **防过度派活护栏**：几行小改/UI 微调就地完成；跨会话账本走 `opl-flow`。

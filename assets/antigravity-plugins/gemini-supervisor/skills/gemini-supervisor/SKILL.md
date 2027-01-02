@@ -1,11 +1,12 @@
 ---
 name: gemini-supervisor
 description: >-
-  Dispatch and supervise coding or heavy engineering tasks in local Gemini.app
-  (native mode, Carbon model, independent consumer quota pool) through OPL
-  Fleet Bridge's zero-focus-steal AX dispatcher and zero-popup-exec callback
-  bridge. Use whenever offloading well-bounded implementation, refactoring, or
-  verification tasks to the local Gemini macOS app.
+  Dispatch and supervise coding, frontend UI, documentation, refactoring, and
+  verification tasks in local Gemini.app (native mode, Carbon model, independent
+  consumer quota pool) through OPL Fleet Bridge's zero-focus-steal AX dispatcher
+  and zero-popup-exec callback bridge. Use whenever offloading well-bounded
+  implementation, UI pages, long-form docs, or test/build loops to the local
+  Gemini macOS app.
 ---
 
 # Gemini Supervisor (OPL Fleet Bridge)
