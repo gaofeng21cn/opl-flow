@@ -16,6 +16,7 @@ from .fleet_common import FleetError, GPU_APIS, LOCAL_DISPATCH_ADAPTERS, STATE_R
 
 _HANDLERS_LOADED = False
 _ACTIVE_LEASE_MAP_CODE: Any = None
+_LAZY_HANDLERS: dict[str, Any] = {}
 _LAZY_HANDLER_NAMES = frozenset({
     "collect_inventory", "http", "platform", "tempfile",
     "fleet_discover", "fleet_model_cache", "fleet_telemetry", "state_store",
@@ -62,7 +63,7 @@ def _ensure_handlers_loaded() -> None:
     except (ImportError, ValueError):  # Direct script execution.
         import opl_state_store as _state_store
     g = globals()
-    g.update({
+    loaded = {
         "collect_inventory": collect_inventory, "http": http, "platform": platform, "tempfile": tempfile,
         "fleet_discover": fleet_discover, "fleet_model_cache": fleet_model_cache,
         "fleet_telemetry": fleet_telemetry, "state_store": _state_store,
@@ -88,7 +89,9 @@ def _ensure_handlers_loaded() -> None:
         "fleet_dispatch_verify": fleet_dispatch_verify, "fleet_run_pool": fleet_run_pool,
         "record_external_run_history": record_external_run_history, "run_data_job": run_data_job,
         "validate_execution_argv": validate_execution_argv,
-    })
+    }
+    _LAZY_HANDLERS.update(loaded)
+    g.update(loaded)
     _ACTIVE_LEASE_MAP_CODE = active_lease_map.__code__
     _HANDLERS_LOADED = True
 
@@ -96,7 +99,12 @@ def _ensure_handlers_loaded() -> None:
 def __getattr__(name: str) -> Any:
     if name in _LAZY_HANDLER_NAMES:
         _ensure_handlers_loaded()
-        return globals()[name]
+        if name in globals():
+            return globals()[name]
+        if name in _LAZY_HANDLERS:
+            val = _LAZY_HANDLERS[name]
+            globals()[name] = val
+            return val
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 

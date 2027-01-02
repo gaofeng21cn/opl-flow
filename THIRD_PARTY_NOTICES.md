@@ -1,14 +1,14 @@
 # Third-Party Notices
 
-## Bundled Antigravity Plugins
+## External Antigravity Plugins (Not Vendored)
 
-OPL Flow bundles the following plugins under the MIT License. The bundled
-copies retain the full upstream license texts.
+OPL Flow does **not** vendor third-party Antigravity plugins. Upstream
+plugins are installed separately from their canonical repositories:
 
-| Upstream | Bundled Baseline | Copyright | License |
-| --- | --- | --- | --- |
-| [INK-Q/agy-fast](https://github.com/INK-Q/agy-fast) | `0.4.1` (`v0.4.1@801003b`) | Copyright (c) 2026 agy-fast contributors | [MIT](assets/antigravity-plugins/agy-fast/LICENSE) |
-| [cxgit12138/codex-supervisor](https://github.com/cxgit12138/codex-supervisor) | `1.5.4` (`v1.5.4@0dd84fc` + OPL patches) | Copyright (c) 2026 cxgit12138 | [MIT](assets/antigravity-plugins/codex-supervisor/LICENSE) |
+| Upstream | Role | License |
+| --- | --- | --- |
+| [INK-Q/agy-fast](https://github.com/INK-Q/agy-fast) | Core batching and latency plugin | MIT (upstream) |
+| [cxgit12138/codex-supervisor](https://github.com/cxgit12138/codex-supervisor) | Optional Codex delegation plugin | MIT (upstream) |
 
 ## Matt Pocock Skills
 

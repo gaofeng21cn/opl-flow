@@ -23,12 +23,11 @@ import re
 import shutil
 import socket
 import subprocess
-import threading
 import time
 from pathlib import Path
 from typing import Any
 
-from . import fleet_common
+from . import fleet_common, opl_fleet_client
 from .fleet_common import FleetError, effective_state_root, node_identity, utc_now
 from .fleet_control import node_registry
 from .fleet_lease import lease_lock, node_leases_from_store, public_lease, read_lease_store
@@ -189,101 +188,35 @@ IDEMPOTENT_PORTPROXY_PS1 = render_idempotent_portproxy_ps1()
 def _native_core_bin() -> Path | None:
     if os.environ.get("OPL_FLEET_DISABLE_NATIVE", "").strip() == "1":
         return None
-    candidates = [
-        fleet_common.FLOW_ROOT / "native/opl-fleet-core/target/release/opl-fleet-core",
-        Path.home() / ".local/bin/opl-fleet-core",
-    ]
-    for cand in candidates:
-        if cand.is_file() and os.access(cand, os.X_OK):
-            return cand
-    return None
-
-
-_HTTP_LOCAL = threading.local()
-
-
-def _get_workload_http_pool() -> dict[tuple[str, str, int], Any]:
-    pool = getattr(_HTTP_LOCAL, "conns", None)
-    if pool is None:
-        pool = {}
-        _HTTP_LOCAL.conns = pool
-    return pool
+    try:
+        return opl_fleet_client.resolve_fleet_core_binary()
+    except opl_fleet_client.FleetLeaseError:
+        return None
 
 
 def _curl_json(url: str, *, method: str = "GET", payload: dict[str, Any] | None = None, bearer: str = "", timeout_sec: int = 5) -> tuple[int, dict[str, Any]]:
     import http.client
-    from urllib import parse as urlparse
 
-    parsed = urlparse.urlsplit(url)
-    scheme = parsed.scheme.lower()
-    if scheme not in {"http", "https"} or not parsed.hostname:
-        return 0, {}
-    host = parsed.hostname
-    port = parsed.port or (443 if scheme == "https" else 80)
-    target = parsed.path or "/"
-    if parsed.query:
-        target = f"{target}?{parsed.query}"
     body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
-    headers = {"Accept": "application/json", "Connection": "keep-alive"}
+    headers = {"Accept": "application/json"}
     if bearer:
         headers["Authorization"] = f"Bearer {bearer}"
     if body_bytes is not None:
         headers["Content-Type"] = "application/json"
-
-    timeout = max(1.0, float(timeout_sec))
-    key = (scheme, host, port)
-    pool = _get_workload_http_pool()
-    for attempt in range(2):
-        reused = key in pool
-        conn = pool.get(key)
-        if conn is None:
-            cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
-            conn = cls(host, port, timeout=timeout)
-            pool[key] = conn
-        else:
-            conn.timeout = timeout
-            if conn.sock is not None:
-                try:
-                    conn.sock.settimeout(timeout)
-                except OSError:
-                    pool.pop(key, None)
-                    try:
-                        conn.close()
-                    except OSError:
-                        pass
-                    cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
-                    conn = cls(host, port, timeout=timeout)
-                    pool[key] = conn
-                    reused = False
-        try:
-            conn.request(method.upper(), target, body=body_bytes, headers=headers)
-            resp = conn.getresponse()
-            raw_body = resp.read().decode("utf-8", errors="replace").strip()
-            http_code = int(resp.status)
-            conn_hdr = (resp.getheader("Connection") or "").lower()
-            if (resp.version == 10 and "keep-alive" not in conn_hdr) or "close" in conn_hdr:
-                pool.pop(key, None)
-                try:
-                    conn.close()
-                except OSError:
-                    pass
-            if not raw_body:
-                return http_code, {}
-            try:
-                parsed_json = json.loads(raw_body)
-                return http_code, parsed_json if isinstance(parsed_json, dict) else {"data": parsed_json}
-            except json.JSONDecodeError:
-                return http_code, {"raw": raw_body}
-        except (http.client.HTTPException, OSError, TimeoutError):
-            pool.pop(key, None)
-            try:
-                conn.close()
-            except OSError:
-                pass
-            if reused and attempt == 0:
-                continue
-            return 0, {}
-    return 0, {}
+    try:
+        http_code, _resp_headers, raw_bytes = opl_fleet_client._http_keepalive_request(
+            method, url, body=body_bytes, headers=headers, timeout_sec=max(1.0, float(timeout_sec))
+        )
+    except (opl_fleet_client.FleetLeaseError, http.client.HTTPException, OSError, TimeoutError):
+        return 0, {}
+    raw_body = raw_bytes.decode("utf-8", errors="replace").strip()
+    if not raw_body:
+        return http_code, {}
+    try:
+        parsed_json = json.loads(raw_body)
+        return http_code, parsed_json if isinstance(parsed_json, dict) else {"data": parsed_json}
+    except json.JSONDecodeError:
+        return http_code, {"raw": raw_body}
 
 
 def _send_wol_packet(mac: str, broadcast: str = "255.255.255.255", port: int = 9) -> dict[str, Any]:

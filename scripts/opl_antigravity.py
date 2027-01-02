@@ -958,9 +958,15 @@ def antigravity_doctor(
         findings.append(hooks_error)
     if not agy_fast_installed:
         findings.append("Core plugin 'agy-fast' is not installed.")
-        recommended_actions.append(
-            "Install bundled agy-fast via `python3 scripts/opl_workflow.py antigravity apply --json` or use its official installer."
-        )
+        if agy_fast_bundled_rel:
+            recommended_actions.append(
+                "Install bundled agy-fast via `python3 scripts/opl_workflow.py antigravity apply --json` or use its official installer."
+            )
+        else:
+            agy_install_cmd = agy_fast_entry.get("install_command") or "python3 scripts/opl_workflow.py antigravity apply --install-plugins --json"
+            recommended_actions.append(
+                f"Install upstream 'agy-fast' via `{agy_install_cmd}` (or pass `--install-plugins`)."
+            )
     elif not agy_fast_enabled:
         findings.append("Core plugin 'agy-fast' is installed but disabled in config.json.")
         recommended_actions.append("Enable 'agy-fast' in AntiGravity Plugins Manager or `agy plugin enable agy-fast`.")
@@ -1007,9 +1013,15 @@ def antigravity_doctor(
             "Enable 'codex-supervisor' in AntiGravity Plugins Manager or `agy plugin enable codex-supervisor` when Codex delegation/fallback is needed."
         )
     elif not codex_supervisor_installed and shutil.which("codex"):
-        recommended_actions.append(
-            "Optional: install bundled 'codex-supervisor' via `python3 scripts/opl_workflow.py antigravity apply --json` for Codex delegation/fallback."
-        )
+        if codex_sup_bundled_rel:
+            recommended_actions.append(
+                "Optional: install bundled 'codex-supervisor' via `python3 scripts/opl_workflow.py antigravity apply --json` for Codex delegation/fallback."
+            )
+        else:
+            codex_install_cmd = codex_sup_entry.get("install_command") or "python3 scripts/opl_workflow.py antigravity apply --install-plugins --json"
+            recommended_actions.append(
+                f"Optional: install upstream 'codex-supervisor' via `{codex_install_cmd}` (or pass `--install-plugins`) for Codex delegation/fallback."
+            )
 
     if codex_supervisor_installed and codex_supervisor_outdated:
         findings.append(
@@ -1548,10 +1560,11 @@ def antigravity_apply(
         if bundled is not None and not (bundled / "plugin.json").is_file():
             bundled = None
         installer = upstream_installers.get(pid) if install_plugins and plugin.get("source") else None
-        if bundled is None and installer is None:
-            continue
-
         entry = {"target": f"plugin:{pid}", "path": str(pdir)}
+        if bundled is None and installer is None:
+            if (pdir / "plugin.json").is_file():
+                actions.append({**entry, "action": "unchanged"})
+            continue
         if (pdir / "plugin.json").is_file():
             installed_v = _read_plugin_version(pdir)
             bundled_v = _read_plugin_version(bundled) if bundled is not None else None

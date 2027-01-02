@@ -9,12 +9,11 @@ import argparse
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 from typing import Any
 
-from . import fleet_common
+from . import fleet_common, opl_fleet_client
 from .fleet_common import FleetError
 
 GPU_STATUS_SCHEMA = "opl_fleet_gpu_status.v1"
@@ -89,9 +88,6 @@ def gpu_demand_path(state_root: Path | None = None) -> Path:
     return _active_state_root(state_root)[0] / "controller/gpu_demand.json"
 
 
-_gpu_demand_path = gpu_demand_path
-
-
 def infer_lease_capability_and_service(rec: dict[str, Any]) -> tuple[str | None, str | None]:
     cap = rec.get("capability") if isinstance(rec.get("capability"), str) and rec.get("capability") else None
     svc = rec.get("service_id") if isinstance(rec.get("service_id"), str) and rec.get("service_id") else None
@@ -106,19 +102,10 @@ def infer_lease_capability_and_service(rec: dict[str, Any]) -> tuple[str | None,
 
 
 def _locate_fleet_core_bin() -> Path | None:
-    override = os.environ.get("OPL_FLEET_CORE_BIN", "").strip()
-    if override:
-        cand = Path(override).expanduser()
-        return cand if (cand.is_file() and os.access(cand, os.X_OK)) else None
-    flow_root = fleet_common.FLOW_ROOT
-    candidates = [
-        flow_root / "native/opl-fleet-core/target/release/opl-fleet-core",
-        flow_root / "native/opl-fleet-core/target/debug/opl-fleet-core",
-        Path.home() / ".local/bin/opl-fleet-core",
-    ]
-    if which_hit := shutil.which("opl-fleet-core"):
-        candidates.append(Path(which_hit))
-    return next((c for c in candidates if c.is_file() and os.access(c, os.X_OK)), None)
+    try:
+        return opl_fleet_client.resolve_fleet_core_binary()
+    except opl_fleet_client.FleetLeaseError:
+        return None
 
 
 def _missing_binary_payload() -> dict[str, Any]:
