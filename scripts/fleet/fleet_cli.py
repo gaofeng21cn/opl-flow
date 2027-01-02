@@ -1735,6 +1735,17 @@ def _main_in_context(args: argparse.Namespace) -> int:
             if args.instance is not None or not (is_external or routes_path.is_file()):
                 raise
             instance = None
+    elif (
+        args.action == "run"
+        and getattr(args, "isolation", "native") in {"sandbox", "microvm"}
+        and getattr(args, "node_id", None) in {None, "local"}
+    ):
+        try:
+            instance = configure_instance(args.instance)
+        except FleetError:
+            if args.instance is not None:
+                raise
+            instance = None
     else:
         instance = configure_instance(args.instance)
     if (

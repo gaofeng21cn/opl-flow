@@ -371,6 +371,9 @@ class FleetSandboxTests(unittest.TestCase):
             self.skipTest("docker daemon unavailable")
 
         # Prefer env override or standard public tiny images; do not pull over network during tests.
+        import platform as _plat
+        raw_arch = _plat.machine().lower()
+        host_arch = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(raw_arch, raw_arch)
         candidate_images = [
             os.environ.get("OPL_TEST_SANDBOX_IMAGE", "").strip(),
             "alpine:latest",
@@ -382,26 +385,34 @@ class FleetSandboxTests(unittest.TestCase):
         ]
         chosen_image = None
         for img in [c for c in candidate_images if c]:
-            chk = subprocess.run([docker_bin, "image", "inspect", img], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=False)
-            if chk.returncode == 0:
+            chk = subprocess.run(
+                [docker_bin, "image", "inspect", "--format", "{{.Architecture}}", img],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if chk.returncode == 0 and chk.stdout.strip() in ("", host_arch):
                 chosen_image = img
                 break
         if not chosen_image:
-            # Fallback to any cached local image without a custom ENTRYPOINT or registry IP tag.
+            # Fallback to any cached local image matching host arch without custom ENTRYPOINT or IP tag.
             ls_cp = subprocess.run([docker_bin, "images", "--format", "{{.Repository}}:{{.Tag}}"], capture_output=True, text=True, timeout=5, check=False)
             for ln in (ls_cp.stdout or "").splitlines():
                 tag = ln.strip()
                 if tag and "<none>" not in tag and ":" in tag and not tag[0].isdigit():
                     ep_cp = subprocess.run(
-                        [docker_bin, "image", "inspect", "--format", "{{json .Config.Entrypoint}}", tag],
+                        [docker_bin, "image", "inspect", "--format", "{{.Architecture}}|{{json .Config.Entrypoint}}", tag],
                         capture_output=True,
                         text=True,
                         timeout=5,
                         check=False,
                     )
-                    if ep_cp.returncode == 0 and ep_cp.stdout.strip() in ("null", "[]", ""):
-                        chosen_image = tag
-                        break
+                    if ep_cp.returncode == 0:
+                        arch_part, _, ep_part = ep_cp.stdout.strip().partition("|")
+                        if arch_part == host_arch and ep_part in ("null", "[]", ""):
+                            chosen_image = tag
+                            break
         if not chosen_image:
             self.skipTest("no local cached container image for offline --network none smoke test")
 
