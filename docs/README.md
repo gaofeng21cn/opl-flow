@@ -18,6 +18,7 @@ documentation explains those authorities.
 | [AntiGravity setup](antigravity-setup.md) | Inspect and configure the AntiGravity baseline and multi-carrier Auto router |
 | [Fleet architecture](opl-fleet-architecture.md) | Distributed execution, continuity contracts, read-only workspace inventory, and consumer boundaries |
 | [Fleet GPU orchestration SSOT](fleet-gpu-orchestration-ssot.md) | v2.3 canonical contract: 4-tier heterogeneous compute mesh, Docker-like `cap`/`run` primitives, elastic scale-down & zero-starvation yield (`gpu_demand.json`), Phase 5 production hardening (PID auto-reap, desktop/gaming occupancy guard, 180s wake-wait & lock-free slow eviction), single-stack Rust consolidation & incremental SQLite audit, Tailscale popover + OrbStack-style macOS Fleet Console + Status observability, 6/6 model lock governance, thin Python SDK, 5-phase roadmap, and mandatory GPU onboarding rules |
+| [Fleet sandbox and gateway SSOT](fleet-sandbox-and-gateway-ssot.md) | Tiered `opl-fleet run` isolation (`native`/`sandbox`/`microvm`, minimal mounts, process-group and container-label reaping), `:18945` scoped capability tokens (`oplcap_<hex>` with strip-and-inject), and `<2 ms` batch route preflight (`POST /v1/batch/route`) |
 | [Fleet observation](fleet-agent-cockpit-architecture.md) | Agent, Gateway, Cockpit, and provider protocol boundaries |
 | [Browser routing](browser-tool-routing.md) | Select an operation tool from session and interaction requirements |
 
