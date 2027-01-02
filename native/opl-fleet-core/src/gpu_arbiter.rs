@@ -4386,6 +4386,7 @@ pub(crate) struct GatewayState {
     pub(crate) lease_mirror: RwLock<LeaseMirrorState>,
     pub(crate) initial_ready: (Mutex<bool>, Condvar),
     pub(crate) probe_wake: (Mutex<u64>, Condvar),
+    pub(crate) cap_tokens: Arc<crate::cap_tokens::CapabilityTokenStore>,
     pub(crate) stop: AtomicBool,
 }
 
@@ -4577,6 +4578,7 @@ impl GatewayState {
             lease_mirror: RwLock::new(LeaseMirrorState::default()),
             initial_ready: (Mutex::new(false), Condvar::new()),
             probe_wake: (Mutex::new(0), Condvar::new()),
+            cap_tokens: Arc::new(crate::cap_tokens::CapabilityTokenStore::new()),
             stop: AtomicBool::new(false),
         });
         let _ = refresh_lease_mirror_if_needed(&gw);

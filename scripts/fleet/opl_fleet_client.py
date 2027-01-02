@@ -146,6 +146,37 @@ def route_capability(capability: str, *, node: str = "auto", backend: str | None
     return doc
 
 
+def batch_route_capabilities(requests: list[dict[str, Any]], *, gateway_url: str | None = None, timeout_sec: float = 2.0) -> dict[str, Any]:
+    """Preflight up to 64 capability routes in one zero-probe call (`POST /v1/batch/route`)."""
+    st, doc = _gateway_json("POST", "/v1/batch/route", {"requests": list(requests)}, gateway_url=gateway_url, timeout_sec=timeout_sec)
+    if st != 200 or not doc.get("ok"):
+        raise FleetLeaseError(str(doc.get("message") or "batch route failed"), error_code=str(doc.get("error_code") or "batch_route_failed"), status_code=st, payload=doc)
+    return doc
+
+
+def _admin_headers(admin_token: str | None = None) -> dict[str, str]:
+    tok = admin_token if admin_token is not None else ((p := Path.home() / ".config/opl/gateway-admin.token").read_text(encoding="utf-8").strip() if p.is_file() else "")
+    return {"Authorization": f"Bearer {tok}"} if tok else {}
+
+
+def _admin_post_json(path: str, body: dict[str, Any], *, gateway_url: str | None, admin_token: str | None, timeout_sec: float, err_code: str) -> dict[str, Any]:
+    req = urllib.request.Request(f"{resolve_gateway_url(gateway_url)}{path}", data=json.dumps(body).encode("utf-8"), headers={"Accept": "application/json", "Content-Type": "application/json", **_admin_headers(admin_token)}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        doc = json.loads(exc.read().decode("utf-8", errors="replace") or "{}")
+        raise FleetLeaseError(str(doc.get("message") or f"{path} failed"), error_code=str(doc.get("error_code") or err_code), status_code=int(exc.code), payload=doc) from exc
+
+
+def issue_scoped_token(allowed_capabilities: list[str], owner_run_id: str, *, max_requests: int = 64, ttl_seconds: int = 600, gateway_url: str | None = None, admin_token: str | None = None, timeout_sec: float = 5.0) -> dict[str, Any]:
+    return _admin_post_json("/v1/tokens/issue", {"allowed_capabilities": list(allowed_capabilities), "max_requests": int(max_requests), "ttl_seconds": int(ttl_seconds), "owner_run_id": owner_run_id}, gateway_url=gateway_url, admin_token=admin_token, timeout_sec=timeout_sec, err_code="cap_token_issue_failed")
+
+
+def revoke_scoped_token(*, token_id: str | None = None, token: str | None = None, owner_run_id: str | None = None, gateway_url: str | None = None, admin_token: str | None = None, timeout_sec: float = 5.0) -> dict[str, Any]:
+    return _admin_post_json("/v1/tokens/revoke", {k: v for k, v in (("token_id", token_id), ("token", token), ("owner_run_id", owner_run_id)) if v}, gateway_url=gateway_url, admin_token=admin_token, timeout_sec=timeout_sec, err_code="cap_token_revoke_failed")
+
+
 def acquire_lease(
     capability: str, *, node: str = "auto", on_busy: str = "wait", wait_timeout_sec: int = 45, priority: int = 800,
     ttl_seconds: int = 300, owner_task: str | None = None, owner_pid: int | None = None, model: str | None = None,
@@ -197,10 +228,12 @@ def cap_proxy_url(capability: str, upstream_path: str = "", *, gateway_url: str 
 
 def cap_request(
     capability: str, method: str, upstream_path: str = "/", *, body: bytes | dict[str, Any] | list[Any] | None = None,
-    headers: dict[str, str] | None = None, lease_doc: dict[str, Any] | None = None, gateway_url: str | None = None, timeout_sec: float = 180.0,
+    headers: dict[str, str] | None = None, lease_doc: dict[str, Any] | None = None, cap_token: str | None = None, gateway_url: str | None = None, timeout_sec: float = 180.0,
 ) -> tuple[int, dict[str, str], bytes]:
     url = cap_proxy_url(capability, upstream_path, gateway_url=gateway_url)
     hdrs: dict[str, str] = dict(headers or {})
+    if cap_token:
+        hdrs.setdefault("X-Opl-Cap-Token", cap_token)
     if lease_doc is not None:
         l_obj = lease_doc.get("lease") if isinstance(lease_doc.get("lease"), dict) else lease_doc
         lid, nid = str(l_obj.get("lease_id") or ""), str(lease_doc.get("node_id") or l_obj.get("node_id") or "")

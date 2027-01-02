@@ -1,3 +1,4 @@
+mod cap_tokens;
 mod gateway;
 mod gpu_arbiter;
 mod sqlite_ffi;
@@ -82,11 +83,12 @@ enum FastCommand {
     Gateway {
         listen: String,
         max_threads: usize,
+        bridge_listen: Option<String>,
     },
     Gpu(gpu_arbiter::GpuCommand),
 }
 
-fn now_utc_micros() -> i64 {
+pub(crate) fn now_utc_micros() -> i64 {
     match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(d) => d.as_micros() as i64,
         Err(_) => 0,
@@ -296,7 +298,7 @@ fn validate_owner_task(raw: &str) -> Result<String, String> {
     Ok(raw.to_string())
 }
 
-fn constant_time_eq(a: &str, b: &str) -> bool {
+pub(crate) fn constant_time_eq(a: &str, b: &str) -> bool {
     let ab = a.as_bytes();
     let bb = b.as_bytes();
     if ab.len() != bb.len() {
@@ -309,16 +311,20 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
-fn random_hex_16() -> Result<String, String> {
+pub(crate) fn random_hex_bytes(byte_len: usize) -> Result<String, String> {
     let mut f = fs::File::open("/dev/urandom").map_err(|e| format!("urandom error: {e}"))?;
-    let mut buf = [0u8; 16];
+    let mut buf = vec![0u8; byte_len];
     f.read_exact(&mut buf)
         .map_err(|e| format!("urandom read error: {e}"))?;
-    let mut out = String::with_capacity(32);
+    let mut out = String::with_capacity(byte_len * 2);
     for byte in buf {
         out.push_str(&format!("{byte:02x}"));
     }
     Ok(out)
+}
+
+fn random_hex_16() -> Result<String, String> {
+    random_hex_bytes(16)
 }
 
 pub(crate) fn system_hostname_short() -> Result<String, String> {
@@ -1801,10 +1807,17 @@ fn parse_fast_cli(args: &[String], home: &Path) -> Result<(RootOpts, FastCommand
         "gateway" => {
             let mut listen = "127.0.0.1:18945".to_string();
             let mut max_threads: usize = 64;
+            let mut bridge_listen: Option<String> = None;
             while i < args.len() {
                 let (flag, inline) = split_flag(&args[i]);
                 match flag {
                     "--listen" => listen = next_opt_val(args, &mut i, inline)?,
+                    "--gateway-bridge-listen" => {
+                        let val = next_opt_val(args, &mut i, inline)?;
+                        if !val.trim().is_empty() {
+                            bridge_listen = Some(val.trim().to_string());
+                        }
+                    }
                     "--max-threads" => {
                         let v = next_opt_val(args, &mut i, inline)?;
                         max_threads = v
@@ -1815,7 +1828,7 @@ fn parse_fast_cli(args: &[String], home: &Path) -> Result<(RootOpts, FastCommand
                 }
                 i += 1;
             }
-            Ok((root, FastCommand::Gateway { listen, max_threads }))
+            Ok((root, FastCommand::Gateway { listen, max_threads, bridge_listen }))
         }
         _ => Err(DispatchOutcome::Fallback),
     }
@@ -2025,8 +2038,14 @@ fn run_fast(raw_args: &[String]) -> Result<(i32, Value), DispatchOutcome> {
             write_lease_cache_best_effort(&ctx.state_root, &ctrl);
             Ok((0, res))
         }
-        FastCommand::Gateway { listen, max_threads } => {
-            gateway::run_gateway_server(&ctx, has_custom_state_root, &listen, max_threads)?;
+        FastCommand::Gateway { listen, max_threads, bridge_listen } => {
+            gateway::run_gateway_server(
+                &ctx,
+                has_custom_state_root,
+                &listen,
+                max_threads,
+                bridge_listen.as_deref(),
+            )?;
             Ok((0, json!({"ok": true})))
         }
         FastCommand::Gpu(gcmd) => {

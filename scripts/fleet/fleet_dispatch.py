@@ -29,6 +29,7 @@ except ImportError:
     _resource_mod = None  # type: ignore[assignment]
 from . import fleet_burst_adapters
 from . import fleet_common
+from . import fleet_sandbox
 from . import fleet_telemetry
 from .fleet_common import EXECUTION_REQUIREMENTS_SCHEMA, FleetError, GPU_APIS, LEASE_PHASES, LEASE_WORKLOAD_CLASSES, MAX_EXECUTION_OUTPUT_BYTES, MAX_EXECUTION_REQUIREMENTS_BYTES, MAX_NODE_SLOTS, PREEMPTIBLE_WORKLOAD_CLASSES, REMOTE_EXECUTION_TIMEOUT_SECONDS, REMOTE_EXECUTOR, dispatch_adapter, normalize_node_id, parse_requirements, parse_utc, run, utc_now
 from .fleet_control import control_commit, manifest, node_registry, remote_asset_catalog
@@ -722,6 +723,7 @@ def execute_ssh_session(
     timeout_seconds: int,
     stdin_text: str | None = None,
     allow_local: bool = False,
+    isolation_spec: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if not 1 <= timeout_seconds <= REMOTE_EXECUTION_TIMEOUT_SECONDS:
         raise FleetError("SSH execution timeout is invalid")
@@ -744,6 +746,7 @@ def execute_ssh_session(
         "timeout_seconds": timeout_seconds,
         "output_limit": MAX_EXECUTION_OUTPUT_BYTES,
         "stdin_text": stdin_text,
+        **({"isolation": isolation_spec} if isolation_spec is not None else {}),
     }
     command = f"python3 -c {shlex.quote(REMOTE_EXECUTOR)}"
     invocation = (
@@ -1032,64 +1035,12 @@ def _run_local_argv(
     cwd: str | None,
     timeout_seconds: int,
 ) -> dict[str, Any]:
-    started_at = utc_now().astimezone(dt.timezone.utc).isoformat()
-    resolved_cwd = os.path.expanduser(cwd) if cwd else None
-    t0 = time.monotonic()
-    ru_before = _child_rusage()
-    try:
-        completed = subprocess.run(
-            argv,
-            cwd=resolved_cwd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_seconds,
-            check=False,
-        )
-        timed_out = False
-        exit_code: int | None = completed.returncode
-        raw_out = completed.stdout or ""
-        raw_err = completed.stderr or ""
-    except subprocess.TimeoutExpired as exc:
-        timed_out = True
-        exit_code = None
-        raw_out = (exc.stdout or "") if isinstance(exc.stdout, str) else ((exc.stdout or b"").decode("utf-8", errors="replace"))
-        raw_err = (exc.stderr or "") if isinstance(exc.stderr, str) else ((exc.stderr or b"").decode("utf-8", errors="replace"))
-    exec_ms = max(0, int(round((time.monotonic() - t0) * 1000)))
-    ru_after = _child_rusage()
-    peak_rss_mb: float | None = None
-    cpu_user_ms: int | None = None
-    cpu_sys_ms: int | None = None
-    if ru_before is not None and ru_after is not None:
-        cpu_user_ms = max(0, int(round((ru_after[0] - ru_before[0]) * 1000)))
-        cpu_sys_ms = max(0, int(round((ru_after[1] - ru_before[1]) * 1000)))
-        if ru_after[2] > 0:
-            div = (1024.0 * 1024.0) if platform.system().lower() == "darwin" else 1024.0
-            peak_rss_mb = round(ru_after[2] / div, 2)
-    load_1m: float | None = None
-    if hasattr(os, "getloadavg"):
-        try:
-            load_1m = round(float(os.getloadavg()[0]), 2)
-        except OSError:
-            load_1m = None
-    limit = MAX_EXECUTION_OUTPUT_BYTES
-    return {
-        "schema": "codex_fleet_ssh_execution_result.v1",
-        "started_at": started_at,
-        "finished_at": utc_now().astimezone(dt.timezone.utc).isoformat(),
-        "exit_code": exit_code,
-        "timed_out": timed_out,
-        "stdout": raw_out[:limit],
-        "stderr": raw_err[:limit],
-        "stdout_truncated": len(raw_out.encode("utf-8")) > limit,
-        "stderr_truncated": len(raw_err.encode("utf-8")) > limit,
-        "exec_ms": exec_ms,
-        "peak_rss_mb": peak_rss_mb,
-        "cpu_user_ms": cpu_user_ms,
-        "cpu_sys_ms": cpu_sys_ms,
-        "load_1m": load_1m,
-    }
+    return fleet_sandbox.run_with_process_group(
+        argv,
+        cwd=cwd,
+        timeout_seconds=timeout_seconds,
+        output_limit=MAX_EXECUTION_OUTPUT_BYTES,
+    )
 
 
 def _doctor_matches_run_requirements(
@@ -1313,6 +1264,13 @@ def fleet_run_pool(
     fallback_local: bool = False,
     dry_run: bool = False,
     state_root: Path | None = None,
+    isolation: str = "native",
+    network: str | None = None,
+    mount_ro: list[str] | tuple[str, ...] | None = None,
+    mount_rw: list[str] | tuple[str, ...] | None = None,
+    profile: str | None = None,
+    cap_allow: str | list[str] | tuple[str, ...] | None = None,
+    cap_max_requests: int | None = None,
     burst_env: dict[str, str] | None = None,
     hpc_precheck_fn: Any | None = None,
     burst_exec_fn: Any | None = None,
@@ -1337,9 +1295,19 @@ def fleet_run_pool(
         raise FleetError("run slots must be between 1 and 64")
     parsed_exclusive_tags = normalize_exclusive_tags(exclusive_tags)
 
-    controller_guard()
     run_id = f"run-{uuid.uuid4().hex[:8]}"
     run_started_at = utc_now().astimezone(dt.timezone.utc).isoformat()
+    iso_spec = fleet_sandbox.normalize_isolation_options(
+        isolation=isolation,
+        network=network,
+        mount_ro=mount_ro,
+        mount_rw=mount_rw,
+        profile=profile,
+        cap_allow=cap_allow,
+        cap_max_requests=cap_max_requests,
+        run_id=run_id,
+        timeout_seconds=timeout_seconds,
+    )
     required_set = parse_requirements(requires)
     if gpu_api != "any":
         required_set.update({gpu_api, "gpu"})
@@ -1353,6 +1321,104 @@ def fleet_run_pool(
     )
     prefer_set = explicit_prefer or auto_prefer
     auto_prefer_applied = bool(not explicit_prefer and auto_prefer)
+
+    if iso_spec.mode in ("sandbox", "microvm"):
+        if node_id and node_id not in ("local",):
+            execution = execute_ssh_session(
+                node_id,
+                argv=argv,
+                cwd=cwd,
+                timeout_seconds=timeout_seconds,
+                isolation_spec={
+                    "mode": iso_spec.mode,
+                    "network": iso_spec.network,
+                    "profile": iso_spec.profile,
+                },
+            )
+            res = execution.get("result") or {}
+            return {
+                "schema": "opl_fleet_run.v1",
+                "run_id": run_id,
+                "status": "failed",
+                "executed_on": node_id,
+                "fallback": False,
+                "error_code": "isolation_not_supported_on_node",
+                "execution": res if execution.get("known") else None,
+                "transport": None if execution.get("known") else execution,
+                "isolation": {
+                    "requested_mode": iso_spec.mode,
+                    "backend": None,
+                    "network": iso_spec.network,
+                    "profile": iso_spec.profile,
+                    "mounts_ro_count": sum(1 for m in iso_spec.mounts if m.readonly),
+                    "mounts_rw_count": sum(1 for m in iso_spec.mounts if not m.readonly),
+                    "cap_token_id": None,
+                    "cap_allow": list(iso_spec.cap_allow),
+                    "container_cleaned": False,
+                    "degraded": False,
+                },
+            }
+        backend = fleet_sandbox.detect_isolation_backend(iso_spec.mode)
+        if dry_run:
+            return {
+                "schema": "opl_fleet_run.v1",
+                "run_id": None,
+                "status": "planned_sandbox",
+                "executed_on": "local",
+                "fallback": False,
+                "isolation": {
+                    "requested_mode": iso_spec.mode,
+                    "backend": backend.backend,
+                    "network": iso_spec.network,
+                    "profile": iso_spec.profile,
+                    "mounts_ro_count": sum(1 for m in iso_spec.mounts if m.readonly),
+                    "mounts_rw_count": sum(1 for m in iso_spec.mounts if not m.readonly),
+                    "cap_token_id": None,
+                    "cap_allow": list(iso_spec.cap_allow),
+                    "container_cleaned": False,
+                    "degraded": False,
+                },
+            }
+        exec_res, iso_meta = fleet_sandbox.execute_sandboxed(
+            iso_spec,
+            argv,
+            backend_override=backend,
+        )
+        status = "completed" if exec_res["exit_code"] == 0 and not exec_res["timed_out"] else "failed"
+        _record_fleet_run_history(
+            state_root=state_root,
+            run_id=run_id,
+            dispatch_id=None,
+            status=status,
+            executed_on="local",
+            fallback=False,
+            argv=argv,
+            cwd=cwd,
+            requires=required_set,
+            prefer=prefer_set,
+            auto_prefer_applied=auto_prefer_applied,
+            score=None,
+            started_at=str(exec_res.get("started_at") or run_started_at),
+            finished_at=str(exec_res.get("finished_at") or utc_now().astimezone(dt.timezone.utc).isoformat()),
+            exit_code=exec_res.get("exit_code"),
+            timed_out=bool(exec_res.get("timed_out")),
+            skipped=[],
+            route_channel=f"local:{iso_spec.mode}",
+            exec_result=exec_res,
+        )
+        return {
+            "schema": "opl_fleet_run.v1",
+            "run_id": run_id,
+            "status": status,
+            "executed_on": "local",
+            "fallback": False,
+            "lease_released": None,
+            "execution": exec_res,
+            "isolation": iso_meta,
+            "skipped": [],
+        }
+
+    controller_guard()
 
     manifest_doc = manifest()
     routes_doc = read_routes()
