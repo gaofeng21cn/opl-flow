@@ -460,4 +460,5 @@ opl-fleet run --prefer gpu [--tier auto|lan|hpc|colab] [--min-vram-gb N] -- <com
 
 - 通用 Fleet 分布式控制面、Flagship 与 runner 定位见 [OPL Fleet Product And Architecture](opl-fleet-architecture.md)。
 - 通用 Agent / Gateway / Cockpit 遥测与只读观察边界见 [OPL Fleet Agent And Cockpit](fleet-agent-cockpit-architecture.md)。
+- `opl-fleet run` 分级隔离执行契约（`native`/`sandbox`/`microvm`）、`:18945` 网关短时作用域能力令牌（`oplcap_<hex>`）与批量路由预检（`POST /v1/batch/route`）见 [OPL Fleet 分级隔离执行与 Gateway 安全强化 SSOT](fleet-sandbox-and-gateway-ssot.md)。
 - 本文唯一持有**跨仓异构算力/GPU/VRAM 仲裁协议、Rust 单栈热路径性能架构、双屏展示契约、能力与模型版本治理、分期演进路线图及新项目准入规范**；各业务仓仅通过链接引用本文，禁止拷贝协议副本。
