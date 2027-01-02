@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "gemini-supervisor",
   "displayName": "Gemini Supervisor",
-  "version": "1.2.17",
+  "version": "1.2.18",
   "description": "Dispatch and supervise local Gemini.app (Carbon) tasks through OPL Fleet Bridge's zero-focus-steal AX dispatcher and zero-popup-exec callback bridge, with reactive wait, mid-task Q&A, and between-turn Antigravity hooks.",
   "author": "One Person Lab",
   "homepage": "https://github.com/gaofeng21cn/opl-fleet-bridge",

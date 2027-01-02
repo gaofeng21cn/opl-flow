@@ -87,6 +87,7 @@ class OplAntigravityTests(unittest.TestCase):
         self.assertGreaterEqual(sup_ver, (1, 5, 4))
         gem_bundled = REPO_ROOT / "assets" / "antigravity-plugins" / "gemini-supervisor"
         self.assertTrue((gem_bundled / "plugin.json").is_file())
+        self.assertTrue((gem_bundled / "rules" / "AGENTS.md").is_file())
         self.assertTrue((gem_bundled / "hooks" / "gemini-hook.mjs").is_file())
         self.assertTrue((gem_bundled / "skills" / "gemini-supervisor" / "scripts" / "gemini-ctl.mjs").is_file())
 
