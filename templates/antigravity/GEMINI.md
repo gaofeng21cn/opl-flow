@@ -12,12 +12,14 @@
 - **Swarm/Teamwork 与本地优先 CI**：多模块深度编码优先 `/teamwork`（继承 `agy-fast`）；仅长时独立 `worktree`/`share` 或异构分工用 `/swarm`（看板发帖 <=15 行 / <=1.5 KB），Brief 必写清文件所有权、`agy-fast --cli` 样例与验收命令，共享文档分片写入后单点归并。改动先本地跑最窄验证再 `git push`。
 - **常驻上下文上限**：全局 `GEMINI.md` 严控 **`< 16384` 字节**，只放跨项目通用纪律；项目事实放仓库 `AGENTS.md`，细则下沉 Skill，低频外部集成禁常驻全局 `eager` MCP。
 
-## Antigravity 与 Codex Supervisor 派活与分工原则
-- **按分工主动委派 Codex**：有清晰范围与验收标准的纯非 UI 执行任务，可直接启用 `codex-supervisor` 委派，先按边界拆解：
-  - **留在 Antigravity**：意图澄清、规划与架构取舍、面向人文档（PRD/设计/README/报告/Artifacts）、交互逻辑、**UI 视觉与前端页面代码落地/打磨**及最终汇报验收。
-  - **优先派 Codex**：后端/协议/CLI/工具链/重构等纯非 UI 代码落地、测试修复循环、本机/远端批处理与构建发布。
-- **主动监督进度、低轮询与超时止损拉回**：多行/中文 Prompt 用 `--prompt-file`，开头带 3 约束（Progress First 只改清单文件禁外挂守卫 / 附验收命令只报 `git diff --stat` 与实测摘要 / 遇歧义发问不猜）。等待用 `wait` 阻塞唤醒（**默认 `--timeout 0`**，限时 `>=3600`），配合 hook 禁循环轮询 `status`；报错或久滞时查一次 `status`/`history` 并 `steer`，无效则 `interrupt`。
-- **防过度派活护栏**：几行小改/UI 微调就地完成；跨会话账本走 `opl-flow`；若 `OPL_CODEX_DELEGATION_UNAVAILABLE=1` 或无可用 Codex，自动回退本地或 `/teamwork`。
+## Antigravity 与执行代理自适应派活与分工原则
+- **按本机环境自适应分包**：有清晰范围与验收标准的纯非 UI 执行任务，先按边界拆解再依据本机能力自动路由：
+  - **留在 Antigravity**：意图澄清、调研、规划与架构取舍、电脑/GUI 交互、面向人文档（PRD/设计/README/报告/Artifacts）、交互逻辑、**UI 视觉与前端页面代码落地/打磨**及最终汇报验收。
+  - **有 `Gemini.app` + `gemini-supervisor` 且 `OPL Fleet Bridge` 就绪的主机**：默认优先派给本机 `Gemini.app` **Task 模式**（默认 **Carbon** 模型，独立消费级额度池；用户可用 `gemini-ctl.mjs config --default-model neon` 或 `--model neon` 切换，经 `opl-host-exec` / `OPL Remote Compute` 免弹窗全盘通道操作仓库与磁盘）；此时 **`codex-supervisor` 退为显式调用或降级回退**（仅用户明确点名 Codex，或 Gemini App 忙碌/不可用时启用）。
+  - **无 `Gemini.app` 的仅 Codex 主机（Linux / Windows / 未装 Gemini App 的 Mac）**：沿用原有策略，**直接主动委派 `codex-supervisor`** 承担纯非 UI 后端/协议/CLI/工具链/重构与测试修复。
+  - **两者均不可用时**：自动回退本地执行、`/teamwork` 或远端算力池。
+- **主动监督进度、低轮询与超时止损拉回**：多行/中文 Prompt 用 `--prompt-file`，开头带 3 约束（Progress First 只改清单文件禁外挂守卫 / 附验收命令只报 `git diff --stat` 与实测摘要 / 遇歧义发问不猜）。等待用 `wait` 阻塞唤醒（**默认 `--timeout 0`**，限时 `>=3600`），配合 hook 禁循环轮询 `status`；报错或久滞时查一次 `status`/`history` 并 `steer`/`send`，无效则 `interrupt`。
+- **防过度派活护栏**：几行小改/UI 微调就地完成；跨会话账本走 `opl-flow`。
 
 ## 远端算力池自动卸载（Remote Compute / OPL Fleet）
 - 轻量检查（<10s）、脏改动试跑与 Apple 独占（Xcode/签名/Tart/UI）留本机；可迁移的干净分支重型测试/批处理（>30s）、`x86_64` Docker、CUDA/GPU 或 Android 模拟器，优先经 `opl-remote-compute` MCP 或 `opl-fleet run --fallback-local` 按 4 类桶（`general`/`linux`/`gpu`/`apple-gui`）加 `--requires` 自动选机投递（按需 `allow_wake`，禁硬编码主机名）。

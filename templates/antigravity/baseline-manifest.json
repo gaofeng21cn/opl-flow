@@ -49,6 +49,17 @@
       "daemon_script_rel": "config/plugins/codex-supervisor/skills/codex-supervisor/scripts/bridge-daemon.mjs",
       "default_enabled": true,
       "required": false
+    },
+    {
+      "id": "gemini-supervisor",
+      "role": "gemini_app_task_delegation_and_supervision",
+      "source": "https://github.com/gaofeng21cn/opl-fleet-bridge",
+      "bundled_path": "assets/antigravity-plugins/gemini-supervisor",
+      "ctl_script_rel": "config/plugins/gemini-supervisor/skills/gemini-supervisor/scripts/gemini-ctl.mjs",
+      "platform": "darwin",
+      "requires_gemini_app": true,
+      "default_enabled": true,
+      "required": false
     }
   ],
   "skills": [

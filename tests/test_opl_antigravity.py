@@ -49,18 +49,22 @@ class OplAntigravityTests(unittest.TestCase):
         plugins_by_id = {p["id"]: p for p in manifest["plugins"]}
         self.assertIn("codex-supervisor", plugins_by_id)
         self.assertFalse(plugins_by_id["codex-supervisor"]["required"])
+        self.assertIn("gemini-supervisor", plugins_by_id)
+        self.assertFalse(plugins_by_id["gemini-supervisor"]["required"])
+        self.assertTrue(plugins_by_id["gemini-supervisor"].get("requires_gemini_app"))
         for rule in manifest["rules"]:
             tpl = REPO_ROOT / rule["template_path"]
             self.assertTrue(tpl.is_file(), f"missing template {tpl}")
             self.assertLess(tpl.stat().st_size, manifest["rule_budgets"]["warn_bytes"])
         gemini_tpl = (REPO_ROOT / "templates/antigravity/GEMINI.md").read_text(encoding="utf-8")
-        self.assertIn("Antigravity 与 Codex Supervisor 派活与分工原则", gemini_tpl)
-        self.assertIn("按分工主动委派 Codex", gemini_tpl)
+        self.assertIn("Antigravity 与执行代理自适应派活与分工原则", gemini_tpl)
+        self.assertIn("按本机环境自适应分包", gemini_tpl)
+        self.assertIn("直接主动委派 `codex-supervisor`", gemini_tpl)
         self.assertIn("前端页面代码落地", gemini_tpl)
         self.assertIn("主动监督进度、低轮询与超时止损拉回", gemini_tpl)
         dual = next(skill for skill in manifest["skills"] if skill["id"] == "opl-flow-dual-carrier")
         dual_tpl = (REPO_ROOT / dual["template_path"]).read_text(encoding="utf-8")
-        self.assertIn("Proactive role-based Codex delegation", dual_tpl)
+        self.assertIn("Host-adaptive backend delegation", dual_tpl)
         self.assertIn("frontend UI implementation/polish", dual_tpl)
         for skill in manifest["skills"]:
             if skill["source"] == "bundled_template":
@@ -81,6 +85,10 @@ class OplAntigravityTests(unittest.TestCase):
         sup_ver = opl_antigravity._parse_semver(opl_antigravity._read_plugin_version(sup_bundled))
         self.assertIsNotNone(sup_ver)
         self.assertGreaterEqual(sup_ver, (1, 5, 4))
+        gem_bundled = REPO_ROOT / "assets" / "antigravity-plugins" / "gemini-supervisor"
+        self.assertTrue((gem_bundled / "plugin.json").is_file())
+        self.assertTrue((gem_bundled / "hooks" / "gemini-hook.mjs").is_file())
+        self.assertTrue((gem_bundled / "skills" / "gemini-supervisor" / "scripts" / "gemini-ctl.mjs").is_file())
 
     def test_dry_run_makes_zero_mutations(self) -> None:
         self._seed_agy_fast_plugin()
@@ -235,16 +243,17 @@ class OplAntigravityTests(unittest.TestCase):
         cfg_path = self.gemini_home / "config" / "config.json"
         cfg_before = json.loads(cfg_path.read_text(encoding="utf-8"))
 
-        receipt = opl_antigravity.antigravity_apply(
-            gemini_home=self.gemini_home,
-            agents_home=self.agents_home,
-            root=REPO_ROOT,
-            dry_run=False,
-            with_weekly_audit=True,
-            cron_tz="Asia/Shanghai",
-            schedule="0 9 * * 1",
-            run_plugin_doctor=False,
-        )
+        with patch.object(opl_antigravity, "_is_gemini_app_installed", return_value=False):
+            receipt = opl_antigravity.antigravity_apply(
+                gemini_home=self.gemini_home,
+                agents_home=self.agents_home,
+                root=REPO_ROOT,
+                dry_run=False,
+                with_weekly_audit=True,
+                cron_tz="Asia/Shanghai",
+                schedule="0 9 * * 1",
+                run_plugin_doctor=False,
+            )
         cfg_after = json.loads(cfg_path.read_text(encoding="utf-8"))
         self.assertEqual(cfg_after.pop("plugins"), {**cfg_before.pop("plugins"), "codex-supervisor": {"enabled": True}})
         self.assertEqual(cfg_after, cfg_before)
@@ -899,6 +908,58 @@ class OplAntigravityTests(unittest.TestCase):
         self.assertTrue((sup_dir / "sidecars" / "codex_panel" / "index.html").is_file())
         self.assertTrue(upg["backups"])
         self.assertFalse(upg["doctor_readback"]["planes"]["optional_enhancements"]["codex_supervisor_outdated"])
+
+    def test_adaptive_routing_prefers_gemini_supervisor_when_gemini_app_and_dispatcher_ready(self) -> None:
+        host_state = self.root / ".local" / "state" / "opl-fleet" / "host"
+        sup_state = self.root / ".local" / "state" / "opl-fleet" / "gemini-supervisor"
+        host_state.mkdir(parents=True, exist_ok=True)
+        sup_state.mkdir(parents=True, exist_ok=True)
+        (host_state / "gemini-dispatcher-state.json").write_text(
+            json.dumps({"is_running": True, "accessibility_trusted": True}),
+            encoding="utf-8",
+        )
+        (sup_state / "config.json").write_text(
+            json.dumps({"default_model": "neon", "require_task_mode": True}),
+            encoding="utf-8",
+        )
+        with patch.object(opl_antigravity, "_is_gemini_app_installed", return_value=True):
+            applied = opl_antigravity.antigravity_apply(
+                gemini_home=self.gemini_home,
+                agents_home=self.agents_home,
+                root=REPO_ROOT,
+                dry_run=False,
+                run_plugin_doctor=False,
+            )
+            doc = applied["doctor_readback"]
+        gem_action = next(a for a in applied["actions"] if a["target"] == "plugin:gemini-supervisor")
+        self.assertEqual(gem_action["detail"]["source"], "bundled_payload")
+        opt = doc["planes"]["optional_enhancements"]
+        self.assertTrue(opt["gemini_app_installed"])
+        self.assertTrue(opt["gemini_supervisor_installed"])
+        self.assertTrue(opt["gemini_supervisor_enabled"])
+        self.assertTrue(opt["gemini_ax_dispatcher_ready"])
+        self.assertEqual(opt["gemini_supervisor_default_model"], "neon")
+        self.assertEqual(opt["effective_backend_executor"], "gemini-supervisor")
+        self.assertEqual(opt["codex_supervisor_mode"], "explicit_or_fallback")
+
+    def test_adaptive_routing_falls_back_to_proactive_codex_when_gemini_app_absent(self) -> None:
+        with patch.object(opl_antigravity, "_is_gemini_app_installed", return_value=False):
+            applied = opl_antigravity.antigravity_apply(
+                gemini_home=self.gemini_home,
+                agents_home=self.agents_home,
+                root=REPO_ROOT,
+                dry_run=False,
+                run_plugin_doctor=False,
+            )
+            doc = applied["doctor_readback"]
+        targets = {a["target"] for a in applied["actions"]}
+        self.assertNotIn("plugin:gemini-supervisor", targets)
+        self.assertFalse((self.gemini_home / "config" / "plugins" / "gemini-supervisor").exists())
+        opt = doc["planes"]["optional_enhancements"]
+        self.assertFalse(opt["gemini_app_installed"])
+        self.assertEqual(opt["effective_backend_executor"], "codex-supervisor")
+        self.assertEqual(opt["codex_supervisor_mode"], "proactive_default")
+        self.assertFalse(any("gemini-supervisor" in f for f in doc["findings"]))
 
 
 if __name__ == "__main__":

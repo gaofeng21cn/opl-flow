@@ -810,6 +810,44 @@ def antigravity_doctor(
         codex_sup_dir / "skills" / "codex-supervisor" / "scripts" / "codex-ctl.mjs"
     ).is_file()
 
+    host_home = ghome.parent
+    gemini_app_installed = _is_gemini_app_installed(host_home)
+    gemini_sup_dir = ghome / "config" / "plugins" / "gemini-supervisor"
+    gemini_supervisor_installed = (gemini_sup_dir / "plugin.json").is_file()
+    gemini_supervisor_enabled = _is_plugin_enabled(plugins_cfg, "gemini-supervisor", gemini_supervisor_installed)
+    gemini_supervisor_version = _read_plugin_version(gemini_sup_dir) if gemini_supervisor_installed else None
+    gemini_sup_entry = next((p for p in manifest["plugins"] if p.get("id") == "gemini-supervisor"), {})
+    gemini_sup_bundled_rel = gemini_sup_entry.get("bundled_path")
+    gemini_supervisor_bundled_version = (
+        _read_plugin_version(base / gemini_sup_bundled_rel) if gemini_sup_bundled_rel else None
+    )
+    gs_iv = _parse_semver(gemini_supervisor_version)
+    gs_bv = _parse_semver(gemini_supervisor_bundled_version)
+    gemini_supervisor_outdated = bool(
+        gemini_supervisor_installed and gs_iv is not None and gs_bv is not None and gs_iv < gs_bv
+    )
+    gemini_supervisor_ctl_present = (
+        gemini_sup_dir / "skills" / "gemini-supervisor" / "scripts" / "gemini-ctl.mjs"
+    ).is_file()
+    gemini_ax_dispatcher_ready = _read_gemini_ax_dispatcher_ready(host_home) if gemini_app_installed else False
+    gemini_supervisor_default_model = _read_gemini_supervisor_default_model(host_home)
+    gemini_supervisor_ready = bool(
+        gemini_app_installed
+        and gemini_supervisor_enabled
+        and gemini_supervisor_ctl_present
+        and gemini_ax_dispatcher_ready
+    )
+    codex_supervisor_ready = bool(codex_supervisor_enabled and codex_supervisor_ctl_present)
+    if gemini_supervisor_ready:
+        effective_backend_executor = "gemini-supervisor"
+        codex_supervisor_mode = "explicit_or_fallback"
+    elif codex_supervisor_ready:
+        effective_backend_executor = "codex-supervisor"
+        codex_supervisor_mode = "proactive_default"
+    else:
+        effective_backend_executor = "local"
+        codex_supervisor_mode = "unavailable"
+
     # Rules status
     rules_state: dict[str, Any] = {}
     for rule in manifest["rules"]:
@@ -966,11 +1004,11 @@ def antigravity_doctor(
     if codex_supervisor_installed and not codex_supervisor_enabled:
         findings.append("Optional plugin 'codex-supervisor' is installed but disabled in config.json.")
         recommended_actions.append(
-            "Enable 'codex-supervisor' in AntiGravity Plugins Manager or `agy plugin enable codex-supervisor` when proactive role-based Codex delegation is needed."
+            "Enable 'codex-supervisor' in AntiGravity Plugins Manager or `agy plugin enable codex-supervisor` when Codex delegation/fallback is needed."
         )
     elif not codex_supervisor_installed and shutil.which("codex"):
         recommended_actions.append(
-            "Optional: install bundled 'codex-supervisor' via `python3 scripts/opl_workflow.py antigravity apply --json` for proactive role-based Codex delegation."
+            "Optional: install bundled 'codex-supervisor' via `python3 scripts/opl_workflow.py antigravity apply --json` for Codex delegation/fallback."
         )
 
     if codex_supervisor_installed and codex_supervisor_outdated:
@@ -980,6 +1018,28 @@ def antigravity_doctor(
         recommended_actions.append(
             f"Run `python3 scripts/opl_workflow.py antigravity apply --json` to upgrade bundled codex-supervisor to {codex_supervisor_bundled_version}."
         )
+
+    if gemini_app_installed:
+        if gemini_supervisor_installed and not gemini_supervisor_enabled:
+            findings.append("Plugin 'gemini-supervisor' is installed on a Gemini.app host but disabled in config.json.")
+            recommended_actions.append(
+                "Enable 'gemini-supervisor' in AntiGravity Plugins Manager or `agy plugin enable gemini-supervisor` to route backend tasks to Gemini.app Task mode."
+            )
+        elif not gemini_supervisor_installed:
+            recommended_actions.append(
+                "Run `python3 scripts/opl_workflow.py antigravity apply --json` to install bundled 'gemini-supervisor' for Gemini.app Task mode delegation."
+            )
+        elif gemini_supervisor_outdated:
+            findings.append(
+                f"Plugin 'gemini-supervisor' is at {gemini_supervisor_version}, behind bundled baseline {gemini_supervisor_bundled_version}."
+            )
+            recommended_actions.append(
+                f"Run `python3 scripts/opl_workflow.py antigravity apply --json` to upgrade bundled gemini-supervisor to {gemini_supervisor_bundled_version}."
+            )
+        elif gemini_supervisor_enabled and not gemini_ax_dispatcher_ready:
+            recommended_actions.append(
+                "Ensure OPL Fleet Bridge.app is running with Accessibility granted so gemini-supervisor can dispatch to Gemini.app Task mode without stealing focus."
+            )
 
     if impeccable_shared and not impeccable_installed:
         recommended_actions.append(
@@ -1054,6 +1114,18 @@ def antigravity_doctor(
                 "codex_supervisor_bundled_version": codex_supervisor_bundled_version,
                 "codex_supervisor_outdated": codex_supervisor_outdated,
                 "codex_supervisor_ctl_present": codex_supervisor_ctl_present,
+                "codex_supervisor_mode": codex_supervisor_mode,
+                "gemini_app_installed": gemini_app_installed,
+                "gemini_supervisor_installed": gemini_supervisor_installed,
+                "gemini_supervisor_enabled": gemini_supervisor_enabled,
+                "gemini_supervisor_version": gemini_supervisor_version,
+                "gemini_supervisor_bundled_version": gemini_supervisor_bundled_version,
+                "gemini_supervisor_outdated": gemini_supervisor_outdated,
+                "gemini_supervisor_ctl_present": gemini_supervisor_ctl_present,
+                "gemini_ax_dispatcher_ready": gemini_ax_dispatcher_ready,
+                "gemini_supervisor_default_model": gemini_supervisor_default_model,
+                "gemini_supervisor_ready": gemini_supervisor_ready,
+                "effective_backend_executor": effective_backend_executor,
                 "impeccable_installed": impeccable_installed,
                 "impeccable_shared_available": impeccable_shared,
                 "pretool_guard_present": pretool_guard_present,
@@ -1073,6 +1145,42 @@ def antigravity_doctor(
         "findings": findings,
         "recommended_actions": recommended_actions,
     }
+
+
+def _is_gemini_app_installed(home_dir: Path | None = None) -> bool:
+    """Return True when Gemini.app is installed on macOS."""
+    if sys.platform != "darwin":
+        return False
+    base_home = home_dir or Path.home()
+    return any(
+        candidate.is_dir()
+        for candidate in (Path("/Applications/Gemini.app"), base_home / "Applications" / "Gemini.app")
+    )
+
+
+def _read_gemini_ax_dispatcher_ready(home_dir: Path) -> bool:
+    """Return True when OPL Fleet Bridge's Gemini AX dispatcher is live and AX-trusted."""
+    state_path = home_dir / ".local" / "state" / "opl-fleet" / "host" / "gemini-dispatcher-state.json"
+    if not state_path.is_file():
+        return False
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+        return isinstance(data, dict) and data.get("is_running") is True and data.get("accessibility_trusted") is True
+    except Exception:
+        return False
+
+
+def _read_gemini_supervisor_default_model(home_dir: Path) -> str:
+    """Return persisted default model for gemini-supervisor (defaults to 'carbon')."""
+    cfg_path = home_dir / ".local" / "state" / "opl-fleet" / "gemini-supervisor" / "config.json"
+    if not cfg_path.is_file():
+        return "carbon"
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        val = data.get("default_model") if isinstance(data, dict) else None
+        return val.strip().lower() if isinstance(val, str) and val.strip() else "carbon"
+    except Exception:
+        return "carbon"
 
 
 def _is_plugin_enabled(plugins_cfg: dict[str, Any], plugin_id: str, installed: bool) -> bool:
@@ -1432,6 +1540,8 @@ def antigravity_apply(
     planned_plugins: set[str] = set()
     for plugin in manifest["plugins"]:
         pid = plugin["id"]
+        if plugin.get("requires_gemini_app") and not _is_gemini_app_installed(ghome.parent):
+            continue
         pdir = ghome / "config" / "plugins" / pid
         bundled_path = plugin.get("bundled_path")
         bundled = base / bundled_path if bundled_path else None

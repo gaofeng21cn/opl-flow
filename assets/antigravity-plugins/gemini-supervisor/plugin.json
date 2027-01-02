@@ -1,0 +1,25 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "gemini-supervisor",
+  "displayName": "Gemini Supervisor",
+  "version": "1.2.17",
+  "description": "Dispatch and supervise local Gemini.app (Carbon) tasks through OPL Fleet Bridge's zero-focus-steal AX dispatcher and zero-popup-exec callback bridge, with reactive wait, mid-task Q&A, and between-turn Antigravity hooks.",
+  "author": "One Person Lab",
+  "homepage": "https://github.com/gaofeng21cn/opl-fleet-bridge",
+  "repository": "https://github.com/gaofeng21cn/opl-fleet-bridge",
+  "license": "Apache-2.0",
+  "keywords": [
+    "gemini",
+    "carbon",
+    "supervisor",
+    "opl-fleet-bridge",
+    "zero-popup",
+    "subagent"
+  ],
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "检查本机 Gemini App 工兵窗口状态并派 Carbon 完成当前仓库改造",
+    "把纯编码和单测任务派给本机 Gemini App，你在 Antigravity 里负责调研与验收",
+    "查看正在运行的 Gemini App 任务进度并回复提问"
+  ]
+}
