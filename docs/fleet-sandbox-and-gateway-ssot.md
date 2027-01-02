@@ -3,7 +3,7 @@
 Owner: `OPL Flow`
 Purpose: `fleet_sandbox_execution_and_gateway_security_ssot`
 Version: `v1.0`
-State: `implemented_phase_a`（`PR #176` `7851e45` + `PR #177` `cd99b45` 已合入 `main`；Phase B 运维部署与跨仓联调待推进）
+State: `implemented_phase_a_and_b_partial`（Phase A `PR #176` `7851e45` + `PR #177` `cd99b45` 已合入 `main`；Phase B 本机 `:18945`/`:18946` 网关上线、`POST /v1/batch/route` 批内缓存优化与 `reconcile_orphan_sandboxes` 落地中；跨仓联调与远端节点隔离待推进）
 Machine boundary: 本文定义 `opl-fleet run` 分级隔离执行契约（`native` / `sandbox` / `microvm`）与 `:18945` L2 推理/媒体网关两大强化能力（短时作用域能力令牌 `oplcap_<hex>`、批量路由预检 `POST /v1/batch/route`）的唯一权威规范。当前仓库源码、契约测试与运行态回读决定已落地行为；本文记录**已落地基线（Phase A）**与**下一阶段计划（Phase B）**。
 
 ## 1. 定位与边界
@@ -26,10 +26,10 @@ Machine boundary: 本文定义 `opl-fleet run` 分级隔离执行契约（`nativ
 | 网关管理面回环校验与网桥监听 | **Phase A 已落地** (`PR #177`) | `handle_connection` 强校验 `peer_addr().ip().is_loopback()`、拒绝转发头与 `oplcap_...` 自调用，并支持可选 `gateway-admin.token` 校验及 `--gateway-bridge-listen` 容器网桥监听器（配合 `OPL_FLEET_GATEWAY_BRIDGE_URL` / `OPL_FLEET_GATEWAY_NETWORK`，网桥侧仅开放代理路由并强制令牌） |
 | 密码学与计时原语 | **Phase A 已落地** (`PR #177`) | `native/opl-fleet-core/src/main.rs` 导出 `now_utc_micros`、`constant_time_eq` 与 `random_hex_bytes(byte_len)`（复用 `/dev/urandom`），`Cargo.toml` 保持零新增重依赖（仅 `libc = "0.2"` + `serde_json = "1.0"`） |
 | Python 薄 SDK 扩展 | **Phase A 已落地** (`PR #177`) | `scripts/fleet/opl_fleet_client.py`（442 行，严守 `<= 450` 行）新增 `issue_scoped_token`、`revoke_scoped_token`、`batch_route_capabilities` 与 `cap_request(..., cap_token=...)` |
-| 本机 `:18945` 网关上线部署 | **Phase B 待落地** | 编译发布态 `opl-fleet-core gateway` 上线本机常驻监听（按需开启 `--gateway-bridge-listen` 与 `OPL_FLEET_GATEWAY_BRIDGE_URL`），完成回环/网桥真实流量冒烟验收 |
+| 本机 `:18945` 网关上线部署 | **Phase B 已验证** | 发布态 `opl-fleet-core gateway`（`3.1.0`）已上线本机回环监听 `127.0.0.1:18945` 并启用受控网桥监听 `--gateway-bridge-listen 127.0.0.1:18946`（`OPL_FLEET_GATEWAY_BRIDGE_URL=http://host.docker.internal:18946`）；`BatchRouteCache` 将混合 4 项 `POST /v1/batch/route` 预检降至热态 `199–336 us`（冷态 `1131 us`）；已通过管理面防提权、网桥 `403`/`401`、作用域 `403`、幂等撤销重放与 `opl_fleet.py run`（`none` / `gateway-only`）端到端验收（日志全脱敏无 `oplcap_` 明文） |
 | 消费 `opl-sci-*` 多架构镜像 | **Phase B 待落地** | 消费 `med-scholar-skills` 构建推送的多架构（`linux/amd64` + `linux/arm64`）`opl-sci-core` / `opl-sci-biomed` / `opl-sci-slides` 镜像（通过 `OPL_FLEET_PROFILE_IMAGES` 或 digest 锁定），打通跨架构无网沙箱运行 |
 | 支撑 `med-autoscience` 真实队列 E2E | **Phase B 待落地** | 配合 `med-autoscience` `env_runner.py --backend sandbox` 与 `scientific_computer.py`，完成基于真实研究队列的容器隔离渲染与 `fleet_burst` + `oplcap_<64-hex>` 网关端到端实测 |
-| `reconcile` 孤儿容器巡检清理 | **Phase B 待落地** | 在 `scripts/fleet/fleet_reconcile.py` 中按 `org.opl.expires_at` 标签定期扫描已过期未回收的 `opl-run-*` 容器并强删，同步清理关联过期令牌 |
+| `reconcile` 孤儿容器巡检清理 | **Phase B 已落地** | `scripts/fleet/fleet_reconcile.py` 新增 `reconcile_orphan_sandboxes` 并接入 `reconcile()`：按 `org.opl.run_id` 与 RFC3339 `org.opl.expires_at` 标签保守跳过活跃/无有效到期时间容器，调用 `fleet_sandbox.cleanup_labeled_containers` 强删过期孤儿，并按 `owner_run_id` 去重触发 fail-open 幂等 `POST /v1/tokens/revoke`；结果写入 `reconcile-notes.json` 的 `orphan_sandbox_reconcile` 字段 |
 | 远端节点 `sandbox`/`microvm` 分发 | **Phase B 待落地** | 为远端 SSH 执行器补齐与本地一致的 `fleet_sandbox` 探测、挂载校验与标签强回收协议，解除当前远端非 `native` 请求 `isolation_not_supported_on_node` 占位限制 |
 
 ---
@@ -519,14 +519,14 @@ curl -sf http://127.0.0.1:18945/v1/tokens/issue \
 
 Phase A 代码与单元测试已全部收口并合入 `main`，下一阶段按以下 5 项顺序推进运营上线与跨仓实测（均不在本次文档收尾中执行外部推送或生产部署）：
 
-1. **本机 `:18945` `opl-fleet-core gateway` 上线部署**：
-   - 将 release 二进制部署到本机常驻网关服务；需要容器访问能力网关时显式配置 `--gateway-bridge-listen <bridge_ip:port>`、`OPL_FLEET_GATEWAY_BRIDGE_URL`（及可选 `OPL_FLEET_GATEWAY_NETWORK`）与可选 `<user_home>/.config/opl/gateway-admin.token`，使 `--network gateway-only` 在零宿主凭据暴露下放通容器网桥代理。
+1. **本机 `:18945` `opl-fleet-core gateway` 上线部署（已完成）**：
+   - 已部署 release 二进制并启用 `127.0.0.1:18945` 管理面与 `--gateway-bridge-listen 127.0.0.1:18946` 受控网桥监听（容器通过 `OPL_FLEET_GATEWAY_BRIDGE_URL=http://host.docker.internal:18946` 接入；实测容器代理路径仍由 `is_bridge_listener = true` 强制拦截管理/状态/批量路由并要求 `oplcap_` 令牌）。`POST /v1/batch/route` 增加单批 `BatchRouteCache`，消除循环内重复读盘与状态解析。
 2. **消费 `med-scholar-skills` 多架构 `opl-sci-*` 镜像**：
    - 待 `med-scholar-skills` 完成 `opl-sci-core`、`opl-sci-biomed` 与 `opl-sci-slides` 双架构（`linux/amd64` + `linux/arm64`）镜像构建推送与 digest 锁定后，在 `opl-fleet` 运行环境通过 `OPL_FLEET_PROFILE_IMAGES`（或显式 `--profile <registry/repo@sha256:...>`) 解析逻辑 profile 到对应不可变镜像摘要。
 3. **支撑 `med-autoscience` 真实队列端到端实测**：
    - 配合 `med-autoscience` 的 `env_runner.py --backend sandbox`（挂载与令牌参数透传）及 `scientific_computer.py`，使用真实研究队列而非合成样本完成端到端无网容器渲染、`fleet_burst` 与 `oplcap_<64-hex>` 网关路由实测。
-4. **`reconcile` 孤儿容器巡检清理**：
-   - 在 `scripts/fleet/fleet_reconcile.py` 中增加容器/令牌对账周期任务：按容器标签 `org.opl.expires_at` 扫描已过期未退出的 `opl-run-*` 容器并调用 `cleanup_labeled_containers` 强删，同步对相应 `owner_run_id` 触发幂等 `POST /v1/tokens/revoke`。
+4. **`reconcile` 孤儿容器巡检清理（已完成）**：
+   - `scripts/fleet/fleet_reconcile.py:reconcile_orphan_sandboxes` 已接入 `reconcile()`：通过 `ps -aq --filter label=org.opl.run_id` 与 `inspect --format '{{json .}}'` 读取结构化 `Config.Labels`，仅强删已过期（`org.opl.expires_at <= now`）的容器并对每个 `owner_run_id` 去重执行幂等 fail-open 的 `POST /v1/tokens/revoke`；未到期或缺少有效 RFC3339 到期标签的容器保守跳过。
 5. **远端节点 `sandbox` / `microvm` 原生分发**：
    - 在远端目标节点与 `REMOTE_EXECUTOR` 补齐 `fleet_sandbox` 探测、黑名单挂载校验、进程组/标签回收协议后，解除当前远端非 `native` 请求固定返回 `isolation_not_supported_on_node` 的占位边界，支持跨机隔离调度。
 

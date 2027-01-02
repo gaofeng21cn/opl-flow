@@ -30,7 +30,7 @@ except (ModuleNotFoundError, ImportError):
         from ..opl_runtime import BaseModel, ConfigDict, Field, StrictStr, field_validator  # type: ignore[attr-defined]
     except (ImportError, ValueError):
         from opl_runtime import BaseModel, ConfigDict, Field, StrictStr, field_validator  # type: ignore[attr-defined]
-from . import fleet_common, fleet_flow_baseline
+from . import fleet_common, fleet_flow_baseline, fleet_sandbox
 from .fleet_common import CONFIG_PATH, FLOW_ROOT, FleetError, NODE_ID_PATTERN, PET_FILES, RECEIPT_FIELDS, REPORT_FIELDS, REPOSITORY_FETCH_TIMEOUT_SECONDS, RUNNER_PATH, SKILL_REFERENCE_SCHEMA, STATE_ROOT, _INSTANCE_OWNER, atomic_json, effective_codex_home, node_identity, normalize_node_id, read_json, run, sha256_file, utc_now
 
 CODEX_PLUGIN_LIST_TIMEOUT_SECONDS = 8
@@ -1379,6 +1379,153 @@ def install_schedule(spec: dict[str, Any]) -> None:
     else:
         install_linux_schedule(hour, minute)
 
+def _parse_rfc3339_utc(raw: str) -> dt.datetime | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.astimezone(dt.timezone.utc)
+
+
+def reconcile_orphan_sandboxes(
+    *,
+    now: dt.datetime | None = None,
+    gateway_url: str | None = None,
+    backend_override: fleet_sandbox.BackendProbeResult | None = None,
+    home: Path | None = None,
+    run_fn: Any = subprocess.run,
+    revoke_fn: Any = None,
+) -> dict[str, Any]:
+    """Scan labeled `org.opl.run_id` containers and remove expired orphans.
+
+    Conservatively skips containers without a valid RFC3339 `org.opl.expires_at`
+    label or whose expiry is in the future. Token revocation is idempotent and
+    fail-open so cleanup still succeeds if the gateway is unreachable.
+    """
+    eff_now = (now or utc_now()).astimezone(dt.timezone.utc)
+    eff_gw_url = (gateway_url or os.environ.get("OPL_FLEET_GATEWAY_URL", "") or "http://127.0.0.1:18945").rstrip("/")
+    eff_revoke = revoke_fn or fleet_sandbox.revoke_cap_token_loopback
+    summary: dict[str, Any] = {
+        "schema": "opl_fleet_orphan_sandbox_reconcile.v1",
+        "status": "ok",
+        "backend": None,
+        "inspected": 0,
+        "skipped_active": 0,
+        "cleaned": [],
+        "revoked_runs": [],
+        "errors": [],
+    }
+    try:
+        backend = backend_override or fleet_sandbox.detect_isolation_backend("sandbox", run_fn=run_fn)
+    except FleetError as exc:
+        summary["status"] = "skipped"
+        summary["reason"] = exc.error_code
+        return summary
+    summary["backend"] = backend.backend
+    if backend.backend in ("opensandbox", "apple-container"):
+        summary["status"] = "skipped"
+        summary["reason"] = "unsupported_backend_listing"
+        return summary
+
+    try:
+        ps_cp = run_fn(
+            [backend.executable, "ps", "-aq", "--filter", "label=org.opl.run_id"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        summary["status"] = "degraded"
+        summary["errors"].append(f"container_list_failed:{exc}")
+        return summary
+
+    if ps_cp.returncode != 0:
+        summary["status"] = "degraded"
+        summary["errors"].append(f"container_list_rc:{ps_cp.returncode}")
+        return summary
+
+    container_ids = [ln.strip() for ln in (ps_cp.stdout or "").splitlines() if ln.strip()]
+    if not container_ids:
+        return summary
+
+    try:
+        insp_cp = run_fn(
+            [backend.executable, "inspect", "--format", "{{json .}}", *container_ids],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        summary["status"] = "degraded"
+        summary["errors"].append(f"container_inspect_failed:{exc}")
+        return summary
+
+    if insp_cp.returncode != 0:
+        summary["status"] = "degraded"
+        summary["errors"].append(f"container_inspect_rc:{insp_cp.returncode}")
+        return summary
+
+    revoked_seen: set[str] = set()
+    for raw_line in (insp_cp.stdout or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            item = json.loads(line)
+        except ValueError:
+            summary["errors"].append("container_inspect_invalid_json")
+            continue
+        if not isinstance(item, dict):
+            continue
+        summary["inspected"] += 1
+        cfg = item.get("Config") if isinstance(item.get("Config"), dict) else {}
+        labels = cfg.get("Labels") if isinstance(cfg.get("Labels"), dict) else {}
+        run_id = str(labels.get("org.opl.run_id") or "").strip()
+        expires_raw = str(labels.get("org.opl.expires_at") or "").strip()
+        expires_at = _parse_rfc3339_utc(expires_raw)
+        if not run_id or expires_at is None:
+            summary["skipped_active"] += 1
+            continue
+        if expires_at > eff_now:
+            summary["skipped_active"] += 1
+            continue
+        cname = str(item.get("Name") or "").lstrip("/") or f"opl-run-{run_id}"
+        cid = str(item.get("Id") or "")[:12]
+        cleaned_ok = fleet_sandbox.cleanup_labeled_containers(backend, cname, run_id, run_fn=run_fn)
+        summary["cleaned"].append(
+            {
+                "container_id": cid,
+                "name": cname,
+                "run_id": run_id,
+                "expires_at": expires_at.isoformat(),
+                "cleaned": bool(cleaned_ok),
+            }
+        )
+        if not cleaned_ok:
+            summary["errors"].append(f"container_cleanup_failed:{run_id}")
+        if run_id not in revoked_seen:
+            revoked_seen.add(run_id)
+            try:
+                rev_ok = bool(eff_revoke(eff_gw_url, owner_run_id=run_id, home=home))
+            except Exception:
+                rev_ok = False
+            summary["revoked_runs"].append({"run_id": run_id, "ok": rev_ok})
+    return summary
+
+
 def reconcile(*, report: bool, install_required: bool) -> dict[str, Any]:
     notes: list[str] = []
     step_drift: list[str] = []
@@ -1505,6 +1652,18 @@ def reconcile(*, report: bool, install_required: bool) -> dict[str, Any]:
         archive_summary = {"error": str(exc)}
         notes.append(f"run_history_archive maintenance skipped: {exc}")
 
+    try:
+        orphan_summary = reconcile_orphan_sandboxes()
+        if orphan_summary.get("cleaned") or orphan_summary.get("errors"):
+            notes.append(
+                f"orphan_sandbox_reconcile: inspected={orphan_summary.get('inspected', 0)} "
+                f"cleaned={len(orphan_summary.get('cleaned') or [])} "
+                f"errors={len(orphan_summary.get('errors') or [])}"
+            )
+    except Exception as exc:
+        orphan_summary = {"schema": "opl_fleet_orphan_sandbox_reconcile.v1", "status": "error", "error": str(exc)}
+        notes.append(f"orphan_sandbox_reconcile skipped: {exc}")
+
     passive_model_sync: dict[str, Any] | None = None
     lock_candidate = fleet_common.CONTROL_ROOT / "models.lock.json"
     if report and lock_candidate.is_file():
@@ -1545,6 +1704,7 @@ def reconcile(*, report: bool, install_required: bool) -> dict[str, Any]:
         "updated_at": receipt.get("updated_at"),
         "notes": notes,
         "archive_maintenance": archive_summary,
+        "orphan_sandbox_reconcile": orphan_summary,
     }
     if passive_model_sync is not None:
         notes_payload["passive_model_sync"] = passive_model_sync
