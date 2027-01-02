@@ -7,11 +7,14 @@
 //! - `GET  /healthz`
 //! - `GET  /v1/status`
 //! - `POST /v1/route`
+//! - `POST /v1/batch/route`
+//! - `POST /v1/tokens/{issue,revoke}` (direct loopback admin only)
 //! - `POST /v1/leases/{acquire,heartbeat,release}`
 //! - `ANY  /v1/cap/{capability}` & `ANY /v1/cap/{capability}/{*upstream_path}`
 //! - `POST /v1/chat/completions` (alias: `POST /chat/completions`)
 //! - `POST /v1/tts/synthesize-shard[?...]` (alias: `POST /synthesize-shard[?...]`)
 
+use crate::cap_tokens;
 use crate::gpu_arbiter::{self, GatewayState};
 use crate::{DispatchOutcome, RuntimeContext};
 use serde_json::{json, Value};
@@ -22,11 +25,12 @@ use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const GATEWAY_VERSION: &str = "3.1.0";
 const DEFAULT_LISTEN: &str = "127.0.0.1:18945";
 const DEFAULT_MAX_THREADS: usize = 64;
+const MAX_BATCH_ROUTE_REQUESTS: usize = 64;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_REQ_BODY_BYTES: usize = 128 * 1024 * 1024;
 const UPSTREAM_CONNECT_TIMEOUT_MS: u64 = 2_000;
@@ -350,6 +354,7 @@ fn reason_phrase(status: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         409 => "Conflict",
+        429 => "Too Many Requests",
         500 => "Internal Server Error",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
@@ -498,6 +503,7 @@ fn is_hop_by_hop_header(low_name: &str) -> bool {
 fn extract_caller_bearer(headers: &HashMap<String, String>) -> Option<String> {
     headers
         .get("authorization")
+        .filter(|raw| !cap_tokens::is_cap_token_auth_header(raw))
         .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty() && !s.contains('\r') && !s.contains('\n'))
@@ -512,6 +518,7 @@ fn proxy_streaming_request(
     raw_headers: &[(String, String)],
     req_body: &[u8],
     bearer_token: Option<&str>,
+    strip_caller_auth: bool,
     routed_node_label: &str,
     capability: &str,
     lease_id_opt: Option<&str>,
@@ -546,13 +553,21 @@ fn proxy_streaming_request(
     let mut has_auth = false;
     for (k, v) in raw_headers {
         let low = k.to_ascii_lowercase();
-        if is_hop_by_hop_header(&low) || low == "host" || low == "content-length" || low == "expect" {
+        if is_hop_by_hop_header(&low)
+            || low == "host"
+            || low == "content-length"
+            || low == "expect"
+            || low == "x-opl-cap-token"
+        {
             continue;
         }
+        let clean_v = v.replace(&['\r', '\n'][..], " ");
         if low == "authorization" {
+            if strip_caller_auth || cap_tokens::is_cap_token_auth_header(&clean_v) {
+                continue;
+            }
             has_auth = true;
         }
-        let clean_v = v.replace(&['\r', '\n'][..], " ");
         req_head.push_str(&format!("{k}: {clean_v}\r\n"));
     }
     if !has_auth {
@@ -640,7 +655,7 @@ fn proxy_streaming_request(
         }
         if matches!(
             kl.as_str(),
-            "x-opl-routed-node" | "x-opl-capability" | "x-opl-lease-id"
+            "x-opl-routed-node" | "x-opl-capability" | "x-opl-lease-id" | "x-opl-cap-token"
         ) {
             continue;
         }
@@ -794,12 +809,196 @@ fn proxy_streaming_request(
     Ok(())
 }
 
+fn authorize_proxy_request(
+    stream: &mut TcpStream,
+    gw: &GatewayState,
+    req: &HttpRequest,
+    capability: &str,
+    is_bridge_listener: bool,
+) -> Result<Option<String>, ()> {
+    let tok_opt = match cap_tokens::extract_cap_token(&req.headers) {
+        Ok(v) => v,
+        Err((st, body)) => {
+            write_json_response(stream, st, &body);
+            return Err(());
+        }
+    };
+    let Some(token) = tok_opt else {
+        if is_bridge_listener {
+            write_json_response(
+                stream,
+                401,
+                &json!({
+                    "ok": false,
+                    "error_code": "cap_token_required",
+                    "message": "scoped capability token required on bridge listener",
+                }),
+            );
+            return Err(());
+        }
+        return Ok(None);
+    };
+    match gw.cap_tokens.verify_and_consume(&token, capability) {
+        Ok(token_id) => Ok(Some(token_id)),
+        Err(err) => {
+            let (st, body) = cap_tokens::map_check_error(err);
+            write_json_response(stream, st, &body);
+            Err(())
+        }
+    }
+}
+
+fn handle_batch_route(stream: &mut TcpStream, gw: &GatewayState, req: &HttpRequest) {
+    let body_json: Value = match serde_json::from_slice(&req.body) {
+        Ok(v) => v,
+        Err(e) => {
+            write_json_response(
+                stream,
+                400,
+                &json!({"ok": false, "error_code": "invalid_json", "message": format!("invalid_json:{e}")}),
+            );
+            return;
+        }
+    };
+    let Some(items) = body_json.get("requests").and_then(|v| v.as_array()) else {
+        write_json_response(
+            stream,
+            400,
+            &json!({"ok": false, "error_code": "empty_batch_requests", "message": "requests must be a non-empty array"}),
+        );
+        return;
+    };
+    if items.is_empty() {
+        write_json_response(
+            stream,
+            400,
+            &json!({"ok": false, "error_code": "empty_batch_requests", "message": "requests must contain 1..=64 items"}),
+        );
+        return;
+    }
+    if items.len() > MAX_BATCH_ROUTE_REQUESTS {
+        write_json_response(
+            stream,
+            400,
+            &json!({
+                "ok": false,
+                "error_code": "batch_too_large",
+                "max_requests": MAX_BATCH_ROUTE_REQUESTS,
+                "message": format!("requests must not exceed {MAX_BATCH_ROUTE_REQUESTS} items"),
+            }),
+        );
+        return;
+    }
+
+    let started = Instant::now();
+    let mut results = Vec::with_capacity(items.len());
+    let mut routable: usize = 0;
+    let mut unavailable: usize = 0;
+    let mut invalid: usize = 0;
+
+    for (idx, item) in items.iter().enumerate() {
+        let req_id = item.get("id").cloned().unwrap_or(Value::Null);
+        let cap_val = item.get("capability").cloned().unwrap_or(Value::Null);
+        if !item.is_object() {
+            invalid += 1;
+            results.push(json!({
+                "id": req_id,
+                "index": idx,
+                "status_code": 400,
+                "ok": false,
+                "capability": cap_val,
+                "service_id": Value::Null,
+                "endpoints": [],
+                "best_endpoint": Value::Null,
+                "error_code": "invalid_request_item",
+            }));
+            continue;
+        }
+        match gpu_arbiter::route_capability_from_state(gw, item) {
+            Ok((st, doc)) => {
+                let is_ok = st == 200 && doc.get("ok").and_then(|v| v.as_bool()) == Some(true);
+                if is_ok {
+                    routable += 1;
+                } else if st >= 400 && st < 500 {
+                    invalid += 1;
+                } else {
+                    unavailable += 1;
+                }
+                let endpoints = doc
+                    .get("endpoints")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let best_ep = endpoints.first().cloned().unwrap_or(Value::Null);
+                let err_code = doc.get("error_code").cloned().unwrap_or(Value::Null);
+                results.push(json!({
+                    "id": req_id,
+                    "index": idx,
+                    "status_code": st,
+                    "ok": is_ok,
+                    "capability": doc.get("capability").cloned().unwrap_or(cap_val),
+                    "service_id": doc.get("service_id").cloned().unwrap_or(Value::Null),
+                    "endpoints": endpoints,
+                    "best_endpoint": best_ep,
+                    "error_code": err_code,
+                }));
+            }
+            Err(DispatchOutcome::FleetErr(msg)) => {
+                invalid += 1;
+                results.push(json!({
+                    "id": req_id,
+                    "index": idx,
+                    "status_code": 400,
+                    "ok": false,
+                    "capability": cap_val,
+                    "service_id": Value::Null,
+                    "endpoints": [],
+                    "best_endpoint": Value::Null,
+                    "error_code": msg,
+                }));
+            }
+            Err(DispatchOutcome::Fallback) => {
+                unavailable += 1;
+                results.push(json!({
+                    "id": req_id,
+                    "index": idx,
+                    "status_code": 503,
+                    "ok": false,
+                    "capability": cap_val,
+                    "service_id": Value::Null,
+                    "endpoints": [],
+                    "best_endpoint": Value::Null,
+                    "error_code": "route_unavailable",
+                }));
+            }
+        }
+    }
+
+    let elapsed_us = started.elapsed().as_micros() as u64;
+    write_json_response(
+        stream,
+        200,
+        &json!({
+            "ok": true,
+            "results": results,
+            "summary": {
+                "total": items.len(),
+                "routable": routable,
+                "unavailable": unavailable,
+                "invalid": invalid,
+                "elapsed_us": elapsed_us,
+            },
+        }),
+    );
+}
+
 fn handle_capability_proxy(
     stream: &mut TcpStream,
     gw: &Arc<GatewayState>,
     req: &HttpRequest,
     capability: &str,
     upstream_path_and_query: &str,
+    is_bridge_listener: bool,
 ) {
     let cap_clean = capability.trim();
     if cap_clean.is_empty() {
@@ -810,6 +1009,11 @@ fn handle_capability_proxy(
         );
         return;
     }
+
+    let Ok(cap_tok_id_opt) = authorize_proxy_request(stream, gw, req, cap_clean, is_bridge_listener) else {
+        return;
+    };
+    let cap_token_used = cap_tok_id_opt.is_some();
 
     let local_port = req
         .headers
@@ -1034,7 +1238,11 @@ fn handle_capability_proxy(
         }
     };
 
-    let caller_bearer = extract_caller_bearer(&req.headers);
+    let caller_bearer = if cap_token_used {
+        None
+    } else {
+        extract_caller_bearer(&req.headers)
+    };
     let bearer = caller_bearer.or_else(|| {
         gpu_arbiter::resolve_service_bearer_token(&gw.ctx.home, &gw.ctx.fleet_root, &service_id, cap_clean)
     });
@@ -1047,6 +1255,7 @@ fn handle_capability_proxy(
         &req.raw_headers,
         &req.body,
         bearer.as_deref(),
+        cap_token_used,
         &routed_node_label,
         cap_clean,
         lease_id_out.as_deref(),
@@ -1070,9 +1279,14 @@ fn handle_connection(
     gw: &Arc<GatewayState>,
     listen_addr: &str,
     active_requests: &AtomicUsize,
+    is_bridge_listener: bool,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(stream_io_timeout_ms())));
+    let peer_is_loopback = stream
+        .peer_addr()
+        .map(|a| a.ip().is_loopback())
+        .unwrap_or(false);
 
     let req = match read_http_request(&mut stream) {
         Ok(r) => r,
@@ -1082,6 +1296,30 @@ fn handle_connection(
             return;
         }
     };
+
+    if is_bridge_listener {
+        let is_allowed_bridge_route = req.path.starts_with("/v1/cap/")
+            || (req.method == "POST"
+                && matches!(
+                    req.path.as_str(),
+                    "/v1/chat/completions"
+                        | "/chat/completions"
+                        | "/v1/tts/synthesize-shard"
+                        | "/synthesize-shard"
+                ));
+        if !is_allowed_bridge_route {
+            write_json_response(
+                &mut stream,
+                403,
+                &json!({
+                    "ok": false,
+                    "error_code": "forbidden_on_bridge",
+                    "message": "route is disabled on the container bridge listener",
+                }),
+            );
+            return;
+        }
+    }
 
     if req.method == "GET" && req.path == "/healthz" {
         let (probe_cycle, shared_cnt, pin_cnt) = gw.active_stats();
@@ -1097,8 +1335,53 @@ fn handle_connection(
                 "active_requests": active_requests.load(Ordering::Relaxed),
                 "active_shared_tts_leases": shared_cnt,
                 "active_local_pins": pin_cnt,
+                "active_cap_tokens": gw.cap_tokens.active_count(),
             }),
         );
+        return;
+    }
+
+    if req.method == "POST" && (req.path == "/v1/tokens/issue" || req.path == "/v1/tokens/revoke") {
+        if let Err((st, err_body)) =
+            cap_tokens::check_admin_surface(peer_is_loopback, is_bridge_listener, &req.headers, &gw.ctx.home)
+        {
+            write_json_response(&mut stream, st, &err_body);
+            return;
+        }
+        let body_json: Value = match serde_json::from_slice(&req.body) {
+            Ok(v) => v,
+            Err(e) => {
+                write_json_response(
+                    &mut stream,
+                    400,
+                    &json!({"ok": false, "error_code": "invalid_json", "message": format!("invalid_json:{e}")}),
+                );
+                return;
+            }
+        };
+        if req.path == "/v1/tokens/issue" {
+            let issue_req = match cap_tokens::parse_issue_request(&body_json) {
+                Ok(r) => r,
+                Err((st, err_body)) => {
+                    write_json_response(&mut stream, st, &err_body);
+                    return;
+                }
+            };
+            match gw.cap_tokens.issue(issue_req) {
+                Ok(issued) => write_json_response(&mut stream, 201, &issued.to_json()),
+                Err((st, err_body)) => write_json_response(&mut stream, st, &err_body),
+            }
+        } else {
+            match gw.cap_tokens.revoke(&body_json) {
+                Ok(resp) => write_json_response(&mut stream, 200, &resp),
+                Err((st, err_body)) => write_json_response(&mut stream, st, &err_body),
+            }
+        }
+        return;
+    }
+
+    if req.method == "POST" && req.path == "/v1/batch/route" {
+        handle_batch_route(&mut stream, gw, &req);
         return;
     }
 
@@ -1181,6 +1464,12 @@ fn handle_connection(
     {
         let (capability, backend, track, cohort, priority, allow_mps_fallback, wait_sec) =
             infer_tts_routing_intent(&req.headers, &req.body);
+        let Ok(cap_tok_id_opt) =
+            authorize_proxy_request(&mut stream, gw, &req, &capability, is_bridge_listener)
+        else {
+            return;
+        };
+        let cap_token_used = cap_tok_id_opt.is_some();
         let fwd_path = if req.query.is_empty() {
             "/synthesize-shard".to_string()
         } else {
@@ -1280,7 +1569,11 @@ fn handle_connection(
             }
         };
 
-        let caller_auth = extract_caller_bearer(&req.headers);
+        let caller_auth = if cap_token_used {
+            None
+        } else {
+            extract_caller_bearer(&req.headers)
+        };
         let bearer = caller_auth.or_else(|| {
             gpu_arbiter::resolve_service_bearer_token(&gw.ctx.home, &gw.ctx.fleet_root, "tts", &capability)
         });
@@ -1292,6 +1585,7 @@ fn handle_connection(
             &req.raw_headers,
             &req.body,
             bearer.as_deref(),
+            cap_token_used,
             &routed_node_label,
             &capability,
             lease_id_out.as_deref(),
@@ -1334,7 +1628,7 @@ fn handle_connection(
         } else {
             format!("/v1/chat/completions?{}", req.query)
         };
-        handle_capability_proxy(&mut stream, gw, &req, &capability, &fwd_path);
+        handle_capability_proxy(&mut stream, gw, &req, &capability, &fwd_path, is_bridge_listener);
         return;
     }
 
@@ -1356,7 +1650,7 @@ fn handle_connection(
         } else {
             format!("{tail}?{}", req.query)
         };
-        handle_capability_proxy(&mut stream, gw, &req, cap_raw, &fwd_path);
+        handle_capability_proxy(&mut stream, gw, &req, cap_raw, &fwd_path, is_bridge_listener);
         return;
     }
 
@@ -1372,6 +1666,7 @@ pub fn run_gateway_server(
     has_custom_state_root: bool,
     listen: &str,
     max_threads: usize,
+    bridge_listen: Option<&str>,
 ) -> Result<(), DispatchOutcome> {
     let eff_listen = if listen.trim().is_empty() {
         DEFAULT_LISTEN
@@ -1387,13 +1682,31 @@ pub fn run_gateway_server(
         .local_addr()
         .map(|a| a.to_string())
         .unwrap_or_else(|_| eff_listen.to_string());
+    let bridge_listener_opt = if let Some(b_addr) = bridge_listen.map(str::trim).filter(|s| !s.is_empty()) {
+        let bl = TcpListener::bind(b_addr)
+            .map_err(|e| DispatchOutcome::FleetErr(format!("gateway_bridge_bind_failed:{b_addr}:{e}")))?;
+        let b_actual = bl.local_addr().map(|a| a.to_string()).unwrap_or_else(|_| b_addr.to_string());
+        Some((bl, b_actual))
+    } else {
+        None
+    };
     let gw = GatewayState::new(ctx.clone(), has_custom_state_root, actual_addr.clone())?;
     let probe_handle = gpu_arbiter::start_probe_thread(&gw);
     gw.wait_initial_probe(Duration::from_millis(300));
     eprintln!(
         "[opl-fleet-gateway {GATEWAY_VERSION}] listening on {actual_addr} (max_threads={eff_max})"
     );
-    serve_listener(listener, Arc::clone(&gw), actual_addr, eff_max);
+    if let Some((bl, b_actual)) = bridge_listener_opt {
+        eprintln!(
+            "[opl-fleet-gateway {GATEWAY_VERSION}] bridge listener on {b_actual} (cap-token-required)"
+        );
+        let gw_b = Arc::clone(&gw);
+        thread::Builder::new()
+            .name("opl-gw-bridge".to_string())
+            .spawn(move || serve_listener(bl, gw_b, b_actual, eff_max, true))
+            .ok();
+    }
+    serve_listener(listener, Arc::clone(&gw), actual_addr, eff_max, false);
     gw.stop.store(true, Ordering::Relaxed);
     gw.wake_probe_loop();
     let _ = probe_handle.join();
@@ -1405,6 +1718,7 @@ pub(crate) fn serve_listener(
     gw: Arc<GatewayState>,
     actual_addr: String,
     max_threads: usize,
+    is_bridge_listener: bool,
 ) {
     let inflight_state = Arc::new((Mutex::new(0usize), Condvar::new()));
     let active_requests = Arc::new(AtomicUsize::new(0));
@@ -1444,7 +1758,7 @@ pub(crate) fn serve_listener(
         thread::spawn(move || {
             let _permit = permit;
             act_c.fetch_add(1, Ordering::Relaxed);
-            handle_connection(stream, &gw_c, &addr_c, &act_c);
+            handle_connection(stream, &gw_c, &addr_c, &act_c, is_bridge_listener);
             act_c.fetch_sub(1, Ordering::Relaxed);
         });
     }
@@ -1519,6 +1833,7 @@ mod tests {
             &[("Content-Type".to_string(), "application/json".to_string())],
             br#"{"stream":true}"#,
             Some("test-tok"),
+            false,
             "gpu-a",
             "llm.rp_local",
             Some("lease-123"),
@@ -1567,6 +1882,7 @@ mod tests {
             &[],
             b"{}",
             None,
+            false,
             "gpu-a",
             "llm.rp_local",
             None,
@@ -1624,5 +1940,280 @@ mod tests {
             read_chunked_body(&mut cursor, MAX_REQ_BODY_BYTES).unwrap_err(),
             "body_too_large"
         );
+    }
+
+    #[test]
+    fn reason_phrase_includes_429() {
+        assert_eq!(reason_phrase(429), "Too Many Requests");
+    }
+
+    #[test]
+    fn proxy_strips_cap_token_and_injects_real_bearer() {
+        let up_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let up_port = up_listener.local_addr().unwrap().port();
+        let up_srv = thread::spawn(move || {
+            let (mut s, _) = up_listener.accept().unwrap();
+            let req = read_http_request(&mut s).unwrap();
+            assert!(!req.headers.contains_key("x-opl-cap-token"));
+            let auth = req.headers.get("authorization").map(|v| v.as_str());
+            assert_eq!(auth, Some("Bearer real-downstream-secret"));
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-Opl-Cap-Token: leak\r\n\r\nok").unwrap();
+            s.flush().unwrap();
+        });
+
+        let down_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let down_port = down_listener.local_addr().unwrap().port();
+        let client_thr = thread::spawn(move || {
+            let mut cs = TcpStream::connect(format!("127.0.0.1:{down_port}")).unwrap();
+            let mut raw = Vec::new();
+            cs.read_to_end(&mut raw).unwrap();
+            String::from_utf8_lossy(&raw).to_string()
+        });
+        let (mut down_srv_stream, _) = down_listener.accept().unwrap();
+        let cap_tok = format!("{}{}", cap_tokens::TOKEN_PREFIX, "c".repeat(64));
+        proxy_streaming_request(
+            &mut down_srv_stream,
+            &format!("http://127.0.0.1:{up_port}"),
+            "POST",
+            "/v1/chat/completions",
+            &[
+                ("X-Opl-Cap-Token".to_string(), cap_tok.clone()),
+                ("Authorization".to_string(), format!("Bearer {cap_tok}")),
+                ("Content-Type".to_string(), "application/json".to_string()),
+            ],
+            b"{}",
+            Some("real-downstream-secret"),
+            true,
+            "gpu-node-a",
+            "llm.rp_local",
+            Some("lease-99"),
+        )
+        .unwrap();
+        drop(down_srv_stream);
+        up_srv.join().unwrap();
+        let resp = client_thr.join().unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(!resp.to_ascii_lowercase().contains("x-opl-cap-token"));
+        assert!(!resp.contains(&cap_tok));
+    }
+
+    fn http_call(addr: &str, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> (u16, Value) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            body.len()
+        );
+        for (k, v) in headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str("\r\n");
+        req.push_str(body);
+        s.write_all(req.as_bytes()).unwrap();
+        s.flush().unwrap();
+        let mut raw = String::new();
+        let _ = s.read_to_string(&mut raw);
+        let (head, payload) = raw.split_once("\r\n\r\n").unwrap_or((&raw, "{}"));
+        let status = head
+            .lines()
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .nth(1)
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(0);
+        let json_val: Value = serde_json::from_str(payload).unwrap_or(Value::Null);
+        (status, json_val)
+    }
+
+    #[test]
+    fn loopback_token_lifecycle_bridge_guard_and_batch_route() {
+        use std::fs;
+        let base = std::env::temp_dir().join(format!("opl-gw-tok-test-{}", crate::now_utc_micros()));
+        let home = base.join("home");
+        let fleet_root = base.join("instance/fleet");
+        let state_root = base.join("state");
+        fs::create_dir_all(home.join(".config/opl")).unwrap();
+        fs::create_dir_all(&fleet_root).unwrap();
+        fs::create_dir_all(state_root.join("controller")).unwrap();
+        let host = crate::system_hostname_short().unwrap_or_else(|_| "localhost".to_string());
+        fs::write(
+            fleet_root.join("nodes.json"),
+            serde_json::to_vec(&json!({
+                "nodes": {
+                    "local-test": {
+                        "labels": ["controller"],
+                        "policy": {
+                            "approved": true,
+                            "node_name": "local-test",
+                            "hostname": host,
+                            "roles": ["controller"]
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(base.join("routes.json"), r#"{"routes":{"local-test":{"local":true}}}"#).unwrap();
+        fs::write(
+            fleet_root.join("capabilities.json"),
+            serde_json::to_vec(&json!({
+                "schema": "opl_fleet_capabilities.v1",
+                "capabilities": {
+                    "llm.rp_local": {"service_id": "rp-llm", "allowed_tiers": ["local"]},
+                    "tts.zh": {"service_id": "tts", "allowed_tiers": ["lan"]}
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(home.join(".config/opl/rp-llm.token"), "real-rp-secret\n").unwrap();
+
+        let ctx = RuntimeContext {
+            home: home.clone(),
+            fleet_root,
+            state_root,
+            node_id: "local-test".to_string(),
+            routes_override: Some(base.join("routes.json")),
+        };
+        let gw = GatewayState::new(ctx, true, "127.0.0.1:0".to_string()).unwrap();
+
+        let admin_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let admin_addr = admin_listener.local_addr().unwrap().to_string();
+        let gw_a = Arc::clone(&gw);
+        let addr_a = admin_addr.clone();
+        thread::spawn(move || serve_listener(admin_listener, gw_a, addr_a, 16, false));
+
+        let bridge_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let bridge_addr = bridge_listener.local_addr().unwrap().to_string();
+        let gw_b = Arc::clone(&gw);
+        let addr_b = bridge_addr.clone();
+        thread::spawn(move || serve_listener(bridge_listener, gw_b, addr_b, 16, true));
+
+        // 1. Issue scoped token on loopback admin listener
+        let (st, issued) = http_call(
+            &admin_addr,
+            "POST",
+            "/v1/tokens/issue",
+            &[("Content-Type", "application/json")],
+            r#"{"allowed_capabilities":["tts.zh"],"max_requests":3,"ttl_seconds":60,"owner_run_id":"run-gw-1"}"#,
+        );
+        assert_eq!(st, 201, "issue failed: {issued}");
+        let tok = issued["token"].as_str().unwrap().to_string();
+        let tid = issued["token_id"].as_str().unwrap().to_string();
+        assert!(tok.starts_with(cap_tokens::TOKEN_PREFIX));
+
+        // 2. Admin surface rejects X-Forwarded-For and oplcap_ bearer tokens
+        let (st_fwd, body_fwd) = http_call(
+            &admin_addr,
+            "POST",
+            "/v1/tokens/issue",
+            &[("Content-Type", "application/json"), ("X-Forwarded-For", "127.0.0.1")],
+            r#"{"allowed_capabilities":["tts.zh"],"owner_run_id":"r2"}"#,
+        );
+        assert_eq!(st_fwd, 403);
+        assert_eq!(body_fwd["error_code"], "forbidden_admin_surface");
+
+        let auth_cap = format!("Bearer {tok}");
+        let (st_self, body_self) = http_call(
+            &admin_addr,
+            "POST",
+            "/v1/tokens/revoke",
+            &[("Content-Type", "application/json"), ("Authorization", &auth_cap)],
+            &json!({"token_id": tid}).to_string(),
+        );
+        assert_eq!(st_self, 403);
+        assert_eq!(body_self["error_code"], "forbidden_admin_surface");
+
+        // 3. Bridge listener rejects admin routes & missing cap tokens
+        let (st_br_adm, body_br_adm) = http_call(&bridge_addr, "GET", "/v1/status", &[], "");
+        assert_eq!(st_br_adm, 403);
+        assert_eq!(body_br_adm["error_code"], "forbidden_on_bridge");
+
+        let (st_br_notok, body_br_notok) = http_call(&bridge_addr, "POST", "/v1/chat/completions", &[], "{}");
+        assert_eq!(st_br_notok, 401);
+        assert_eq!(body_br_notok["error_code"], "cap_token_required");
+
+        // 4. Scope denied on /v1/chat/completions (defaults to llm.rp_local) does NOT burn quota
+        let (st_scope, body_scope) = http_call(
+            &bridge_addr,
+            "POST",
+            "/v1/chat/completions",
+            &[("X-Opl-Cap-Token", &tok)],
+            "{}",
+        );
+        assert_eq!(st_scope, 403);
+        assert_eq!(body_scope["error_code"], "cap_token_scope_denied");
+
+        // 5. Mismatched dual headers fail closed with 401 cap_token_mismatch
+        let other_tok = format!("Bearer {}{}", cap_tokens::TOKEN_PREFIX, "d".repeat(64));
+        let (st_mis, body_mis) = http_call(
+            &bridge_addr,
+            "POST",
+            "/v1/chat/completions",
+            &[("X-Opl-Cap-Token", &tok), ("Authorization", &other_tok)],
+            "{}",
+        );
+        assert_eq!(st_mis, 401);
+        assert_eq!(body_mis["error_code"], "cap_token_mismatch");
+
+        // 6. Revoke and confirm replay yields 401 cap_token_revoked
+        let (st_rev, body_rev) = http_call(
+            &admin_addr,
+            "POST",
+            "/v1/tokens/revoke",
+            &[("Content-Type", "application/json")],
+            &json!({"token_id": tid}).to_string(),
+        );
+        assert_eq!(st_rev, 200);
+        assert_eq!(body_rev["revoked_count"], 1);
+        let (st_rep, body_rep) = http_call(
+            &bridge_addr,
+            "POST",
+            "/v1/cap/tts.zh/healthz",
+            &[("X-Opl-Cap-Token", &tok)],
+            "",
+        );
+        assert_eq!(st_rep, 401);
+        assert_eq!(body_rep["error_code"], "cap_token_revoked");
+
+        // 7. POST /v1/batch/route validation & mixed summary (< 2 ms in-memory check)
+        let (st_empty, body_empty) = http_call(
+            &admin_addr,
+            "POST",
+            "/v1/batch/route",
+            &[("Content-Type", "application/json")],
+            r#"{"requests":[]}"#,
+        );
+        assert_eq!(st_empty, 400);
+        assert_eq!(body_empty["error_code"], "empty_batch_requests");
+
+        let too_many: Vec<Value> = (0..65).map(|i| json!({"id": format!("r{i}"), "capability": "tts.zh"})).collect();
+        let (st_big, body_big) = http_call(
+            &admin_addr,
+            "POST",
+            "/v1/batch/route",
+            &[("Content-Type", "application/json")],
+            &json!({"requests": too_many}).to_string(),
+        );
+        assert_eq!(st_big, 400);
+        assert_eq!(body_big["error_code"], "batch_too_large");
+
+        let (st_batch, batch_resp) = http_call(
+            &admin_addr,
+            "POST",
+            "/v1/batch/route",
+            &[("Content-Type", "application/json")],
+            r#"{"requests":[{"id":"a","capability":"tts.zh"},{"id":"b","capability":"no.such.cap"}]}"#,
+        );
+        assert_eq!(st_batch, 200, "batch failed: {batch_resp}");
+        assert_eq!(batch_resp["summary"]["total"], 2);
+        assert_eq!(batch_resp["summary"]["invalid"], 1);
+        assert_eq!(batch_resp["summary"]["unavailable"], 1);
+        assert!(batch_resp["summary"]["elapsed_us"].as_u64().unwrap() < 5_000);
+
+        gw.stop.store(true, Ordering::Relaxed);
+        let _ = fs::remove_dir_all(&base);
     }
 }

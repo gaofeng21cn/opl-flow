@@ -169,7 +169,7 @@ MAX_EXECUTION_OUTPUT_BYTES = 64 * 1024
 REMOTE_EXECUTION_TIMEOUT_SECONDS = 3_600
 
 REMOTE_EXECUTOR = r'''
-import datetime, json, os, platform, subprocess, sys, time
+import datetime, json, os, platform, signal, subprocess, sys, time
 try:
     import resource
 except ImportError:
@@ -207,6 +207,26 @@ def child_rusage_snapshot():
         return None
 
 payload = json.load(sys.stdin)
+isolation_spec = payload.get("isolation")
+if isinstance(isolation_spec, dict) and str(isolation_spec.get("mode") or "native") != "native":
+    ts = now()
+    print(json.dumps({
+        "schema": "codex_fleet_ssh_execution_result.v1",
+        "started_at": ts,
+        "finished_at": ts,
+        "exit_code": 2,
+        "timed_out": False,
+        "stdout": "",
+        "stderr": "isolation_not_supported_on_node: remote executor only supports native mode",
+        "stdout_truncated": False,
+        "stderr_truncated": False,
+        "exec_ms": 0,
+        "peak_rss_mb": None,
+        "cpu_user_ms": None,
+        "cpu_sys_ms": None,
+        "load_1m": None,
+    }, ensure_ascii=False))
+    raise SystemExit(0)
 argv = payload["argv"]
 stdin_text = payload.get("stdin_text")
 started = now()
@@ -214,23 +234,45 @@ t0 = time.monotonic()
 ru_before = child_rusage_snapshot()
 timed_out = False
 try:
-    completed = subprocess.run(
+    proc = subprocess.Popen(
         argv,
         cwd=payload.get("cwd") or None,
         env=executor_env(),
-        input=stdin_text.encode("utf-8") if isinstance(stdin_text, str) else None,
-        capture_output=True,
-        timeout=payload["timeout_seconds"],
-        check=False,
+        stdin=subprocess.PIPE if isinstance(stdin_text, str) else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
     )
-    exit_code = completed.returncode
-    stdout, stdout_truncated = bounded(completed.stdout, payload["output_limit"])
-    stderr, stderr_truncated = bounded(completed.stderr, payload["output_limit"])
-except subprocess.TimeoutExpired as error:
-    timed_out = True
-    exit_code = None
-    stdout, stdout_truncated = bounded(error.stdout or b"", payload["output_limit"])
-    stderr, stderr_truncated = bounded(error.stderr or b"", payload["output_limit"])
+    try:
+        raw_out, raw_err = proc.communicate(
+            input=stdin_text.encode("utf-8") if isinstance(stdin_text, str) else None,
+            timeout=payload["timeout_seconds"],
+        )
+        exit_code = proc.returncode
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        exit_code = None
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+        try:
+            raw_out, raw_err = proc.communicate(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+            raw_out, raw_err = b"", b""
+    stdout, stdout_truncated = bounded(raw_out or b"", payload["output_limit"])
+    stderr, stderr_truncated = bounded(raw_err or b"", payload["output_limit"])
 except OSError as error:
     exit_code = 127
     stdout, stdout_truncated = "", False

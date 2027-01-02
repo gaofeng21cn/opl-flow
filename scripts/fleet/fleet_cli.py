@@ -249,6 +249,13 @@ def fleet_run_command(args: argparse.Namespace) -> int:
         allow_interactive=bool(getattr(args, "allow_interactive", False)),
         fallback_local=bool(args.fallback_local),
         dry_run=bool(args.dry_run),
+        isolation=str(getattr(args, "isolation", "native") or "native"),
+        network=getattr(args, "network", None),
+        mount_ro=list(getattr(args, "mount_ro", None) or []),
+        mount_rw=list(getattr(args, "mount_rw", None) or []),
+        profile=getattr(args, "profile", None),
+        cap_allow=getattr(args, "cap_allow", None),
+        cap_max_requests=getattr(args, "cap_max_requests", None),
         state_root=_active_cli_state_root(),
     )
     emit_raw = bool(getattr(args, "raw_stdio", False)) and not bool(getattr(args, "json", False))
@@ -967,6 +974,13 @@ def _cmd_run_pool(
     allow_interactive: Annotated[bool, typer.Option("--allow-interactive")] = False,
     fallback_local: Annotated[bool, typer.Option("--fallback-local")] = False,
     dry_run: Annotated[bool, typer.Option("--dry-run")] = False,
+    isolation: Annotated[Literal["native", "sandbox", "microvm"], typer.Option("--isolation")] = "native",
+    network: Annotated[Literal["none", "gateway-only", "full"] | None, typer.Option("--network")] = None,
+    mount_ro: Annotated[list[str] | None, typer.Option("--mount-ro")] = None,
+    mount_rw: Annotated[list[str] | None, typer.Option("--mount-rw")] = None,
+    profile: Annotated[str | None, typer.Option("--profile")] = None,
+    cap_allow: Annotated[str | None, typer.Option("--cap-allow")] = None,
+    cap_max_requests: Annotated[int | None, typer.Option("--cap-max-requests")] = None,
     raw_stdio: Annotated[bool, typer.Option("--raw-stdio")] = False,
     json_output: Annotated[bool, typer.Option("--json")] = False,
 ) -> argparse.Namespace:
