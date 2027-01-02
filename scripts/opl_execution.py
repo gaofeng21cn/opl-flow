@@ -13,11 +13,6 @@ try:
 except ImportError:  # Direct script execution.
     import opl_runtime as runtime
 
-try:
-    from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt, StrictStr, field_validator, model_validator
-except (ModuleNotFoundError, ImportError):
-    from opl_runtime import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt, StrictStr, field_validator, model_validator  # type: ignore[attr-defined]
-
 
 class ExecutionError(ValueError):
     pass
@@ -77,173 +72,188 @@ def references(value: Any, label: str, *, required: bool = False) -> list[str]:
     return [identity(item, label) for item in value]
 
 
-StrictNum = Union[StrictInt, StrictFloat]
-Sha256Str = Annotated[StrictStr, Field(pattern=r"^[0-9a-f]{64}$")]
-CommitStr = Annotated[StrictStr, Field(pattern=r"^[0-9a-f]{40}$")]
+_MODELS: dict[str, Any] | None = None
 
 
-class _EnvelopeModel(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-    allowed_write_paths: list[Any] | None = None
-    allowed_tools: list[Any] | None = None
-    allow_network: StrictBool | None = None
-    allow_destructive: StrictBool | None = None
-    max_duration_seconds: Annotated[StrictInt, Field(ge=1, le=86400)] | None = None
-    max_tokens: Annotated[StrictInt, Field(ge=1)] | None = None
-    max_cost_usd: Annotated[StrictNum, Field(ge=0)] | None = None
-    credential_refs: list[StrictStr] | None = None
+def _get_models() -> dict[str, Any]:
+    global _MODELS
+    if _MODELS is not None:
+        return _MODELS
+    try:
+        from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt, StrictStr, field_validator, model_validator
+    except (ModuleNotFoundError, ImportError):
+        from opl_runtime import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt, StrictStr, field_validator, model_validator  # type: ignore[attr-defined]
 
-    @field_validator("allowed_write_paths")
-    @classmethod
-    def _check_paths(cls, paths: list[Any] | None) -> list[str] | None:
-        if paths is None:
-            return None
-        normalized = [validate_relative_path(item, "allowed_write_paths") for item in paths]
-        if len(normalized) != len(set(normalized)):
-            raise ValueError("envelope allowed_write_paths must be unique")
-        return normalized
+    StrictNum = Union[StrictInt, StrictFloat]
+    Sha256Str = Annotated[StrictStr, Field(pattern=r"^[0-9a-f]{64}$")]
 
-    @field_validator("allowed_tools")
-    @classmethod
-    def _check_tools(cls, tools: list[Any] | None) -> list[str] | None:
-        if tools is None:
-            return None
-        validated = references(tools, "allowed_tools")
-        for tool in validated:
-            if len(tool) > 128:
-                raise ValueError("envelope allowed_tools entry exceeds length limit")
-            _check_no_raw_secret(tool, "allowed_tools")
-        if len(validated) != len(set(validated)):
-            raise ValueError("envelope allowed_tools must be unique")
-        return validated
+    class _EnvelopeModel(BaseModel):
+        model_config = ConfigDict(extra="ignore")
+        allowed_write_paths: list[Any] | None = None
+        allowed_tools: list[Any] | None = None
+        allow_network: StrictBool | None = None
+        allow_destructive: StrictBool | None = None
+        max_duration_seconds: Annotated[StrictInt, Field(ge=1, le=86400)] | None = None
+        max_tokens: Annotated[StrictInt, Field(ge=1)] | None = None
+        max_cost_usd: Annotated[StrictNum, Field(ge=0)] | None = None
+        credential_refs: list[StrictStr] | None = None
 
-    @field_validator("credential_refs")
-    @classmethod
-    def _check_creds(cls, refs: list[str] | None) -> list[str] | None:
-        if refs is None:
-            return None
-        for item in refs:
-            _check_no_raw_secret(item, "credential_refs")
-            if not CREDENTIAL_REF_PATTERN.fullmatch(item):
-                raise ValueError("envelope credential_refs must use opaque cred: references")
-        if len(refs) != len(set(refs)):
-            raise ValueError("envelope credential_refs must be unique")
-        return refs
+        @field_validator("allowed_write_paths")
+        @classmethod
+        def _check_paths(cls, paths: list[Any] | None) -> list[str] | None:
+            if paths is None:
+                return None
+            normalized = [validate_relative_path(item, "allowed_write_paths") for item in paths]
+            if len(normalized) != len(set(normalized)):
+                raise ValueError("envelope allowed_write_paths must be unique")
+            return normalized
 
+        @field_validator("allowed_tools")
+        @classmethod
+        def _check_tools(cls, tools: list[Any] | None) -> list[str] | None:
+            if tools is None:
+                return None
+            validated = references(tools, "allowed_tools")
+            for tool in validated:
+                if len(tool) > 128:
+                    raise ValueError("envelope allowed_tools entry exceeds length limit")
+                _check_no_raw_secret(tool, "allowed_tools")
+            if len(validated) != len(set(validated)):
+                raise ValueError("envelope allowed_tools must be unique")
+            return validated
 
-class _ResumabilityModel(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-    checkpointable: StrictBool
-    heartbeat_interval_seconds: Annotated[StrictInt, Field(ge=10, le=3600)] | None = None
-    max_stale_seconds: Annotated[StrictInt, Field(ge=30, le=86400)] | None = None
-    interruptible_phase: Literal["interruptible", "non-interruptible"] | None = None
-    resume_command_ref: StrictStr | None = None
+        @field_validator("credential_refs")
+        @classmethod
+        def _check_creds(cls, refs: list[str] | None) -> list[str] | None:
+            if refs is None:
+                return None
+            for item in refs:
+                _check_no_raw_secret(item, "credential_refs")
+                if not CREDENTIAL_REF_PATTERN.fullmatch(item):
+                    raise ValueError("envelope credential_refs must use opaque cred: references")
+            if len(refs) != len(set(refs)):
+                raise ValueError("envelope credential_refs must be unique")
+            return refs
 
-    @field_validator("resume_command_ref")
-    @classmethod
-    def _check_resume_ref(cls, value: str | None) -> str | None:
-        return identity(value, "resume_command_ref") if value is not None else None
+    class _ResumabilityModel(BaseModel):
+        model_config = ConfigDict(extra="ignore")
+        checkpointable: StrictBool
+        heartbeat_interval_seconds: Annotated[StrictInt, Field(ge=10, le=3600)] | None = None
+        max_stale_seconds: Annotated[StrictInt, Field(ge=30, le=86400)] | None = None
+        interruptible_phase: Literal["interruptible", "non-interruptible"] | None = None
+        resume_command_ref: StrictStr | None = None
 
-    @model_validator(mode="after")
-    def _check_stale_ge_hb(self) -> "_ResumabilityModel":
-        if self.heartbeat_interval_seconds is not None and self.max_stale_seconds is not None:
-            if self.max_stale_seconds < self.heartbeat_interval_seconds:
-                raise ValueError("resumability max_stale_seconds must be >= heartbeat_interval_seconds")
-        return self
+        @field_validator("resume_command_ref")
+        @classmethod
+        def _check_resume_ref(cls, value: str | None) -> str | None:
+            return identity(value, "resume_command_ref") if value is not None else None
 
+        @model_validator(mode="after")
+        def _check_stale_ge_hb(self) -> "_ResumabilityModel":
+            if self.heartbeat_interval_seconds is not None and self.max_stale_seconds is not None:
+                if self.max_stale_seconds < self.heartbeat_interval_seconds:
+                    raise ValueError("resumability max_stale_seconds must be >= heartbeat_interval_seconds")
+            return self
 
-class _HandoffModel(BaseModel):
-    model_config = ConfigDict(extra="ignore", populate_by_name=True)
-    schema_version: Literal["opl_worker_handoff.v1"] = Field(alias="schema")
-    attempt_id: StrictStr
-    objective_id: StrictStr
-    owner_id: StrictStr
-    scope: StrictStr
-    input_refs: list[StrictStr]
-    checkpoint_refs: list[StrictStr]
-    expected_result: StrictStr
-    objective_revision: Annotated[StrictInt, Field(ge=1)] | None = None
-    write_set: list[StrictStr] | None = None
-    envelope: _EnvelopeModel | None = None
-    resumability: _ResumabilityModel | None = None
+    class _HandoffModel(BaseModel):
+        model_config = ConfigDict(extra="ignore", populate_by_name=True)
+        schema_version: Literal["opl_worker_handoff.v1"] = Field(alias="schema")
+        attempt_id: StrictStr
+        objective_id: StrictStr
+        owner_id: StrictStr
+        scope: StrictStr
+        input_refs: list[StrictStr]
+        checkpoint_refs: list[StrictStr]
+        expected_result: StrictStr
+        objective_revision: Annotated[StrictInt, Field(ge=1)] | None = None
+        write_set: list[StrictStr] | None = None
+        envelope: _EnvelopeModel | None = None
+        resumability: _ResumabilityModel | None = None
 
-    @field_validator("attempt_id", "objective_id", "owner_id", "scope", "expected_result")
-    @classmethod
-    def _check_identities(cls, value: str, info: Any) -> str:
-        return identity(value, info.field_name)
+        @field_validator("attempt_id", "objective_id", "owner_id", "scope", "expected_result")
+        @classmethod
+        def _check_identities(cls, value: str, info: Any) -> str:
+            return identity(value, info.field_name)
 
-    @field_validator("input_refs", "checkpoint_refs")
-    @classmethod
-    def _check_refs(cls, value: list[str], info: Any) -> list[str]:
-        return references(value, info.field_name)
+        @field_validator("input_refs", "checkpoint_refs")
+        @classmethod
+        def _check_refs(cls, value: list[str], info: Any) -> list[str]:
+            return references(value, info.field_name)
 
-    @field_validator("write_set")
-    @classmethod
-    def _check_write_set(cls, value: list[str] | None) -> list[str] | None:
-        if value is None:
-            return None
-        normalized = [validate_relative_path(item, "write_set") for item in value]
-        if len(normalized) != len(set(normalized)):
-            raise ValueError("write_set entries must be unique")
-        return normalized
+        @field_validator("write_set")
+        @classmethod
+        def _check_write_set(cls, value: list[str] | None) -> list[str] | None:
+            if value is None:
+                return None
+            normalized = [validate_relative_path(item, "write_set") for item in value]
+            if len(normalized) != len(set(normalized)):
+                raise ValueError("write_set entries must be unique")
+            return normalized
 
+    class _BudgetUsageModel(BaseModel):
+        model_config = ConfigDict(extra="ignore")
+        elapsed_seconds: Annotated[StrictNum, Field(ge=0)] | None = None
+        tokens_used: Annotated[StrictInt, Field(ge=0)] | None = None
+        estimated_cost_usd: Annotated[StrictNum, Field(ge=0)] | None = None
 
-class _BudgetUsageModel(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-    elapsed_seconds: Annotated[StrictNum, Field(ge=0)] | None = None
-    tokens_used: Annotated[StrictInt, Field(ge=0)] | None = None
-    estimated_cost_usd: Annotated[StrictNum, Field(ge=0)] | None = None
+    class _WorkerResultModel(BaseModel):
+        model_config = ConfigDict(extra="ignore", populate_by_name=True)
+        schema_version: Literal["opl_worker_result.v1"] = Field(alias="schema")
+        binding: dict[str, Any]
+        outcome: Literal["checkpoint", "completed", "blocked", "unknown"]
+        artifact_refs: list[StrictStr]
+        checkpoint_refs: list[StrictStr]
+        remaining: list[StrictStr]
+        next_action: StrictStr
+        budget_usage: _BudgetUsageModel | None = None
+        checkpoint_digests: dict[StrictStr, Sha256Str] | None = None
 
+        @field_validator("next_action")
+        @classmethod
+        def _check_next_action(cls, value: str) -> str:
+            return identity(value, "next_action")
 
-class _WorkerResultModel(BaseModel):
-    model_config = ConfigDict(extra="ignore", populate_by_name=True)
-    schema_version: Literal["opl_worker_result.v1"] = Field(alias="schema")
-    binding: dict[str, Any]
-    outcome: Literal["checkpoint", "completed", "blocked", "unknown"]
-    artifact_refs: list[StrictStr]
-    checkpoint_refs: list[StrictStr]
-    remaining: list[StrictStr]
-    next_action: StrictStr
-    budget_usage: _BudgetUsageModel | None = None
-    checkpoint_digests: dict[StrictStr, Sha256Str] | None = None
+        @field_validator("artifact_refs", "remaining")
+        @classmethod
+        def _check_ref_lists(cls, value: list[str], info: Any) -> list[str]:
+            return references(value, info.field_name)
 
-    @field_validator("next_action")
-    @classmethod
-    def _check_next_action(cls, value: str) -> str:
-        return identity(value, "next_action")
+        @field_validator("checkpoint_digests")
+        @classmethod
+        def _check_digest_keys(cls, value: dict[str, str] | None) -> dict[str, str] | None:
+            if value is not None:
+                for key in value:
+                    identity(key, "checkpoint_digests key")
+            return value
 
-    @field_validator("artifact_refs", "remaining")
-    @classmethod
-    def _check_ref_lists(cls, value: list[str], info: Any) -> list[str]:
-        return references(value, info.field_name)
+        @model_validator(mode="after")
+        def _check_outcome_invariants(self) -> "_WorkerResultModel":
+            references(self.checkpoint_refs, "checkpoint_refs", required=self.outcome == "checkpoint")
+            if self.outcome == "completed" and (self.remaining or not self.artifact_refs):
+                raise ValueError("completed worker slice requires evidence and no remaining work")
+            return self
 
-    @field_validator("checkpoint_digests")
-    @classmethod
-    def _check_digest_keys(cls, value: dict[str, str] | None) -> dict[str, str] | None:
-        if value is not None:
-            for key in value:
-                identity(key, "checkpoint_digests key")
-        return value
-
-    @model_validator(mode="after")
-    def _check_outcome_invariants(self) -> "_WorkerResultModel":
-        references(self.checkpoint_refs, "checkpoint_refs", required=self.outcome == "checkpoint")
-        if self.outcome == "completed" and (self.remaining or not self.artifact_refs):
-            raise ValueError("completed worker slice requires evidence and no remaining work")
-        return self
+    _MODELS = {
+        "envelope": _EnvelopeModel,
+        "resumability": _ResumabilityModel,
+        "handoff": _HandoffModel,
+        "budget_usage": _BudgetUsageModel,
+        "worker_result": _WorkerResultModel,
+    }
+    return _MODELS
 
 
 def validate_envelope(value: Any) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ExecutionError("worker handoff envelope must be an object")
-    runtime.validate_model(_EnvelopeModel, value, error_cls=ExecutionError)
+    runtime.validate_model(_get_models()["envelope"], value, error_cls=ExecutionError)
     return deepcopy(value)
 
 
 def validate_resumability(value: Any) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ExecutionError("worker handoff resumability must be an object")
-    runtime.validate_model(_ResumabilityModel, value, error_cls=ExecutionError)
+    runtime.validate_model(_get_models()["resumability"], value, error_cls=ExecutionError)
     return deepcopy(value)
 
 
@@ -252,7 +262,7 @@ def validate_handoff(value: Any) -> dict[str, Any]:
         raise ExecutionError("worker handoff schema or fields are invalid")
     if len(json.dumps(value).encode()) > 32768:
         raise ExecutionError("worker handoff exceeds size limit")
-    runtime.validate_model(_HandoffModel, value, error_cls=ExecutionError)
+    runtime.validate_model(_get_models()["handoff"], value, error_cls=ExecutionError)
     return deepcopy(value)
 
 
@@ -269,7 +279,7 @@ def handoff_binding(value: Any) -> dict[str, str]:
 def _validate_budget_usage(value: Any) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ExecutionError("budget_usage must be an object")
-    runtime.validate_model(_BudgetUsageModel, value, error_cls=ExecutionError)
+    runtime.validate_model(_get_models()["budget_usage"], value, error_cls=ExecutionError)
     return deepcopy(value)
 
 
@@ -280,7 +290,7 @@ def validate_result(value: Any, handoff: Any) -> dict[str, Any]:
     binding = value.get("binding")
     if not isinstance(binding, dict) or any(binding.get(key) != item for key, item in expected.items()):
         raise ExecutionError("worker result does not match the handoff")
-    runtime.validate_model(_WorkerResultModel, value, error_cls=ExecutionError)
+    runtime.validate_model(_get_models()["worker_result"], value, error_cls=ExecutionError)
     return deepcopy(value)
 
 

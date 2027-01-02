@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import atexit
 import datetime as dt
+import http.client
 import json
 import os
 from pathlib import Path
@@ -12,12 +13,87 @@ import shutil
 import subprocess
 import threading
 from typing import Any
-import urllib.error
-import urllib.request
+import urllib.parse
 
 _DEMAND_CACHE_LOCK = threading.Lock()
 _DEMAND_CACHE: dict[str, tuple[int, int, dict[str, Any]]] = {}
 _NODE_TOML_GW_RE = re.compile(r'^\s*fleet_gateway_url\s*=\s*["\']([^"\']+)["\']', re.MULTILINE)
+_HTTP_POOL_LOCAL = threading.local()
+_HTTP_MAX_KEEPALIVE_RETRIES = 1
+
+
+def _get_http_pool() -> dict[tuple[str, str, int], http.client.HTTPConnection]:
+    pool = getattr(_HTTP_POOL_LOCAL, "conns", None)
+    if pool is None:
+        pool = {}
+        _HTTP_POOL_LOCAL.conns = pool
+    return pool
+
+
+def _close_cached_conn(key: tuple[str, str, int]) -> None:
+    conn = _get_http_pool().pop(key, None)
+    if conn is not None:
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+def _http_keepalive_request(
+    method: str,
+    url: str,
+    *,
+    body: bytes | None = None,
+    headers: dict[str, str] | None = None,
+    timeout_sec: float = 5.0,
+) -> tuple[int, dict[str, str], bytes]:
+    parsed = urllib.parse.urlsplit(url)
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"} or not parsed.hostname:
+        raise FleetLeaseError(f"unsupported gateway URL: {url}", error_code="invalid_gateway_url", status_code=400)
+    host = parsed.hostname
+    port = parsed.port or (443 if scheme == "https" else 80)
+    target = parsed.path or "/"
+    if parsed.query:
+        target = f"{target}?{parsed.query}"
+    key = (scheme, host, port)
+    req_headers = {"Connection": "keep-alive", **(headers or {})}
+    timeout = max(0.2, float(timeout_sec))
+    pool = _get_http_pool()
+
+    for attempt in range(_HTTP_MAX_KEEPALIVE_RETRIES + 1):
+        reused = key in pool
+        conn = pool.get(key)
+        if conn is None:
+            cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+            conn = cls(host, port, timeout=timeout)
+            pool[key] = conn
+        else:
+            conn.timeout = timeout
+            if conn.sock is not None:
+                try:
+                    conn.sock.settimeout(timeout)
+                except OSError:
+                    _close_cached_conn(key)
+                    cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+                    conn = cls(host, port, timeout=timeout)
+                    pool[key] = conn
+                    reused = False
+        try:
+            conn.request(method.upper(), target, body=body, headers=req_headers)
+            resp = conn.getresponse()
+            resp_body = resp.read()
+            resp_headers = dict(resp.getheaders())
+            conn_hdr = (resp.getheader("Connection") or "").lower()
+            if resp.version == 10 and "keep-alive" not in conn_hdr or "close" in conn_hdr:
+                _close_cached_conn(key)
+            return int(resp.status), resp_headers, resp_body
+        except (http.client.HTTPException, BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError, TimeoutError) as exc:
+            _close_cached_conn(key)
+            if reused and attempt < _HTTP_MAX_KEEPALIVE_RETRIES:
+                continue
+            raise exc
+    raise RuntimeError("unreachable")
 
 
 class FleetLeaseError(RuntimeError):
@@ -104,20 +180,21 @@ def _gateway_json(method: str, path: str, payload: dict[str, Any] | None = None,
     url = f"{resolve_gateway_url(gateway_url)}{path}"
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {"Accept": "application/json", **({"Content-Type": "application/json"} if data is not None else {})}
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
-            doc = json.loads(raw) if raw.strip() else {}
-            return int(resp.status), doc if isinstance(doc, dict) else {"raw": doc}
-    except urllib.error.HTTPError as exc:
-        raw = exc.read().decode("utf-8", errors="replace")
+        status, _resp_headers, raw_bytes = _http_keepalive_request(method, url, body=data, headers=headers, timeout_sec=timeout_sec)
+        raw = raw_bytes.decode("utf-8", errors="replace")
         try:
             doc = json.loads(raw) if raw.strip() else {}
         except ValueError:
-            doc = {"ok": False, "error_code": f"http_{exc.code}", "message": raw or str(exc)}
-        return int(exc.code), doc if isinstance(doc, dict) else {"ok": False, "message": raw}
-    except (urllib.error.URLError, OSError, TimeoutError) as exc:
+            if status >= 400:
+                return status, {"ok": False, "error_code": f"http_{status}", "message": raw or f"http {status}"}
+            raise
+        if isinstance(doc, dict):
+            return status, doc
+        return status, ({"raw": doc} if status < 400 else {"ok": False, "message": raw})
+    except FleetLeaseError:
+        raise
+    except (http.client.HTTPException, OSError, TimeoutError) as exc:
         raise FleetLeaseError(f"OPL Fleet gateway unreachable at {url}: {exc}", error_code="gateway_unreachable", status_code=503) from exc
 
 
@@ -160,13 +237,16 @@ def _admin_headers(admin_token: str | None = None) -> dict[str, str]:
 
 
 def _admin_post_json(path: str, body: dict[str, Any], *, gateway_url: str | None, admin_token: str | None, timeout_sec: float, err_code: str) -> dict[str, Any]:
-    req = urllib.request.Request(f"{resolve_gateway_url(gateway_url)}{path}", data=json.dumps(body).encode("utf-8"), headers={"Accept": "application/json", "Content-Type": "application/json", **_admin_headers(admin_token)}, method="POST")
+    url = f"{resolve_gateway_url(gateway_url)}{path}"
+    headers = {"Accept": "application/json", "Content-Type": "application/json", **_admin_headers(admin_token)}
     try:
-        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-            return json.loads(resp.read().decode("utf-8", errors="replace"))
-    except urllib.error.HTTPError as exc:
-        doc = json.loads(exc.read().decode("utf-8", errors="replace") or "{}")
-        raise FleetLeaseError(str(doc.get("message") or f"{path} failed"), error_code=str(doc.get("error_code") or err_code), status_code=int(exc.code), payload=doc) from exc
+        status, _resp_headers, raw_bytes = _http_keepalive_request("POST", url, body=json.dumps(body).encode("utf-8"), headers=headers, timeout_sec=timeout_sec)
+        doc = json.loads(raw_bytes.decode("utf-8", errors="replace") or "{}")
+    except (http.client.HTTPException, OSError, TimeoutError) as exc:
+        raise FleetLeaseError(f"OPL Fleet gateway unreachable at {url}: {exc}", error_code="gateway_unreachable", status_code=503) from exc
+    if status >= 400:
+        raise FleetLeaseError(str(doc.get("message") or f"{path} failed"), error_code=str(doc.get("error_code") or err_code), status_code=status, payload=doc)
+    return doc
 
 
 def issue_scoped_token(allowed_capabilities: list[str], owner_run_id: str, *, max_requests: int = 64, ttl_seconds: int = 600, gateway_url: str | None = None, admin_token: str | None = None, timeout_sec: float = 5.0) -> dict[str, Any]:
@@ -246,13 +326,11 @@ def cap_request(
         hdrs.setdefault("Content-Type", "application/json")
     else:
         data_bytes = body
-    req = urllib.request.Request(url, data=data_bytes, headers=hdrs, method=method.upper())
     try:
-        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-            return int(resp.status), dict(resp.headers.items()), resp.read()
-    except urllib.error.HTTPError as exc:
-        return int(exc.code), dict(exc.headers.items()), exc.read()
-    except (urllib.error.URLError, OSError, TimeoutError) as exc:
+        return _http_keepalive_request(method.upper(), url, body=data_bytes, headers=hdrs, timeout_sec=timeout_sec)
+    except FleetLeaseError:
+        raise
+    except (http.client.HTTPException, OSError, TimeoutError) as exc:
         raise FleetLeaseError(f"gateway proxy request failed: {exc}", error_code="gateway_unreachable", status_code=503) from exc
 
 
